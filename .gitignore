@@ -128,3 +128,4 @@ $RECYCLE.BIN/
 *.msp
 *.lnk
 !docs/design/programmable_payments_one_rule.md
+!docs/design/programmable_payments_interface.md

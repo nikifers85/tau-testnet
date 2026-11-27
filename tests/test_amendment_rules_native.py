@@ -68,6 +68,17 @@ RULES = {
     "idle": _if(f"{T(6)} >= {c(14 * 86400, 64)}", o(9), c(1)),
     # Combined: weekdays 9-17 UTC only, at most 100 a payment.
     "window": _if(WINDOW, o(1), A(13)),
+    # Composition, part 1 (on Alice's account, trigger credit): 30% of every
+    # incoming payment goes to party 1, which is the allowance program below.
+    "split_to_program": f"{o(1)} = {A(12)} * {c(3)} / {c(10)}",
+    # Composition, part 2 (the allowance program, funded only by deposits):
+    # Bob (party 1) may draw at most 100 a week from 1 Dec; at the deadline
+    # the program closes and the remainder goes to party 2 (Alice), chosen by
+    # the rule on o11.
+    "allowance": (_if(f"{T(5)} >= {c(DEC1, 64)} && {A(21)} = {c(1)} && {A(13)} <= {A(1)} "
+                      f"&& {A(2)} + {A(13)} <= {c(100)}", o(1), A(13)) + " && "
+                  + _if(f"{T(5)} >= {c(DEADLINE, 64)}", o(9), c(1)) + " && "
+                  + f"{o(11)} = {c(2)} && {o(10, 64)} = {c(86400, 64)}"),
 }
 
 
@@ -96,6 +107,13 @@ CASES = [
     ("window", dict(i7=5, i8=10, i13=100), {"o1": 0}),                               # Saturday
     ("window", dict(i7=2, i8=18, i13=50), {"o1": 0}),                                # after 17
     ("window", dict(i7=2, i8=10, i13=101), {"o1": 0}),                               # over 100
+    # Composition: Carol pays Alice 1,000 -> 300 into the allowance program.
+    ("split_to_program", dict(i11=2, i12=1000), {"o1": 300}),
+    ("allowance", dict(i1=300, i5=DEC1 - 60, i13=50, i21=1, i11=3), {"o1": 0}),        # time lock
+    ("allowance", dict(i1=300, i5=DEC1 + 60, i13=80, i21=1, i11=3), {"o1": 80}),       # partial spend
+    ("allowance", dict(i1=220, i2=80, i5=DEC1 + 120, i13=30, i21=1, i11=3), {"o1": 0}),  # over the week
+    ("allowance", dict(i1=220, i5=DEC1 + 8 * 86400, i13=100, i21=1, i11=3), {"o1": 100}),  # next week
+    ("allowance", dict(i1=120, i5=DEADLINE, i11=1), {"o1": 0, "o9": 1, "o11": 2}),    # refund to Alice
 ]
 
 
