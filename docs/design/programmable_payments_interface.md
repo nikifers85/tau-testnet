@@ -17,7 +17,7 @@ Rent, splits, royalties, allowances, time locks and refunds are rules on this on
 | `program_install` | owner | creates or replaces a program (rule, parties, triggers, period, bounds, `expires_at`, `locked_until`, `max_fee_per_evaluation`), optionally funding it from the owner |
 | `program_deposit` | anyone | moves an amount from the sender into a program's held balance (restricted funds), recorded per source |
 | `program_execute` | anyone | runs the rule with executor data on `i13`..`i20`; the executor pays the fee |
-| `program_remove` | owner | judged by the account's rule-change guard (#33, on main since 211b780); refused before `locked_until` |
+| `program_remove` | owner | judged by the account's rule-change guard (#33, on main since 211b780); refused before `locked_until`. `program_install`, as an install or a replace, is judged by the same guard |
 
 **Rule inputs (fixed map):**
 - `i1` available amount: the held balance, or the owner's spendable balance for an unfunded program.
@@ -54,7 +54,7 @@ Rent, splits, royalties, allowances, time locks and refunds are rules on this on
   - **execute:** the executor pays.
   - **deposit-triggered evaluations:** charged to whoever started the chain, inside the chain budget below.
 - **State updates.** After a successful evaluation, and only then, the node updates the held balance, the deposits per source, the period counters, total paid, last payment time, wake time and run key. A failed evaluation changes nothing: no debt, no partial payment, no advanced counter.
-- **Policy.** A debit from an owner's free balance goes through that owner's current o5 clause, fee step and balance check (`_execute_fee_era_transfer`). Held funds were checked when they were deposited.
+- **Policy.** Every payment that leaves an owner's control goes through that owner's current o5 clause with the real destination, fee step and balance check (`_execute_fee_era_transfer`). That covers a debit from free balance and a payment out of held funds, including a refund to a party, so no address the policy never saw can receive funds. The one exception is mode 0 (`o11 = 0`), which returns to each depositor what is left of its own deposit.
 - **Conflicting conditions.**
   - Inside one program the rule decides: the conditions in its text are its precedence.
   - Between events: transactions apply in block order, then the time sweep. So an execute in the deadline block lands before the refund.
