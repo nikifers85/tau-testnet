@@ -305,6 +305,14 @@ def main(argv=None) -> int:
                     body = session.step(req.get("inputs") or {})
             elif op == "state":
                 body = {"ok": True, **session.observe()}
+            elif op == "spec":
+                # The specification this interpreter runs, in its own runtime
+                # representation (bounty 02, #42). Read-only.
+                if not session.healthy or session.itp is None:
+                    body = {"ok": False, "phase": "session", "error": "session unusable"}
+                else:
+                    body = {"ok": True, "text": str(session.itp.current_spec()),
+                            **session.observe()}
             elif op == "close":
                 _write_frame(fd, {"ok": True, "request_id": rid, "closing": True})
                 return 0

@@ -873,6 +873,77 @@ def find_block_commit(execution_id: str):
     return dict(zip(keys, row))
 
 
+def committed_view_at(ref):
+    """The committed journal as it stood after one canonical block (bounty 02).
+
+    `ref` is a block hash or a height (int or decimal string). Read under ONE
+    lock, so the canonical check, the block's commit record and the journal
+    prefix describe the same committed state. Returns a dict with ``status``:
+
+    * ``ok`` -- ``block_hash``, ``height``, ``head_height``, ``commit`` (the
+      block's commit record) and ``rows`` (the journal up to and including the
+      head recorded for that block);
+    * ``unknown_block`` / ``not_canonical`` -- nothing to answer from;
+    * ``not_committed`` -- canonical, but its commit record is absent (the
+      journal is being rebuilt, or the chain predates the journal).
+    """
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit() and len(ref) < 20):
+            height = int(ref)
+            row = None
+            head = cur.execute(
+                "SELECT value FROM chain_state WHERE key = 'canonical_head_hash'"
+            ).fetchone()
+            for (bh,) in cur.execute(
+                    "SELECT block_hash FROM blocks WHERE block_number = ?", (height,)).fetchall():
+                ok, _ = _canonical_confirmation_locked(cur, bh, height)
+                if ok:
+                    row = (bh, height)
+                    break
+            if row is None:
+                return {"status": "unknown_block" if head else "not_committed"}
+        else:
+            r = cur.execute("SELECT block_hash, block_number FROM blocks WHERE block_hash = ?",
+                            (str(ref),)).fetchone()
+            if r is None:
+                return {"status": "unknown_block"}
+            row = (r[0], int(r[1]))
+        block_hash, height = row
+        canonical, head_height = _canonical_confirmation_locked(cur, block_hash, height)
+        if not canonical:
+            return {"status": "not_canonical", "block_hash": block_hash,
+                    "height": height, "head_height": head_height}
+        keys = ("execution_id", "tip", "parent", "journal_head", "allocator_digest",
+                "plan_id", "plan_json", "spec_revision", "time_point", "committed_at")
+        c = cur.execute(
+            'SELECT ' + ', '.join(keys) + ' FROM block_commits_v1 WHERE tip = ? '
+            'ORDER BY committed_at DESC, rowid DESC LIMIT 1', (block_hash,)).fetchone()
+        if c is None:
+            return {"status": "not_committed", "block_hash": block_hash,
+                    "height": height, "head_height": head_height}
+        commit = dict(zip(keys, c))
+        rows = _journal_rows(cur) if commit["journal_head"] else []
+        prefix = []
+        for entry in rows:
+            prefix.append(entry)
+            if entry["link"] == commit["journal_head"]:
+                break
+        else:
+            if rows:
+                return {"status": "not_committed", "block_hash": block_hash,
+                        "height": height, "head_height": head_height,
+                        "reason": "the block's journal head is not in the committed journal"}
+        tips = dict(cur.execute("SELECT seq, tip FROM tau_journal_v1").fetchall())
+        for entry in prefix:
+            entry["tip"] = tips.get(entry["seq"])
+        return {"status": "ok", "block_hash": block_hash, "height": height,
+                "head_height": head_height, "commit": commit, "rows": prefix}
+
+
 def latest_block_commit():
     """The most recent commit record, or None.
 

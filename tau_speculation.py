@@ -210,6 +210,13 @@ class SpeculationSession:
     def state(self, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "state"}, timeout=timeout)
 
+    def spec(self, *, timeout=_SESSION_DEFAULT) -> dict:
+        """The interpreter's current_spec(), in its runtime representation."""
+        resp = self._request({"op": "spec"}, timeout=timeout)
+        if not resp.get("ok"):
+            raise SpeculationError(f"spec read failed: {resp.get('error', '')[:200]}")
+        return resp
+
     # --- disposal -------------------------------------------------------------
 
     def close(self, *, timeout: float = 5.0) -> int | None:

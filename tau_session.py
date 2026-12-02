@@ -339,6 +339,11 @@ class WorkerSession(EvaluatorSession):
         session.descriptor = descriptor
         return session
 
+    def current_spec(self) -> dict:
+        """What this worker's interpreter runs: text (runtime representation),
+        spec_revision and time_point. Read-only (bounty 02, #42)."""
+        return self._spec.spec(timeout=self.request_budget)
+
     def begin_proposal(self, allocation):
         """Leave replay behind: from here new canonical values may be allocated,
         in the proposal's own overlay."""

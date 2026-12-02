@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""End-to-end: the rules in force at any block, from the committed journal (#42).
+
+Two real, disposable nodes with the NATIVE Tau engine and worker-backed
+authority (the default on main). One account sends ordinary rule transactions;
+`getrules [block]` must answer from a replay of the committed journal in a
+separate worker, never from stored text:
+
+  1. tip and EARLIER blocks: after `o26 = 7 && o27 = 9` (block h1) and
+     `o26 = 3` (block h2), the tip runs o26 = 3 and o27 = 9; block h1 still
+     answers o26 = 7; the block before h1 answers neither;
+  2. restart: the same block hashes give the same text, sha256 and
+     spec_revision after the node is stopped and started again;
+  3. reorganisation over real p2p delivery: node1 commits `o26 = 5` in block A
+     at h3; node2, offline, builds a longer branch B (h3: `o28 = 1`, h4 empty).
+     When node1 reconnects it switches to B: block A answers NOT_CANONICAL, the
+     tip runs o26 = 3, o27 = 9 and o28 = 1 (never o26 = 5), the answer at h2 is
+     unchanged, and both nodes return the same text at the same block.
+
+Reuses the isolation, provisioning and node harness of scripts/e2e_retractable.py.
+
+USAGE
+    python scripts/e2e_rules_at_block.py provision --dir .local/rab-e2e
+    TAU_NATIVE_PATH=<dir with the tau module> \\
+        python scripts/e2e_rules_at_block.py run --dir .local/rab-e2e
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import e2e_retractable as h  # noqa: E402  (the shared harness)
+
+h.NETWORK_ID = "tau-rab-e2e"
+h.RPC_PORTS = {"node1": 64752, "node2": 64762}
+h.P2P_PORTS = {"node1": 64772, "node2": 64782}
+h.ACTORS = ("miner", "author", "pad1", "pad2")
+
+say, check, ok, produce, wait_until = h.say, h.check, h.ok, h.produce, h.wait_until
+
+U1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] )."
+U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
+UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
+UB = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
+EVIDENCE = {}
+
+
+class Producer(h.Node):
+    """A node that may also produce blocks (both hold the validator key)."""
+
+    def env(self):
+        env = super().env()
+        env["TAU_MINER_PRIVKEY"] = self.keys["miner"]["sk"]
+        return env
+
+
+class Rules(h.Signer):
+    def rule(self, node, name, text):
+        seq, tip = self._envelope(node, name)
+        payload = {"tx_type": "user_tx", "sender_pubkey": self.pk(name), "sequence_number": seq,
+                   "expiration_time": int(time.time()) + 3600, "expire_at_height": tip + 1000,
+                   "fee_limit": "100000", "operations": {"0": text}}
+        return self.submit(node, self.sign(name, payload))
+
+
+def rules(node, ref=None):
+    t0 = time.time()
+    res = node.rpc("getrules" + (f" {ref}" if ref is not None else ""), timeout=600)
+    res["_seconds"] = round(time.time() - t0, 3)
+    return res
+
+
+def spec_of(res):
+    return ((res.get("data") or {}).get("running_spec") or {})
+
+
+def has(res, *needles, absent=()):
+    text = spec_of(res).get("text", "")
+    return all(n in text for n in needles) and not any(a in text for a in absent)
+
+
+def send_rule(node, sg, text, label):
+    res = sg.rule(node, "author", text)
+    check(f"{label}: admitted", ok(res), json.dumps(res)[:400])
+    target = node.height() + 1
+    check(f"{label}: mined", produce(node, target))
+    return node.head()
+
+
+def scenario_blocks(node, sg):
+    say("1. tip and earlier blocks")
+    g = rules(node)
+    check("genesis tip: answered from the journal", ok(g), g)
+    h0 = node.head()
+    b1 = send_rule(node, sg, U1, "unit 1 (o26=7, o27=9)")
+    b2 = send_rule(node, sg, U2, "unit 2 (o26=3)")
+    tip = rules(node)
+    d = tip.get("data") or {}
+    check("tip: o26 = 3 and o27 = 9, never o26 = 7",
+          has(tip, "{ 3 }", "{ 9 }", absent=("{ 7 }",)), spec_of(tip))
+    check("tip: read at the head block", d.get("block_hash") == b2["block_hash"], d.get("block_hash"))
+    revs = [r for r in d.get("revisions") or [] if r.get("rule_text") in (U1, U2)]
+    check("tip: both rules in the journal, with the block that committed each",
+          [(r["rule_text"], r["block_hash"]) for r in revs]
+          == [(U1, b1["block_hash"]), (U2, b2["block_hash"])], revs)
+    check("tip: the engine's outcome for each", all(r.get("outcome") for r in revs),
+          [r.get("outcome") for r in revs])
+    stored = (node.rpc("getgovernance").get("data") or {}).get("application_rules", "")
+    check("stored application_rules still hold o26 = 7 (why stored text is not the answer)",
+          "{ 7 }" in stored)
+    at1 = rules(node, b1["block_hash"])
+    check("block h1 by hash: o26 = 7 and o27 = 9", has(at1, "{ 7 }", "{ 9 }"), spec_of(at1))
+    at1n = rules(node, int(b1["header"]["block_number"]))
+    check("block h1 by height: same answer", spec_of(at1n).get("text_sha256")
+          == spec_of(at1).get("text_sha256"))
+    check("h1 runs an earlier spec_revision than the tip",
+          (spec_of(at1).get("spec_revision") or 0) < (spec_of(tip).get("spec_revision") or 0),
+          (spec_of(at1).get("spec_revision"), spec_of(tip).get("spec_revision")))
+    at0 = rules(node, h0["block_hash"])
+    check("block before h1: neither rule", ok(at0) and has(at0, absent=("{ 7 }", "{ 9 }", "{ 3 }")),
+          spec_of(at0))
+    EVIDENCE["timings"] = {"tip_first": tip["_seconds"], "h1_first": at1["_seconds"],
+                           "h1_cached": at1n["_seconds"],
+                           "replay_seconds_h1": spec_of(at1).get("replay_seconds"),
+                           "replayed_entries_h1": spec_of(at1).get("replayed_entries"),
+                           "replay_seconds_tip": spec_of(tip).get("replay_seconds"),
+                           "replayed_entries_tip": spec_of(tip).get("replayed_entries")}
+    say(f"  timings: {EVIDENCE['timings']}")
+    return {"b0": h0, "b1": b1, "b2": b2, "tip": tip, "at1": at1}
+
+
+def answer_key(res):
+    d = res.get("data") or {}
+    return d.get("block_hash"), spec_of(res).get("text_sha256"), spec_of(res).get("spec_revision")
+
+
+def scenario_restart(node, seen):
+    say("2. restart")
+    node.stop()
+    node.start()
+    check("node1 restarted", node.wait_ready())
+    for label, ref, before in (("h1", seen["b1"]["block_hash"], seen["at1"]),
+                               ("tip", seen["b2"]["block_hash"], seen["tip"])):
+        again = rules(node, ref)
+        check(f"restart: {label} same block, sha256 and spec_revision",
+              answer_key(again) == answer_key(before), (answer_key(again), answer_key(before)))
+
+
+def scenario_reorg(node1, node2, sg, seen):
+    say("3. reorganisation over p2p")
+    node1.peer_id = node1.peer_id or node1._peer_id()
+    node2.bootstrap = [{"peer_id": node1.peer_id,
+                        "addrs": [f"/ip4/127.0.0.1/tcp/{node1.p2p_port}"]}]
+    node2.start()
+    check("node2 ready", node2.wait_ready())
+    check("node2 syncs to h2", wait_until(
+        lambda: node2.head().get("block_hash") == seen["b2"]["block_hash"], "node2 at h2", 300))
+    follower = rules(node2, seen["b2"]["block_hash"])
+    check("node2: same answer at h2 as node1", answer_key(follower) == answer_key(seen["tip"]),
+          (answer_key(follower), answer_key(seen["tip"])))
+    node2.stop()
+
+    a3 = send_rule(node1, sg, UA, "branch A: o26=5 at h3")
+    at_a = rules(node1, a3["block_hash"])
+    check("branch A tip: o26 = 5", has(at_a, "{ 5 }"), spec_of(at_a))
+    node1.stop()
+
+    node2.bootstrap = []
+    node2.start()
+    check("node2 restarted alone", node2.wait_ready())
+    b3 = send_rule(node2, sg, UB, "branch B: o28=1 at h3")
+    check("branch B: h4 (empty)", produce(node2, node2.height() + 1, allow_empty=True))
+    b4 = node2.head()
+    check("branch B is longer", int(b4["header"]["block_number"]) > int(a3["header"]["block_number"]))
+    on_b = rules(node2)
+    node2.peer_id = node2._peer_id()
+
+    node1.bootstrap = [{"peer_id": node2.peer_id,
+                        "addrs": [f"/ip4/127.0.0.1/tcp/{node2.p2p_port}"]}]
+    node1.start()
+    check("node1 restarted, connected to node2", node1.wait_ready())
+    check("node1 reorganises onto branch B", wait_until(
+        lambda: node1.head().get("block_hash") == b4["block_hash"], "node1 on B", 420, 3.0),
+        node1.head().get("block_hash"))
+    orphan = rules(node1, a3["block_hash"])
+    code = (orphan.get("error") or {}).get("code")
+    check("orphaned block A answers NOT_CANONICAL", code == "NOT_CANONICAL", orphan)
+    tip = rules(node1)
+    check("node1 tip: o26 = 3, o27 = 9, o28 = 1, never o26 = 5",
+          has(tip, "{ 3 }", "{ 9 }", "{ 1 }", absent=("{ 5 }", "{ 7 }")), spec_of(tip))
+    check("node1 and node2 agree at the new tip", answer_key(tip) == answer_key(on_b),
+          (answer_key(tip), answer_key(on_b)))
+    revs = [r.get("rule_text") for r in (tip.get("data") or {}).get("revisions") or []]
+    check("journal after the reorg: UB recorded, UA gone", UB in revs and UA not in revs)
+    back = rules(node1, seen["b2"]["block_hash"])
+    check("answer at h2 unchanged by the reorg", answer_key(back) == answer_key(seen["tip"]),
+          (answer_key(back), answer_key(seen["tip"])))
+    b3x = rules(node1, b3["block_hash"])
+    check("block B at h3 by hash on node1: o28 = 1", has(b3x, "{ 1 }"), spec_of(b3x))
+
+
+def run(base, log_dir, deadline):
+    base = os.path.abspath(base)
+    h.DEADLINE[0] = time.time() + deadline
+    keys = json.load(open(os.path.join(base, "keys.json")))
+    node1 = Producer("node1", base, keys, os.path.join(log_dir, "rab-e2e-node1.log"), mining=False)
+    node2 = Producer("node2", base, keys, os.path.join(log_dir, "rab-e2e-node2.log"), mining=False)
+    h.assert_isolated(base, node1.paths() + node2.paths())
+    for node in (node1, node2):
+        if os.path.exists(node.db_path):
+            raise SystemExit(f"REFUSING: {node.db_path} already exists; re-provision for a clean run")
+    import atexit
+    atexit.register(h.stop_all)
+    sg = Rules(keys, node1.tree)
+    try:
+        node1.start()
+        if not node1.wait_ready():
+            say("node1 did not become ready")
+            return 2
+        seen = scenario_blocks(node1, sg)
+        scenario_restart(node1, seen)
+        scenario_reorg(node1, node2, sg, seen)
+    finally:
+        h.stop_all()
+        json.dump({"failed": h.FAILED, "evidence": EVIDENCE},
+                  open(os.path.join(base, "report.json"), "w"), indent=2)
+    say("")
+    if h.FAILED:
+        say(f"{len(h.FAILED)} check(s) FAILED:")
+        for name in h.FAILED:
+            say(f"  - {name}")
+        return 1
+    say("All checks passed.")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("mode", choices=["provision", "run"])
+    parser.add_argument("--dir", default=os.path.join(h.REPO, ".local", "rab-e2e"))
+    parser.add_argument("--log-dir", default=os.path.join(h.REPO, ".local"))
+    parser.add_argument("--overlay-worktree", action="store_true")
+    parser.add_argument("--deadline", type=int, default=2400)
+    args = parser.parse_args(argv)
+    os.makedirs(args.log_dir, exist_ok=True)
+    if args.mode == "provision":
+        return h.provision(args.dir, args.overlay_worktree)
+    h.require_native()
+    return run(args.dir, args.log_dir, args.deadline)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
