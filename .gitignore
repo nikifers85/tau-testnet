@@ -123,3 +123,4 @@ $RECYCLE.BIN/
 *.msm
 *.msp
 *.lnk
+!docs/evidence/rules_at_block_e2e.txt

@@ -1,0 +1,55 @@
+[isolation] node1 tree: /home/claude/tau-testnet/.local/rab-e2e/node1
+[isolation] node1 db: /home/claude/tau-testnet/.local/rab-e2e/node1/data/node.db
+[isolation] node1 genesis: /home/claude/tau-testnet/.local/rab-e2e/node1/data/genesis.json
+[isolation] node1 identity: /home/claude/tau-testnet/.local/rab-e2e/node1/data/identity.key
+[isolation] node2 tree: /home/claude/tau-testnet/.local/rab-e2e/node2
+[isolation] node2 db: /home/claude/tau-testnet/.local/rab-e2e/node2/data/node.db
+[isolation] node2 genesis: /home/claude/tau-testnet/.local/rab-e2e/node2/data/genesis.json
+[isolation] node2 identity: /home/claude/tau-testnet/.local/rab-e2e/node2/data/identity.key
+[node1] started pid=11487 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+1. tip and earlier blocks
+  PASS  genesis tip: answered from the journal  [{'status': 'ok', 'command': 'getrules', 'data': {'status': 'ok', 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'height': 0, 'head_height': 0, 'journal_head': 'a907b5cf96a8286a', 'journal_sequence': 6, 'verified': 'every entry replayed in a separate worker and its semantic result fingerprint matched the committed journal', 'cached': False, 'running_spec': {'text': "always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && (o0[t]:tau' = 0 || i0[t]:tau != 0) && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o6[t]:bv[16] = i10[t]:bv[16] && (o2[t]:bv[24] = 0 && i2[t]:bv[24] < i1[t]:bv[24] || o2[t]:bv[24] = { 1 }:bv[24] && i2[t]:bv[24] !< i1[t]:bv[24]) && (o3[t]:bv[16] = 0 && i3[t]:bv[8] = i4[t]:bv[8] || o3[t]:bv[16] = { 1 }:bv[16] && i3[t]:bv[8] != i4[t]:bv[8]) && (o4[t]:bv[24] = 0 && i1[t]:bv[24] = 0 || i1[t]:bv[24] != 0 && o4[t]:bv[24] = { 1 }:bv[24]) && o1[t]:bv[24] = i1[t]:bv[24])", 'text_sha256': '353550a9f61077fe04b945251263c0fb132c5e312f778d36e0ebfe19b162b6fd', 'representation': {'plan_id': '14655642416d4f61'}, 'spec_revision': 6, 'time_point': 6, 'replayed_entries': 6, 'replay_seconds': 0.354}, 'revisions': [{'journal_seq': 1, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '1c5d715a9ef4259768df79915ba922530ef9fbf79390cfc67766ca5c76aa622b', 'rule_text': 'always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { #x00000a }:bv[24] ).'}, {'journal_seq': 2, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '3d0e68316c9095adf5dd93283e5c2435656f6c86e6d1d30b9bff1f590f5b7413', 'rule_text': '((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)'}, {'journal_seq': 3, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'f4f346c660f3920ad6833fc9272a301a67fc3bcf8f1be92a7558cfb593d7ef78', 'rule_text': 'always ( ((i1[t]:bv[24] > i2[t]:bv[24]) && o2[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] <= i2[t]:bv[24]) && o2[t] = { #x000001 }:bv[24]) ).'}, {'journal_seq': 4, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'ad64f8a5fba4da4b9ed4bfe8590c773d6b7086b11178b701608b729d7dd3a0f2', 'rule_text': 'always ( ((i3[t]:bv[384] = i4[t]:bv[384]) && o3[t] = { #x0000 }:bv[16]) || ((i3[t]:bv[384] != i4[t]:bv[384]) && o3[t] = { #x0001 }:bv[16]) ).'}, {'journal_seq': 5, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'f33dc17ba71514109c68796be9fcfa97a92f1ff606b66de135627d12a6dd3e27', 'rule_text': 'always ( ((i1[t]:bv[24] = { #x000000 }:bv[24]) && o4[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] != { #x000000 }:bv[24]) && o4[t] = { #x000001 }:bv[24]) ).'}, {'journal_seq': 6, 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '41d0fbba4e3f425f1104f1d41bc4137c7ddb2594e48e7f67b1ee3b186665d5b5', 'rule_text': 'always (o1[t]:bv[24] = ((i1[t]:bv[24] + { #x000000 }:bv[24]) & ((i1[t]:bv[24] + { #x000000 }:bv[24]) | { #x000000 }:bv[24]))).'}]}, '_seconds': 0.356}]
+  PASS  unit 1 (o26=7, o27=9): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "874d5f4b91a6da432f9d24c09142a83882c19725afd954a2e042409bcded1feb"}}]
+  PASS  unit 1 (o26=7, o27=9): mined
+  PASS  unit 2 (o26=3): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "016fa239167358a76546bb18074ab0c66a7a50143ddce62e98bb76a8ec723f92"}}]
+  PASS  unit 2 (o26=3): mined
+  PASS  tip: o26 = 3 and o27 = 9, never o26 = 7  [spec text elided; full text in getrules]
+  PASS  tip: read at the head block  [0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7]
+  PASS  tip: both rules in the journal, with the block that committed each  [[{'journal_seq': 7, 'block_hash': '511fd7d74b8bca47ee3183f7658f97794d7e7b18a1f8ab69e642164e645dfb05', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'd785155bd830132def2359c29f6b4ecb58e1f9aebdd38244371665b237167844', 'rule_text': 'always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).'}, {'journal_seq': 10, 'block_hash': '0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '30e0e02211c7563b2cec8de7e451dcd5a909d63cc9addd62ccd3616c1e1aadcb', 'rule_text': 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).'}]]
+  PASS  tip: the engine's outcome for each  [['ACCEPTED_CHANGED', 'ACCEPTED_CHANGED']]
+  PASS  stored application_rules still hold o26 = 7 (why stored text is not the answer)
+  PASS  block h1 by hash: o26 = 7 and o27 = 9  [spec text elided; full text in getrules]
+  PASS  block h1 by height: same answer
+  PASS  h1 runs an earlier spec_revision than the tip  [(7, 8)]
+  PASS  block before h1: neither rule  [spec text elided; full text in getrules]
+  timings: {'tip_first': 0.471, 'h1_first': 0.37, 'h1_cached': 0.001, 'replay_seconds_h1': 0.368, 'replayed_entries_h1': 9, 'replay_seconds_tip': 0.468, 'replayed_entries_tip': 12}
+2. restart
+[node1] started pid=11526 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+  PASS  node1 restarted
+  PASS  restart: h1 same block, sha256 and spec_revision  [(('511fd7d74b8bca47ee3183f7658f97794d7e7b18a1f8ab69e642164e645dfb05', 'e44623c5fef7321ef1b2f828e6e686c07c8cbdf3113320f9a78e71670a8c08df', 7), ('511fd7d74b8bca47ee3183f7658f97794d7e7b18a1f8ab69e642164e645dfb05', 'e44623c5fef7321ef1b2f828e6e686c07c8cbdf3113320f9a78e71670a8c08df', 7))]
+  PASS  restart: tip same block, sha256 and spec_revision  [(('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8), ('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8))]
+3. reorganisation over p2p
+[node2] started pid=11543 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
+  PASS  node2 ready
+  PASS  node2 syncs to h2
+  PASS  node2: same answer at h2 as node1  [(('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8), ('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8))]
+  PASS  branch A: o26=5 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "97d2c9fdddf4fdee55dc47097e80cb5f6812fce6a2520c0ad0d80bcd44240df6"}}]
+  PASS  branch A: o26=5 at h3: mined
+  PASS  branch A tip: o26 = 5  [spec text elided; full text in getrules]
+[node2] started pid=11572 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
+  PASS  node2 restarted alone
+  PASS  branch B: o28=1 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "fd0fd719a8ec3ed85bc9193d718a88e9be80ef6141151e9a63c783a3d635afdd"}}]
+  PASS  branch B: o28=1 at h3: mined
+  PASS  branch B: h4 (empty)
+  PASS  branch B is longer
+[node1] started pid=11598 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+  PASS  node1 restarted, connected to node2
+  PASS  node1 reorganises onto branch B  [0629f5fe91a8030d805abaf5ad1f55b15dd538d897d755de08d6ca98f3579498]
+  PASS  orphaned block A answers NOT_CANONICAL  [{'status': 'error', 'command': 'getrules', 'error': {'code': 'NOT_CANONICAL', 'message': 'not_canonical', 'details': {'status': 'not_canonical', 'block_hash': '7d37d42b7373fe672aa12040fbe42dd0c4454298c769b1452259676cdc038f19', 'height': 3, 'head_height': 4}}, '_seconds': 0.001}]
+  PASS  node1 tip: o26 = 3, o27 = 9, o28 = 1, never o26 = 5  [spec text elided; full text in getrules]
+  PASS  node1 and node2 agree at the new tip  [(('0629f5fe91a8030d805abaf5ad1f55b15dd538d897d755de08d6ca98f3579498', '2b6154b72e2733d89b713fba5b5e5b89c87de1c1cf01a23f7b29c7a7f153a810', 9), ('0629f5fe91a8030d805abaf5ad1f55b15dd538d897d755de08d6ca98f3579498', '2b6154b72e2733d89b713fba5b5e5b89c87de1c1cf01a23f7b29c7a7f153a810', 9))]
+  PASS  journal after the reorg: UB recorded, UA gone
+  PASS  answer at h2 unchanged by the reorg  [(('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8), ('0e92cb20fd2c560108aa9689a89df568dacc3100d45ab4751a41f1fce84ab4c7', 'c9318c3531cf0ca3eb88e8e78e52d66209346badb7635c761f22e4b33909ebbf', 8))]
+  PASS  block B at h3 by hash on node1: o28 = 1  [spec text elided; full text in getrules]
+
+All checks passed.
