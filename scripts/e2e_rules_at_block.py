@@ -48,6 +48,10 @@ U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
 UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
 UB = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
 EVIDENCE = {}
+# Whole conjuncts as the engine prints them, not bare numbers (genesis has { 1 }).
+O26_7, O26_3, O26_5 = ("o26[t]:bv[24] = { %d }:bv[24]" % v for v in (7, 3, 5))
+O27_9 = "o27[t]:bv[24] = { 9 }:bv[24]"
+O28_1 = "o28[t]:bv[24] = { 1 }:bv[24]"
 
 
 class Producer(h.Node):
@@ -102,7 +106,7 @@ def scenario_blocks(node, sg):
     tip = rules(node)
     d = tip.get("data") or {}
     check("tip: o26 = 3 and o27 = 9, never o26 = 7",
-          has(tip, "{ 3 }", "{ 9 }", absent=("{ 7 }",)), spec_of(tip))
+          has(tip, O26_3, O27_9, absent=(O26_7,)), spec_of(tip))
     check("tip: read at the head block", d.get("block_hash") == b2["block_hash"], d.get("block_hash"))
     revs = [r for r in d.get("revisions") or [] if r.get("rule_text") in (U1, U2)]
     check("tip: both rules in the journal, with the block that committed each",
@@ -112,9 +116,9 @@ def scenario_blocks(node, sg):
           [r.get("outcome") for r in revs])
     stored = (node.rpc("getgovernance").get("data") or {}).get("application_rules", "")
     check("stored application_rules still hold o26 = 7 (why stored text is not the answer)",
-          "{ 7 }" in stored)
+          "o26[t]:bv[24] = { 7 }" in stored)
     at1 = rules(node, b1["block_hash"])
-    check("block h1 by hash: o26 = 7 and o27 = 9", has(at1, "{ 7 }", "{ 9 }"), spec_of(at1))
+    check("block h1 by hash: o26 = 7 and o27 = 9", has(at1, O26_7, O27_9), spec_of(at1))
     at1n = rules(node, int(b1["header"]["block_number"]))
     check("block h1 by height: same answer", spec_of(at1n).get("text_sha256")
           == spec_of(at1).get("text_sha256"))
@@ -122,7 +126,7 @@ def scenario_blocks(node, sg):
           (spec_of(at1).get("spec_revision") or 0) < (spec_of(tip).get("spec_revision") or 0),
           (spec_of(at1).get("spec_revision"), spec_of(tip).get("spec_revision")))
     at0 = rules(node, h0["block_hash"])
-    check("block before h1: neither rule", ok(at0) and has(at0, absent=("{ 7 }", "{ 9 }", "{ 3 }")),
+    check("block before h1: neither rule", ok(at0) and has(at0, absent=(O26_7, O27_9, O26_3)),
           spec_of(at0))
     EVIDENCE["timings"] = {"tip_first": tip["_seconds"], "h1_first": at1["_seconds"],
                            "h1_cached": at1n["_seconds"],
@@ -167,7 +171,7 @@ def scenario_reorg(node1, node2, sg, seen):
 
     a3 = send_rule(node1, sg, UA, "branch A: o26=5 at h3")
     at_a = rules(node1, a3["block_hash"])
-    check("branch A tip: o26 = 5", has(at_a, "{ 5 }"), spec_of(at_a))
+    check("branch A tip: o26 = 5", has(at_a, O26_5), spec_of(at_a))
     node1.stop()
 
     node2.bootstrap = []
@@ -192,7 +196,7 @@ def scenario_reorg(node1, node2, sg, seen):
     check("orphaned block A answers NOT_CANONICAL", code == "NOT_CANONICAL", orphan)
     tip = rules(node1)
     check("node1 tip: o26 = 3, o27 = 9, o28 = 1, never o26 = 5",
-          has(tip, "{ 3 }", "{ 9 }", "{ 1 }", absent=("{ 5 }", "{ 7 }")), spec_of(tip))
+          has(tip, O26_3, O27_9, O28_1, absent=(O26_5, O26_7)), spec_of(tip))
     check("node1 and node2 agree at the new tip", answer_key(tip) == answer_key(on_b),
           (answer_key(tip), answer_key(on_b)))
     revs = [r.get("rule_text") for r in (tip.get("data") or {}).get("revisions") or []]
@@ -201,7 +205,7 @@ def scenario_reorg(node1, node2, sg, seen):
     check("answer at h2 unchanged by the reorg", answer_key(back) == answer_key(seen["tip"]),
           (answer_key(back), answer_key(seen["tip"])))
     b3x = rules(node1, b3["block_hash"])
-    check("block B at h3 by hash on node1: o28 = 1", has(b3x, "{ 1 }"), spec_of(b3x))
+    check("block B at h3 by hash on node1: o28 = 1", has(b3x, O28_1), spec_of(b3x))
 
 
 def run(base, log_dir, deadline):
