@@ -129,3 +129,4 @@ $RECYCLE.BIN/
 *.lnk
 !docs/design/programmable_payments_one_rule.md
 !docs/design/programmable_payments_interface.md
+!docs/design/programmable_payments_amendment_3.md
