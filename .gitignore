@@ -129,3 +129,4 @@ $RECYCLE.BIN/
 *.msp
 *.lnk
 !docs/design/rules_in_force_amendment.md
+!docs/design/rules_in_force_amendment_2.md
