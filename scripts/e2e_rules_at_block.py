@@ -132,6 +132,14 @@ def scenario_blocks(node, sg):
           == [(U1, b1["block_hash"]), (U2, b2["block_hash"])], revs)
     check("tip: the engine's outcome for each", all(r.get("outcome") for r in revs),
           [r.get("outcome") for r in revs])
+    st = {r["rule_text"]: (r.get("status"), r.get("owns")) for r in revs}
+    check("per rule: U1 partially displaced, owns only o27 = 9",
+          st.get(U1, (None,))[0] == "partially_displaced" and st[U1][1] == [O27_9], st.get(U1))
+    check("per rule: U2 in force, owns o26 = 3",
+          st.get(U2, (None,))[0] == "in_force" and st[U2][1] == [O26_3], st.get(U2))
+    at1_revs = {r["rule_text"]: r.get("status") for r in
+                (rules(node, b1["block_hash"]).get("data") or {}).get("revisions") or []}
+    check("per rule at h1: U1 fully in force", at1_revs.get(U1) == "in_force", at1_revs.get(U1))
     stored = (node.rpc("getgovernance").get("data") or {}).get("application_rules", "")
     check("stored application_rules still hold o26 = 7 (why stored text is not the answer)",
           "o26[t]:bv[24] = { 7 }" in stored)
@@ -231,6 +239,10 @@ def scenario_activation(node1, node2, sg):
     a2 = send_rule(node1, sg, U1, "A again (o26=7, o27=9)")
     before = rules(node1)
     check("A again: o26 = 7 in force", has(before, O26_7, O27_9), spec_of(before))
+    bst = [(r.get("rule_text"), r.get("status")) for r in
+           (before.get("data") or {}).get("revisions") or [] if r.get("rule_text") in (U1, U2)]
+    check("per rule before the activation: U1, U2, U1 = partially displaced, displaced, in force",
+          [x[1] for x in bst] == ["partially_displaced", "displaced", "in_force"], bst)
     gov = (node1.rpc("getgovernance").get("data") or {})
     activate_at = int(gov.get("min_activation_height_for_next_update") or node1.height() + 2) + 3
     upd = sg.gov(node1, {"rule_revisions": [GOV], "activate_at_height": activate_at},
@@ -256,6 +268,13 @@ def scenario_activation(node1, node2, sg):
         EVIDENCE["reset_units"] = units
         idx = [i for i, t in enumerate(units) if "o26" in t]
         say(f"  RESET units with o26, in order: {[units[i] for i in idx]}")
+    ast = [(r.get("rule_text"), r.get("status")) for r in d.get("revisions") or []
+           if r.get("rule_text") in (U1, U2)]
+    check("per rule after the activation: every earlier rule is 'reinitialized'",
+          ast and all(x[1] == "reinitialized" for x in ast), ast)
+    by_unit = {u["conjunct"]: u.get("reinitialized_from") for u in d.get("units") or []}
+    check("the unit o26 = 3 is attributed to U2 inside the RESET", by_unit.get(O26_3) == U2,
+          by_unit.get(O26_3))
     check("the view replayed from that RESET",
           spec_of(after).get("replay_started_at_reset") is True, spec_of(after))
     EVIDENCE["after_activation_o26"] = [c for c in ("{ 3 }", "{ 7 }")

@@ -67,7 +67,52 @@ def _revisions(entries) -> list:
     return out
 
 
+def conjuncts(spec_text: str) -> list:
+    """The top-level conjuncts of an engine spec ``always (c1 && c2 && ...)``,
+    each stripped of redundant outer parentheses. Text in the engine's own
+    printing, from one worker, so equal conjuncts print equally."""
+    text = (spec_text or "").strip()
+    if text.endswith("."):
+        text = text[:-1].strip()
+    if text.startswith("always"):
+        text = text[len("always"):].strip()
+    text = _strip_parens(text)
+    out, depth, cur, i = [], 0, [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if depth == 0 and text.startswith("&&", i):
+            out.append("".join(cur).strip())
+            cur = []
+            i += 2
+            continue
+        cur.append(ch)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur).strip())
+    return [_strip_parens(c) for c in out if c]
+
+
+def _strip_parens(t: str) -> str:
+    t = t.strip()
+    while t.startswith("(") and t.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(t):
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0 and i < len(t) - 1:
+                return t
+        t = t[1:-1].strip()
+    return t
+
+
 def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
+    """Replay the slice in a fresh worker, verifying every entry, and read the
+    engine's spec after each rule so every conjunct of the final spec can be
+    attributed to the rule after which it first appeared."""
     import tau_allocator
     import tau_journal
     import tau_reconstruction
@@ -89,16 +134,66 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
             raise RuntimeError("the stored representation plan does not hash to its id")
     else:
         plan = tau_reconstruction.plan_representation(
-            history_rules=[e.rule_text for e in journal.entries()
+            history_rules=[e.rule_text for e in entries
                            if e.kind == tau_journal.REVISION and e.rule_text])
+    alloc = tau_reconstruction.ReplayAllocator(tau_allocator.DbMappingSnapshot())
+    expected = journal.fingerprints()
+
+    def spawn():
+        return tau_session.WorkerSession.spawn(baseline, cwd=cwd, env=env,
+                                               allocation=alloc, plan=plan)
+
     t0 = time.monotonic()
-    session = tau_session.WorkerSession.reconstruct(
-        baseline, journal=journal, plan=plan,
-        snapshot=tau_allocator.DbMappingSnapshot(), cwd=cwd, env=env, verify=True)
+    session = None
+    owner = {}          # conjunct -> journal seq of the rule after which it appeared
+    introduced = {}     # journal seq -> conjuncts that rule introduced
+    unit_owner = {}     # for a RESET: conjunct -> unit text
     try:
+        if entries[0].kind != tau_journal.RESET:
+            session = spawn()
+            prev = set(conjuncts(session.current_spec().get("text", "")))
+            for c in prev:
+                owner[c] = 0
+        else:
+            prev = set()
+        for index, entry in enumerate(entries):
+            if entry.kind == tau_journal.RESET:
+                fresh = spawn()
+                if session is not None:
+                    session.dispose()
+                session = fresh
+                owner, prev = {}, set(conjuncts(session.current_spec().get("text", "")))
+                for c in prev:
+                    owner[c] = 0
+                for text, persist in entry.units:
+                    session.apply_rule(text, record=False, accumulate=persist)
+                    if not (session.last_receipt() or {}).get("accepted"):
+                        raise tau_journal.DivergenceError(
+                            f"reset at entry {entry.seq} could not re-apply a unit")
+                    now = set(conjuncts(session.current_spec().get("text", "")))
+                    for c in now - prev:
+                        owner[c] = entry.seq
+                        unit_owner[c] = text
+                    prev = now
+                observed, outcome = None, f"RESET:{len(entry.units)}"
+            elif entry.kind == tau_journal.REVISION:
+                session.apply_rule(entry.rule_text, record=False, accumulate=entry.accumulate)
+                observed = (session.last_outcome or {}).get("outputs")
+                outcome = (session.last_outcome or {}).get("outcome")
+                now = set(conjuncts(session.current_spec().get("text", "")))
+                introduced[entry.seq] = sorted(now - prev)
+                for c in now - prev:
+                    owner[c] = entry.seq
+                prev = now
+            else:
+                observed = session.evaluate(entry.inputs, multi=True, record=False)
+                outcome = None
+            seq, fingerprint = expected[index]
+            tau_journal.compare(fingerprint, observed, seq=seq, outcome=outcome)
         spec = session.current_spec()
     finally:
-        session.dispose()
+        if session is not None:
+            session.dispose()
     elapsed = time.monotonic() - t0
     if commit.get("spec_revision") is not None and \
             int(spec.get("spec_revision") or -1) != int(commit["spec_revision"]):
@@ -106,15 +201,38 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
             f"replayed spec_revision {spec.get('spec_revision')} != committed "
             f"{commit['spec_revision']}")
     text = spec.get("text") or ""
+    final = conjuncts(text)
     return {
-        "text": text,
-        "text_sha256": _sha(text),
-        "representation": {"plan_id": plan.plan_id},
-        "spec_revision": spec.get("spec_revision"),
-        "time_point": spec.get("time_point"),
-        "replayed_entries": len(journal),
-        "replay_seconds": round(elapsed, 3),
+        "running_spec": {
+            "text": text,
+            "text_sha256": _sha(text),
+            "representation": {"plan_id": plan.plan_id},
+            "spec_revision": spec.get("spec_revision"),
+            "time_point": spec.get("time_point"),
+            "replayed_entries": len(entries),
+            "replay_seconds": round(elapsed, 3),
+        },
+        "units": [{"conjunct": c, "owner_seq": owner.get(c),
+                   **({"reinitialized_from": unit_owner[c]} if c in unit_owner else {})}
+                  for c in final],
+        "introduced": introduced,
+        "owner": {c: owner.get(c) for c in final},
+        "slice_start": entries[0].seq,
     }
+
+
+def _status(seq, introduced, owner, slice_start):
+    if seq < slice_start:
+        return "reinitialized"   # before the last RESET: the RESET decides
+    intro = introduced.get(seq)
+    if intro is None:
+        return None
+    if not intro:
+        return "no_change"
+    kept = [c for c in intro if owner.get(c) == seq]
+    if len(kept) == len(intro):
+        return "in_force"
+    return "partially_displaced" if kept else "displaced"
 
 
 def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
@@ -152,7 +270,7 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
         baseline = baseline or tau_authority.program_baseline()
         try:
             with _replay_lock:
-                running = _replay(view["rows"], commit, baseline=baseline, cwd=cwd, env=env)
+                replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd, env=env)
         except Exception as exc:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": f"replay of the committed journal failed: {exc}",
@@ -162,8 +280,16 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": "the committed journal changed during the read; retry",
                     "block_hash": view["block_hash"], "height": view["height"]}
+        running = replayed["running_spec"]
         running["replay_started_at_reset"] = bool(view.get("starts_at_reset"))
-        hit = {"running_spec": running, "revisions": _revisions(history)}
+        revisions = _revisions(history)
+        for r in revisions:
+            if r.get("outcome") == "RESET":
+                continue
+            r["status"] = _status(r["journal_seq"], replayed["introduced"],
+                                  replayed["owner"], replayed["slice_start"])
+            r["owns"] = [c for c, o in replayed["owner"].items() if o == r["journal_seq"]]
+        hit = {"running_spec": running, "units": replayed["units"], "revisions": revisions}
         with _cache_lock:
             _cache[key] = hit
             while len(_cache) > _CACHE_MAX:
