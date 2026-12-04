@@ -56,6 +56,7 @@ UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
 UB = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
 # Keeps the genesis outputs the activation would otherwise drop (o6 eligibility
 # input echo, o7 miner eligibility, o9 base fee), so the chain goes on after it.
+UX = "always ( o29[t]:bv[24] = { 4 }:bv[24] && o29[t]:bv[24] = { 5 }:bv[24] )."
 GOV = ("always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && "
        "o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).")
 EVIDENCE = {}
@@ -234,6 +235,33 @@ def scenario_reorg(node1, node2, sg, seen):
     check("block B at h3 by hash on node1: o28 = 1", has(b3x, O28_1), spec_of(b3x))
 
 
+def scenario_noop_and_refused(node, sg):
+    say("4a. a rule that changes nothing, and a rule the engine refuses")
+    tip0 = rules(node)
+    nb = send_rule(node, sg, U2, "U2 again (already in force)")
+    after = rules(node)
+    revs = [r for r in (after.get("data") or {}).get("revisions") or []
+            if r.get("rule_text") == U2]
+    check("U2 again: recorded with the engine's no-op outcome and status no_change",
+          revs and revs[-1].get("block_hash") == nb["block_hash"]
+          and revs[-1].get("outcome") == "ACCEPTED_NOOP" and revs[-1].get("status") == "no_change",
+          revs[-1:] if revs else after)
+    check("U2 again: the spec text is unchanged", spec_of(after).get("text_sha256")
+          == spec_of(tip0).get("text_sha256"))
+    res = sg.rule(node, "author", UX)
+    tx = (res.get("data") or {}).get("tx_hash")
+    produce(node, node.height() + 1, allow_empty=True)
+    st = node.txstatus(tx) if tx else {"admission": res}
+    EVIDENCE["refused_rule"] = {"admission": res.get("status"), "status": st.get("status"),
+                                "reason": st.get("reason") or (res.get("error") or {})}
+    say(f"  refused rule: {EVIDENCE['refused_rule']}")
+    check("a refused rule never reaches a canonical block (dropped or not admitted)",
+          not ok(res) or st.get("status") != "confirmed", st)
+    final = rules(node)
+    check("and the rules in force are unchanged by it",
+          spec_of(final).get("text_sha256") == spec_of(after).get("text_sha256"))
+
+
 def scenario_activation(node1, node2, sg):
     say("4. governance activation re-initializes the evaluator")
     a2 = send_rule(node1, sg, U1, "A again (o26=7, o27=9)")
@@ -241,8 +269,9 @@ def scenario_activation(node1, node2, sg):
     check("A again: o26 = 7 in force", has(before, O26_7, O27_9), spec_of(before))
     bst = [(r.get("rule_text"), r.get("status")) for r in
            (before.get("data") or {}).get("revisions") or [] if r.get("rule_text") in (U1, U2)]
-    check("per rule before the activation: U1, U2, U1 = partially displaced, displaced, in force",
-          [x[1] for x in bst] == ["partially_displaced", "displaced", "in_force"], bst)
+    check("per rule before the activation: U1, U2, U2, U1 = partially displaced, displaced, "
+          "no_change, in force",
+          [x[1] for x in bst] == ["partially_displaced", "displaced", "no_change", "in_force"], bst)
     gov = (node1.rpc("getgovernance").get("data") or {})
     activate_at = int(gov.get("min_activation_height_for_next_update") or node1.height() + 2) + 3
     upd = sg.gov(node1, {"rule_revisions": [GOV], "activate_at_height": activate_at},
@@ -320,6 +349,7 @@ def run(base, log_dir, deadline):
         seen = scenario_blocks(node1, sg)
         scenario_restart(node1, seen)
         scenario_reorg(node1, node2, sg, seen)
+        scenario_noop_and_refused(node1, sg)
         scenario_activation(node1, node2, sg)
     finally:
         h.stop_all()
