@@ -2,13 +2,25 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.461,
-      "h1_first": 0.405,
-      "h1_cached": 0.002,
-      "replay_seconds_h1": 0.403,
+      "tip_first": 0.39,
+      "h1_first": 0.001,
+      "h1_cached": 0.001,
+      "replay_seconds_h1": 0.293,
       "replayed_entries_h1": 9,
-      "replay_seconds_tip": 0.459,
+      "replay_seconds_tip": 0.388,
       "replayed_entries_tip": 12
+    },
+    "resend_outcome": "ACCEPTED_CHANGED",
+    "refused_rule": {
+      "admission": "error",
+      "status": null,
+      "reason": {
+        "code": "TX_REJECTED",
+        "message": "Transaction rejected by Tau (rule validation). REJECTED_NOT_ROUTED",
+        "details": {
+          "outcome": "REJECTED_NOT_ROUTED"
+        }
+      }
     },
     "reset_units": [
       "always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).",
@@ -25,9 +37,9 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 0.295,
+      "first": 0.302,
       "replayed_entries": 1,
-      "journal_sequence": 20
+      "journal_sequence": 23
     }
   }
 }

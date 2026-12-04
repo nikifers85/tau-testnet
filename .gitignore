@@ -126,3 +126,4 @@ $RECYCLE.BIN/
 *.lnk
 !docs/evidence/rules_at_block_e2e.txt
 !docs/evidence/rules_at_block_e2e_report.json
+!docs/rules_in_force.md
