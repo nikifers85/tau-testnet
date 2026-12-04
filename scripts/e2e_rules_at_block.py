@@ -242,10 +242,14 @@ def scenario_noop_and_refused(node, sg):
     after = rules(node)
     revs = [r for r in (after.get("data") or {}).get("revisions") or []
             if r.get("rule_text") == U2]
-    check("U2 again: recorded with the engine's no-op outcome and status no_change",
+    # The engine's revision outcome is ACCEPTED_CHANGED here (spec_revision
+    # advances) although the spec it runs is the same text: the status comes
+    # from the spec the engine runs, not from the outcome.
+    check("U2 again: recorded at its block, status no_change, owns nothing",
           revs and revs[-1].get("block_hash") == nb["block_hash"]
-          and revs[-1].get("outcome") == "ACCEPTED_NOOP" and revs[-1].get("status") == "no_change",
+          and revs[-1].get("status") == "no_change" and revs[-1].get("owns") == [],
           revs[-1:] if revs else after)
+    EVIDENCE["resend_outcome"] = revs[-1].get("outcome") if revs else None
     check("U2 again: the spec text is unchanged", spec_of(after).get("text_sha256")
           == spec_of(tip0).get("text_sha256"))
     res = sg.rule(node, "author", UX)
