@@ -55,7 +55,7 @@ The global cap of 4,096 programs is removed. Instead:
 
 ### 5. Engine time per block, ceiling and queue
 
-- **Cached, deterministic steps.** A registered text is built once per node and cached per text in the payment pool. At registration, the screen refuses any reference other than `[t]` and any stream outside the map, so a cached step depends only on its inputs (cf. #115). Measured on the real engine: build plus first step 0.165 s, then 5.8 ms per cached step (median of 20; max 11.7 ms).
+- **Cached, deterministic steps.** A registered text is built once per node and cached per text in the payment pool. At registration, the screen refuses any reference other than `[t]` and any stream outside the map, so a cached step depends only on its inputs (cf. #115). Measured on the pinned engine 6ea436e8: build plus first step 0.223 s, then 9.8 ms per cached step (median of 20; max 12.0 ms).
 - **Per-block budget:** at most 8 builds of texts not yet cached, and at most 256 steps. Due clock work is queued deterministically by `(due_time, holding id)`. What does not fit waits for the next block: a holding is delayed, never skipped. Execute and arrival transactions beyond the budget stay in the mempool.
 - **Build ceiling.** The text limits are checked syntactically when the rule is registered (size at most 4 KiB, only the streams above, at most 64 conjuncts), so admission is deterministic. A validator whose build or step still exceeds its local time limit treats that as a node-local failure: it stops applying the block and retries, as #185 proposes for node-local errors. It does not reject the transaction. A slow node therefore falls behind; it never forks the network.
 
