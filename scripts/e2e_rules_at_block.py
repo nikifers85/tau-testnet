@@ -54,7 +54,10 @@ U1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] )."
 U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
 UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
 UB = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
-GOV = "always ( o30[t]:bv[24] = { 2 }:bv[24] )."
+# Keeps the genesis outputs the activation would otherwise drop (o6 eligibility
+# input echo, o7 miner eligibility, o9 base fee), so the chain goes on after it.
+GOV = ("always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && "
+       "o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).")
 EVIDENCE = {}
 # Whole conjuncts as the engine prints them, not bare numbers (genesis has { 1 }).
 O26_7, O26_3, O26_5 = ("o26[t]:bv[24] = { %d }:bv[24]" % v for v in (7, 3, 5))
