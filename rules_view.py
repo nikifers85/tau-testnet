@@ -46,6 +46,8 @@ def _sha(text: str) -> str:
 
 
 def _revisions(entries) -> list:
+    """The journal's REVISION entries, and each RESET with the units the
+    evaluator was re-initialized from (in that order)."""
     import tau_journal
     out = []
     for e in entries:
@@ -60,7 +62,8 @@ def _revisions(entries) -> list:
             })
         elif e.get("kind") == tau_journal.RESET:
             out.append({"journal_seq": e["seq"], "block_hash": e.get("tip"),
-                        "phase": e.get("phase"), "outcome": "RESET"})
+                        "phase": e.get("phase"), "outcome": "RESET",
+                        "reinitialized_from": [t for t, _ in e.get("units") or []]})
     return out
 
 
@@ -71,7 +74,15 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
     import tau_session
 
     journal = tau_journal.journal_from_rows(rows)
-    journal.verify_chain()
+    entries = journal.entries()
+    if not entries:
+        raise RuntimeError("empty journal slice")
+    # The slice starts at the last RESET (or at entry 1); its links are checked
+    # from there to the head the block's commit record names.
+    tau_journal.verify_entries(entries, start_prev=entries[0].prev,
+                               start_seq=entries[0].seq - 1)
+    if entries[-1].link != commit["journal_head"]:
+        raise RuntimeError("the slice does not end at the block's journal head")
     if commit.get("plan_json"):
         plan = tau_reconstruction.RepresentationPlan.from_json(commit["plan_json"])
         if commit.get("plan_id") and plan.plan_id != commit["plan_id"]:
@@ -146,7 +157,13 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": f"replay of the committed journal failed: {exc}",
                     "block_hash": view["block_hash"], "height": view["height"]}
-        hit = {"running_spec": running, "revisions": _revisions(view["rows"])}
+        history = db.journal_revisions_through(view["head_seq"], commit["journal_head"])
+        if history is None:
+            return {"status": VIEW_UNAVAILABLE,
+                    "reason": "the committed journal changed during the read; retry",
+                    "block_hash": view["block_hash"], "height": view["height"]}
+        running["replay_started_at_reset"] = bool(view.get("starts_at_reset"))
+        hit = {"running_spec": running, "revisions": _revisions(history)}
         with _cache_lock:
             _cache[key] = hit
             while len(_cache) > _CACHE_MAX:
@@ -160,7 +177,7 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
         "height": view["height"],
         "head_height": view["head_height"],
         "journal_head": commit["journal_head"],
-        "journal_sequence": len(view["rows"]),
+        "journal_sequence": view["head_seq"],
         "verified": "every entry replayed in a separate worker and its semantic "
                     "result fingerprint matched the committed journal",
         "cached": cached,

@@ -286,6 +286,10 @@ def init_db():
                 );
             ''')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_blocks_number ON blocks(block_number);')
+            # getrules (bounty 02): find a block's journal head and the last
+            # RESET before it without scanning the journal.
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_tau_journal_link ON tau_journal_v1(link);')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_tau_journal_kind_seq ON tau_journal_v1(kind, seq);')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_blocks_prev_hash ON blocks(previous_hash);')
             
             conn.execute('''
@@ -878,11 +882,16 @@ def committed_view_at(ref):
 
     `ref` is a block hash or a height (int or decimal string). Read under ONE
     lock, so the canonical check, the block's commit record and the journal
-    prefix describe the same committed state. Returns a dict with ``status``:
+    slice describe the same committed state. The slice runs from the last RESET
+    at or before the block's journal head to that head -- all a replay needs
+    (`start_at_last_reset`) -- so the time the lock is held does not grow with
+    the chain, only with the entries since the last activation.
 
-    * ``ok`` -- ``block_hash``, ``height``, ``head_height``, ``commit`` (the
-      block's commit record) and ``rows`` (the journal up to and including the
-      head recorded for that block);
+    Returns a dict with ``status``:
+
+    * ``ok`` -- ``block_hash``, ``height``, ``head_height``, ``commit``,
+      ``head_seq``, ``rows`` (the slice, each with its ``tip``) and
+      ``starts_at_reset``;
     * ``unknown_block`` / ``not_canonical`` -- nothing to answer from;
     * ``not_committed`` -- canonical, but its commit record is absent (the
       journal is being rebuilt, or the chain predates the journal).
@@ -892,56 +901,100 @@ def committed_view_at(ref):
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
+        keys = ("execution_id", "tip", "parent", "journal_head", "allocator_digest",
+                "plan_id", "plan_json", "spec_revision", "time_point", "committed_at")
+        cols = ', '.join('c.' + k for k in keys)
+        head_row = cur.execute(
+            "SELECT value FROM chain_state WHERE key = 'canonical_head_number'").fetchone()
+        try:
+            head_height = int(head_row[0]) if head_row else -1
+        except (TypeError, ValueError):
+            head_height = -1
+        # A commit record exists only for a block on the canonical chain: a
+        # reorganisation rebuilds from genesis and deletes every record first
+        # (reset_committed_journal). So the record is the canonical index, read
+        # by key, and nothing walks the chain while the lock is held. The walk
+        # runs only to explain a block WITHOUT a record.
         if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit() and len(ref) < 20):
             height = int(ref)
-            row = None
-            head = cur.execute(
-                "SELECT value FROM chain_state WHERE key = 'canonical_head_hash'"
-            ).fetchone()
-            for (bh,) in cur.execute(
-                    "SELECT block_hash FROM blocks WHERE block_number = ?", (height,)).fetchall():
-                ok, _ = _canonical_confirmation_locked(cur, bh, height)
-                if ok:
-                    row = (bh, height)
-                    break
-            if row is None:
-                return {"status": "unknown_block" if head else "not_committed"}
+            c = cur.execute(
+                f'SELECT b.block_hash, {cols} FROM blocks b JOIN block_commits_v1 c '
+                'ON c.tip = b.block_hash WHERE b.block_number = ? '
+                'ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1', (height,)).fetchone()
+            if c is None:
+                if height > head_height:
+                    return {"status": "unknown_block"}
+                return {"status": "not_committed", "height": height, "head_height": head_height}
+            block_hash = c[0]
+            c = c[1:]
         else:
             r = cur.execute("SELECT block_hash, block_number FROM blocks WHERE block_hash = ?",
                             (str(ref),)).fetchone()
             if r is None:
                 return {"status": "unknown_block"}
-            row = (r[0], int(r[1]))
-        block_hash, height = row
-        canonical, head_height = _canonical_confirmation_locked(cur, block_hash, height)
-        if not canonical:
-            return {"status": "not_canonical", "block_hash": block_hash,
-                    "height": height, "head_height": head_height}
-        keys = ("execution_id", "tip", "parent", "journal_head", "allocator_digest",
-                "plan_id", "plan_json", "spec_revision", "time_point", "committed_at")
-        c = cur.execute(
-            'SELECT ' + ', '.join(keys) + ' FROM block_commits_v1 WHERE tip = ? '
-            'ORDER BY committed_at DESC, rowid DESC LIMIT 1', (block_hash,)).fetchone()
+            block_hash, height = r[0], int(r[1])
+            c = cur.execute(
+                f'SELECT {cols} FROM block_commits_v1 c WHERE c.tip = ? '
+                'ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1', (block_hash,)).fetchone()
+            if c is None:
+                canonical, head_height = _canonical_confirmation_locked(cur, block_hash, height)
+                if not canonical:
+                    return {"status": "not_canonical", "block_hash": block_hash,
+                            "height": height, "head_height": head_height}
+        missing = {"status": "not_committed", "block_hash": block_hash,
+                   "height": height, "head_height": head_height}
         if c is None:
-            return {"status": "not_committed", "block_hash": block_hash,
-                    "height": height, "head_height": head_height}
+            return missing
         commit = dict(zip(keys, c))
-        rows = _journal_rows(cur) if commit["journal_head"] else []
-        prefix = []
-        for entry in rows:
-            prefix.append(entry)
-            if entry["link"] == commit["journal_head"]:
-                break
-        else:
-            if rows:
-                return {"status": "not_committed", "block_hash": block_hash,
-                        "height": height, "head_height": head_height,
-                        "reason": "the block's journal head is not in the committed journal"}
-        tips = dict(cur.execute("SELECT seq, tip FROM tau_journal_v1").fetchall())
-        for entry in prefix:
-            entry["tip"] = tips.get(entry["seq"])
+        if not commit["journal_head"]:
+            return dict(missing, reason="the block's commit record names no journal head")
+        h = cur.execute("SELECT seq FROM tau_journal_v1 WHERE link = ?",
+                        (commit["journal_head"],)).fetchone()
+        if h is None:
+            return dict(missing, reason="the block's journal head is not in the committed journal")
+        head_seq = int(h[0])
+        r = cur.execute("SELECT MAX(seq) FROM tau_journal_v1 WHERE kind = 'reset' AND seq <= ?",
+                        (head_seq,)).fetchone()
+        first = int(r[0]) if r and r[0] is not None else 1
+        cur.execute(
+            'SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
+            'units, outcome, result_fp, identity, prev, link, tip FROM tau_journal_v1 '
+            'WHERE seq BETWEEN ? AND ? ORDER BY seq', (first, head_seq))
+        rows = []
+        for r in cur.fetchall():
+            rows.append({
+                "seq": int(r[0]), "kind": r[1], "phase": r[2], "rule_text": r[3],
+                "inputs": json.loads(r[4] or "{}"), "target": r[5],
+                "accumulate": bool(r[6]),
+                "units": [tuple(u) for u in json.loads(r[7] or "[]")],
+                "outcome": r[8], "result_fingerprint": r[9],
+                "identity": json.loads(r[10]) if r[10] else None,
+                "prev": r[11], "link": r[12], "tip": r[13],
+            })
         return {"status": "ok", "block_hash": block_hash, "height": height,
-                "head_height": head_height, "commit": commit, "rows": prefix}
+                "head_height": head_height, "commit": commit, "head_seq": head_seq,
+                "rows": rows, "starts_at_reset": first > 1 or (rows and rows[0]["kind"] == "reset")}
+
+
+def journal_revisions_through(head_seq: int, head_link: str):
+    """Every REVISION and RESET entry up to `head_seq`, read in its own short
+    lock (bounty 02). None when the entry at `head_seq` no longer carries
+    `head_link` -- the journal was rebuilt in between, and the caller retries."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        h = cur.execute("SELECT link FROM tau_journal_v1 WHERE seq = ?", (int(head_seq),)).fetchone()
+        if h is None or h[0] != head_link:
+            return None
+        cur.execute(
+            "SELECT seq, kind, phase, rule_text, outcome, tip, units FROM tau_journal_v1 "
+            "WHERE seq <= ? AND kind IN ('revision', 'reset') ORDER BY seq", (int(head_seq),))
+        return [{"seq": int(r[0]), "kind": r[1], "phase": r[2], "rule_text": r[3],
+                 "outcome": r[4], "tip": r[5],
+                 "units": [tuple(u) for u in json.loads(r[6] or "[]")]}
+                for r in cur.fetchall()]
 
 
 def latest_block_commit():

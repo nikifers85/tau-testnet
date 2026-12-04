@@ -15,7 +15,14 @@ separate worker, never from stored text:
      at h3; node2, offline, builds a longer branch B (h3: `o28 = 1`, h4 empty).
      When node1 reconnects it switches to B: block A answers NOT_CANONICAL, the
      tip runs o26 = 3, o27 = 9 and o28 = 1 (never o26 = 5), the answer at h2 is
-     unchanged, and both nodes return the same text at the same block.
+     unchanged, and both nodes return the same text at the same block;
+  4. governance activation: `o26 = 7 && o27 = 9` is sent AGAIN (A, B, A), then
+     a consensus rule update is voted and activated. Main re-initializes the
+     evaluator from the stored units, each text once in first-sent order (A, B),
+     so o26 = 3 is in force again. The view must say exactly that, list the
+     RESET with the units it re-initialized from, replay from that RESET, keep
+     the answer before the activation (o26 = 7), and agree across both nodes
+     and a restart.
 
 Reuses the isolation, provisioning and node harness of scripts/e2e_retractable.py.
 
@@ -47,6 +54,7 @@ U1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] )."
 U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
 UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
 UB = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
+GOV = "always ( o30[t]:bv[24] = { 2 }:bv[24] )."
 EVIDENCE = {}
 # Whole conjuncts as the engine prints them, not bare numbers (genesis has { 1 }).
 O26_7, O26_3, O26_5 = ("o26[t]:bv[24] = { %d }:bv[24]" % v for v in (7, 3, 5))
@@ -64,6 +72,13 @@ class Producer(h.Node):
 
 
 class Rules(h.Signer):
+    def gov(self, node, payload_extra, tx_type):
+        seq, tip = self._envelope(node, "miner")
+        payload = {"tx_type": tx_type, "sender_pubkey": self.pk("miner"),
+                   "sequence_number": seq, "expiration_time": int(time.time()) + 3600,
+                   "expire_at_height": tip + 1000, "fee_limit": "0", **payload_extra}
+        return payload
+
     def rule(self, node, name, text):
         seq, tip = self._envelope(node, name)
         payload = {"tx_type": "user_tx", "sender_pubkey": self.pk(name), "sequence_number": seq,
@@ -208,6 +223,59 @@ def scenario_reorg(node1, node2, sg, seen):
     check("block B at h3 by hash on node1: o28 = 1", has(b3x, O28_1), spec_of(b3x))
 
 
+def scenario_activation(node1, node2, sg):
+    say("4. governance activation re-initializes the evaluator")
+    a2 = send_rule(node1, sg, U1, "A again (o26=7, o27=9)")
+    before = rules(node1)
+    check("A again: o26 = 7 in force", has(before, O26_7, O27_9), spec_of(before))
+    gov = (node1.rpc("getgovernance").get("data") or {})
+    activate_at = int(gov.get("min_activation_height_for_next_update") or node1.height() + 2) + 3
+    upd = sg.gov(node1, {"rule_revisions": [GOV], "activate_at_height": activate_at},
+                 "consensus_rule_update")
+    uid = ((node1.rpc("getupdateid '" + json.dumps(upd) + "'").get("data")) or {}).get("update_id")
+    res = sg.submit(node1, sg.sign("miner", upd))
+    check("governance update admitted", ok(res), json.dumps(res)[:300])
+    check("update mined", produce(node1, node1.height() + 1))
+    vote = sg.gov(node1, {"update_id": uid, "approve": True}, "consensus_rule_vote")
+    res = sg.submit(node1, sg.sign("miner", vote))
+    check("vote admitted", ok(res), json.dumps(res)[:300])
+    check("vote mined", produce(node1, node1.height() + 1))
+    check("chain reaches the activation height",
+          produce(node1, activate_at + 1, allow_empty=True), (node1.height(), activate_at))
+    after = rules(node1)
+    d = after.get("data") or {}
+    resets = [r for r in d.get("revisions") or [] if r.get("outcome") == "RESET"]
+    check("a RESET is in the journal, with the units it re-initialized from",
+          bool(resets) and resets[-1].get("reinitialized_from"), resets[-1:] if resets else after)
+    if resets:
+        units = resets[-1]["reinitialized_from"]
+        EVIDENCE["reset_units"] = units
+        idx = [i for i, t in enumerate(units) if "o26" in t]
+        say(f"  RESET units with o26, in order: {[units[i] for i in idx]}")
+    check("the view replayed from that RESET",
+          spec_of(after).get("replay_started_at_reset") is True, spec_of(after))
+    EVIDENCE["after_activation_o26"] = [c for c in ("{ 3 }", "{ 7 }")
+                                        if "o26[t]:bv[24] = " + c in spec_of(after).get("text", "")]
+    check("after the activation: o26 = 3 in force again, not 7 (A, B, A became A, B)",
+          has(after, O26_3, O27_9, absent=(O26_7,)), spec_of(after))
+    old = rules(node1, a2["block_hash"])
+    check("block before the activation still answers o26 = 7", has(old, O26_7), spec_of(old))
+    check("node2 reaches the same head", wait_until(
+        lambda: node2.head().get("block_hash") == d.get("block_hash"), "node2 head", 300))
+    other = rules(node2, d.get("block_hash"))
+    check("node2: same answer after the activation", answer_key(other) == answer_key(after),
+          (answer_key(other), answer_key(after)))
+    node1.stop()
+    node1.start()
+    check("node1 restarted after the activation", node1.wait_ready())
+    again = rules(node1, d.get("block_hash"))
+    check("restart after the activation: same answer", answer_key(again) == answer_key(after),
+          (answer_key(again), answer_key(after)))
+    EVIDENCE["activation_timing"] = {"first": after["_seconds"],
+                                     "replayed_entries": spec_of(after).get("replayed_entries"),
+                                     "journal_sequence": d.get("journal_sequence")}
+
+
 def run(base, log_dir, deadline):
     base = os.path.abspath(base)
     h.DEADLINE[0] = time.time() + deadline
@@ -229,6 +297,7 @@ def run(base, log_dir, deadline):
         seen = scenario_blocks(node1, sg)
         scenario_restart(node1, seen)
         scenario_reorg(node1, node2, sg, seen)
+        scenario_activation(node1, node2, sg)
     finally:
         h.stop_all()
         json.dump({"failed": h.FAILED, "evidence": EVIDENCE},
