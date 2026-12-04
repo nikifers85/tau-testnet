@@ -1,0 +1,33 @@
+{
+  "failed": [],
+  "evidence": {
+    "timings": {
+      "tip_first": 0.461,
+      "h1_first": 0.405,
+      "h1_cached": 0.002,
+      "replay_seconds_h1": 0.403,
+      "replayed_entries_h1": 9,
+      "replay_seconds_tip": 0.459,
+      "replayed_entries_tip": 12
+    },
+    "reset_units": [
+      "always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).",
+      "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)",
+      "always ( ((i1[t]:bv[24] > i2[t]:bv[24]) && o2[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] <= i2[t]:bv[24]) && o2[t] = { #x000001 }:bv[24]) ).",
+      "always ( ((i3[t]:bv[384] = i4[t]:bv[384]) && o3[t] = { #x0000 }:bv[16]) || ((i3[t]:bv[384] != i4[t]:bv[384]) && o3[t] = { #x0001 }:bv[16]) ).",
+      "always ( ((i1[t]:bv[24] = { #x000000 }:bv[24]) && o4[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] != { #x000000 }:bv[24]) && o4[t] = { #x000001 }:bv[24]) ).",
+      "always (o1[t]:bv[24] = ((i1[t]:bv[24] + { #x000000 }:bv[24]) & ((i1[t]:bv[24] + { #x000000 }:bv[24]) | { #x000000 }:bv[24]))).",
+      "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).",
+      "always ( o26[t]:bv[24] = { 3 }:bv[24] ).",
+      "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
+    ],
+    "after_activation_o26": [
+      "{ 3 }"
+    ],
+    "activation_timing": {
+      "first": 0.295,
+      "replayed_entries": 1,
+      "journal_sequence": 20
+    }
+  }
+}
