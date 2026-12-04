@@ -232,7 +232,8 @@ def scenario_activation(node1, node2, sg):
     activate_at = int(gov.get("min_activation_height_for_next_update") or node1.height() + 2) + 3
     upd = sg.gov(node1, {"rule_revisions": [GOV], "activate_at_height": activate_at},
                  "consensus_rule_update")
-    uid = ((node1.rpc("getupdateid '" + json.dumps(upd) + "'").get("data")) or {}).get("update_id")
+    from consensus.serialization import compute_update_id
+    uid = compute_update_id([GOV], activate_at, None).hex()
     res = sg.submit(node1, sg.sign("miner", upd))
     check("governance update admitted", ok(res), json.dumps(res)[:300])
     check("update mined", produce(node1, node1.height() + 1))
