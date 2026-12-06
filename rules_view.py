@@ -109,10 +109,17 @@ def _strip_parens(t: str) -> str:
     return t
 
 
-def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
-    """Replay the slice in a fresh worker, verifying every entry, and read the
-    engine's spec after each rule so every conjunct of the final spec can be
-    attributed to the rule after which it first appeared."""
+def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> dict:
+    """Replay the slice in a fresh worker, verifying every entry replayed, and
+    read the engine's spec after each rule so every conjunct of the final spec
+    can be attributed to the rule after which it first appeared.
+
+    ``rules_only`` replays the RESET and REVISION entries and skips the STEP
+    entries. Main refuses any rule text, user or governance, that reads another
+    step, so the spec a rule leaves does not depend on the steps between rules.
+    Every replayed revision's semantic fingerprint is still compared with the
+    committed one, so if that ever stops holding the replay diverges, and the
+    caller falls back to the full replay instead of answering."""
     import tau_allocator
     import tau_journal
     import tau_reconstruction
@@ -186,6 +193,8 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
                     owner[c] = entry.seq
                 prev = now
             else:
+                if rules_only:
+                    continue
                 observed = session.evaluate(entry.inputs, multi=True, record=False)
                 outcome = None
             seq, fingerprint = expected[index]
@@ -209,7 +218,9 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None) -> dict:
             "representation": {"plan_id": plan.plan_id},
             "spec_revision": spec.get("spec_revision"),
             "time_point": spec.get("time_point"),
-            "replayed_entries": len(entries),
+            "replayed_entries": len(entries) if not rules_only else sum(
+                1 for e in entries if e.kind != tau_journal.STEP),
+            "mode": "rules_only" if rules_only else "full",
             "replay_seconds": round(elapsed, 3),
         },
         "units": [{"conjunct": c, "owner_seq": owner.get(c),
@@ -270,7 +281,13 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
         baseline = baseline or tau_authority.program_baseline()
         try:
             with _replay_lock:
-                replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd, env=env)
+                try:
+                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
+                                       env=env, rules_only=True)
+                except Exception as fast_exc:  # divergence on the fast path
+                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
+                                       env=env)
+                    replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
         except Exception as exc:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": f"replay of the committed journal failed: {exc}",
