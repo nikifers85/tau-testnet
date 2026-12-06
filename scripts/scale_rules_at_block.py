@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Cost of `getrules` as the committed journal grows (bounty 02, #42).
 
-One real node with the NATIVE engine and worker-backed authority. Three
-accounts send ordinary rule transactions, one each per block; rule k writes
-`o(26 + k mod 20) = k`, so later rules keep displacing earlier ones and the spec
-stays about 20 conjuncts wide while the journal grows. At each checkpoint
-(50, 100, 200 rules) it measures, over RPC:
+One real node with the NATIVE engine and worker-backed authority. Main caps
+the shared user rules at 10 (the consensus rule budget), so the journal does
+not grow with rules: it grows with blocks, by the steps each block commits.
+So: 9 user rules (rule k writes `o(26 + k mod 5) = k`, so later rules displace
+earlier ones), then empty blocks. At each checkpoint (100, 300, 600 blocks) it
+measures, over RPC:
 
   * the first answer at the tip (a fresh replay of the whole journal),
   * the same answer again (cache),
@@ -32,8 +33,9 @@ import e2e_rules_at_block as rab  # noqa: E402  (ports, Producer, Rules, rules()
 
 say, check, ok, produce = h.say, h.check, h.ok, h.produce
 AUTHORS = ("author", "pad1", "pad2")
-CHECKPOINTS = (50, 100, 200)
-STREAMS = 20
+CHECKPOINTS = (100, 300, 600)
+STREAMS = 5
+RULES = 9
 
 
 def rule(k):
@@ -58,42 +60,49 @@ def run(base, log_dir, deadline):
         if not node.wait_ready():
             return 2
         k = 0
-        for cp in CHECKPOINTS:
-            while k < cp:
-                for name in AUTHORS:
-                    if k >= cp:
-                        break
-                    res = sg.rule(node, name, rule(k))
-                    if not ok(res):
-                        check(f"rule {k} admitted", False, json.dumps(res)[:300])
-                        return 1
-                    k += 1
-                if not produce(node, node.height() + 1):
-                    check(f"block after rule {k} mined", False)
+        while k < RULES:
+            for name in AUTHORS:
+                if k >= RULES:
+                    break
+                res = sg.rule(node, name, rule(k))
+                if not ok(res):
+                    check(f"rule {k} admitted", False, json.dumps(res)[:300])
                     return 1
-                heads[k] = node.head()
+                k += 1
+            if not produce(node, node.height() + 1):
+                check(f"block after rule {k} mined", False)
+                return 1
+        newest = {26 + j % STREAMS: j for j in range(RULES)}
+        t0 = time.time()
+        for cp in CHECKPOINTS:
+            while node.height() < cp:
+                if not produce(node, node.height() + 1, allow_empty=True):
+                    check(f"empty block {node.height() + 1} mined", False)
+                    return 1
+                if node.height() % 25 == 0:
+                    heads[node.height()] = node.head()
+            heads[cp] = node.head()
             tip = rab.rules(node)
             again = rab.rules(node)
-            mid_k = min(heads, key=lambda x: abs(x - cp // 2))
-            mid = rab.rules(node, heads[mid_k]["block_hash"])
+            mid_h = min(heads, key=lambda x: abs(x - cp // 2))
+            mid = rab.rules(node, heads[mid_h]["block_hash"])
             text = rab.spec_of(tip).get("text", "")
-            newest = {26 + j % STREAMS: j for j in range(cp)}
-            check(f"{cp} rules: the newest rule of every stream is in force",
+            check(f"{cp} blocks: the newest rule of every stream is in force",
                   all("o%d[t]:bv[24] = { %d }:bv[24]" % (o, j) in text for o, j in newest.items()))
             d = tip.get("data") or {}
             in_force = sum(1 for r in d.get("revisions") or [] if r.get("status") == "in_force")
-            check(f"{cp} rules: exactly {min(cp, STREAMS)} user rules in force",
-                  in_force == min(cp, STREAMS), in_force)
+            check(f"{cp} blocks: exactly {STREAMS} user rules in force", in_force == STREAMS, in_force)
             row = {
-                "rules": cp,
+                "blocks": cp,
                 "journal_entries": d.get("journal_sequence"),
                 "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
                 "tip_first_s": tip["_seconds"],
                 "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
                 "tip_cached_s": again["_seconds"],
-                "mid_rules": mid_k,
+                "mid_height": mid_h,
                 "mid_replayed_entries": rab.spec_of(mid).get("replayed_entries"),
                 "mid_first_s": mid["_seconds"],
+                "wall_s_since_rules": round(time.time() - t0, 1),
             }
             results.append(row)
             say(f"  {row}")
