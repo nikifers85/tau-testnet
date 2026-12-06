@@ -17,11 +17,18 @@ engine runs after a canonical block, and what each rule became.
 4. The replayed `spec_revision` must equal the commit record's. The worker is
    disposed. The live evaluator is never queried and no stored text is read.
 
+By default only the RESET and REVISION entries are replayed: main refuses any
+rule text that reads another step, so the spec a rule leaves does not depend on
+the steps between rules, and every replayed revision is still checked against
+its committed fingerprint. If that check ever fails, the full replay (every
+entry) runs instead. The cost of a first answer is therefore bounded by the
+rule budget, not by the length of the chain (`docs/evidence/rules_at_block_scale.md`).
+
 Answers are cached by `journal_head`. One replay runs at a time.
 
 ## Fields
 
-- `running_spec`: `text` (the engine's runtime representation), `text_sha256`,
+- `running_spec`: `text` (the engine's runtime representation), `text_sha256`, `mode` (`rules_only` or `full`),
   `spec_revision`, `time_point`, `replayed_entries`, `replay_seconds`,
   `replay_started_at_reset`.
 - `units`: each top-level conjunct of `running_spec.text`, with `owner_seq`

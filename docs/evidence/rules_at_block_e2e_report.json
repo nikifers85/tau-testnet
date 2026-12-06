@@ -2,13 +2,13 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.39,
+      "tip_first": 0.338,
       "h1_first": 0.001,
       "h1_cached": 0.001,
-      "replay_seconds_h1": 0.293,
-      "replayed_entries_h1": 9,
-      "replay_seconds_tip": 0.388,
-      "replayed_entries_tip": 12
+      "replay_seconds_h1": 0.309,
+      "replayed_entries_h1": 7,
+      "replay_seconds_tip": 0.335,
+      "replayed_entries_tip": 8
     },
     "resend_outcome": "ACCEPTED_CHANGED",
     "refused_rule": {
@@ -37,7 +37,7 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 0.302,
+      "first": 0.3,
       "replayed_entries": 1,
       "journal_sequence": 23
     }
