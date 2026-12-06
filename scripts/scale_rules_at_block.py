@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Cost of `getrules` as the committed journal grows (bounty 02, #42).
+
+One real node with the NATIVE engine and worker-backed authority. Three
+accounts send ordinary rule transactions, one each per block; rule k writes
+`o(26 + k mod 20) = k`, so later rules keep displacing earlier ones and the spec
+stays about 20 conjuncts wide while the journal grows. At each checkpoint
+(50, 100, 200 rules) it measures, over RPC:
+
+  * the first answer at the tip (a fresh replay of the whole journal),
+  * the same answer again (cache),
+  * the first answer at a block halfway down the chain (a fresh, shorter replay),
+
+and checks that the newest rule of every stream is the one in force.
+
+USAGE
+    python scripts/scale_rules_at_block.py provision --dir .local/rab-scale
+    TAU_NATIVE_PATH=<dir> python scripts/scale_rules_at_block.py run --dir .local/rab-scale
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import e2e_retractable as h  # noqa: E402
+import e2e_rules_at_block as rab  # noqa: E402  (ports, Producer, Rules, rules())
+
+say, check, ok, produce = h.say, h.check, h.ok, h.produce
+AUTHORS = ("author", "pad1", "pad2")
+CHECKPOINTS = (50, 100, 200)
+STREAMS = 20
+
+
+def rule(k):
+    return "always ( o%d[t]:bv[24] = { %d }:bv[24] )." % (26 + k % STREAMS, k)
+
+
+def run(base, log_dir, deadline):
+    base = os.path.abspath(base)
+    h.DEADLINE[0] = time.time() + deadline
+    keys = json.load(open(os.path.join(base, "keys.json")))
+    node = rab.Producer("node1", base, keys, os.path.join(log_dir, "rab-scale-node1.log"),
+                        mining=False)
+    h.assert_isolated(base, node.paths())
+    if os.path.exists(node.db_path):
+        raise SystemExit(f"REFUSING: {node.db_path} exists; re-provision")
+    import atexit
+    atexit.register(h.stop_all)
+    sg = rab.Rules(keys, node.tree)
+    results, heads = [], {}
+    try:
+        node.start()
+        if not node.wait_ready():
+            return 2
+        k = 0
+        for cp in CHECKPOINTS:
+            while k < cp:
+                for name in AUTHORS:
+                    if k >= cp:
+                        break
+                    res = sg.rule(node, name, rule(k))
+                    if not ok(res):
+                        check(f"rule {k} admitted", False, json.dumps(res)[:300])
+                        return 1
+                    k += 1
+                if not produce(node, node.height() + 1):
+                    check(f"block after rule {k} mined", False)
+                    return 1
+                heads[k] = node.head()
+            tip = rab.rules(node)
+            again = rab.rules(node)
+            mid_k = min(heads, key=lambda x: abs(x - cp // 2))
+            mid = rab.rules(node, heads[mid_k]["block_hash"])
+            text = rab.spec_of(tip).get("text", "")
+            newest = {26 + j % STREAMS: j for j in range(cp)}
+            check(f"{cp} rules: the newest rule of every stream is in force",
+                  all("o%d[t]:bv[24] = { %d }:bv[24]" % (o, j) in text for o, j in newest.items()))
+            d = tip.get("data") or {}
+            in_force = sum(1 for r in d.get("revisions") or [] if r.get("status") == "in_force")
+            check(f"{cp} rules: exactly {min(cp, STREAMS)} user rules in force",
+                  in_force == min(cp, STREAMS), in_force)
+            row = {
+                "rules": cp,
+                "journal_entries": d.get("journal_sequence"),
+                "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
+                "tip_first_s": tip["_seconds"],
+                "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
+                "tip_cached_s": again["_seconds"],
+                "mid_rules": mid_k,
+                "mid_replayed_entries": rab.spec_of(mid).get("replayed_entries"),
+                "mid_first_s": mid["_seconds"],
+            }
+            results.append(row)
+            say(f"  {row}")
+    finally:
+        h.stop_all()
+        json.dump({"failed": h.FAILED, "results": results},
+                  open(os.path.join(base, "scale.json"), "w"), indent=2)
+    return 1 if h.FAILED else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("mode", choices=["provision", "run"])
+    p.add_argument("--dir", default=os.path.join(h.REPO, ".local", "rab-scale"))
+    p.add_argument("--log-dir", default=os.path.join(h.REPO, ".local"))
+    p.add_argument("--deadline", type=int, default=3000)
+    a = p.parse_args(argv)
+    os.makedirs(a.log_dir, exist_ok=True)
+    if a.mode == "provision":
+        return h.provision(a.dir, False)
+    h.require_native()
+    return run(a.dir, a.log_dir, a.deadline)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
