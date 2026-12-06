@@ -3,10 +3,11 @@
 
 One real node with the NATIVE engine and worker-backed authority. Main caps
 the shared user rules at 10 (the consensus rule budget), so the journal does
-not grow with rules: it grows with blocks, by the steps each block commits.
-So: 9 user rules (rule k writes `o(26 + k mod 5) = k`, so later rules displace
-earlier ones), then empty blocks. At each checkpoint (100, 300, 600 blocks) it
-measures, over RPC:
+not grow with rules. Empty blocks add nothing either (measured: 100 empty
+blocks, 0 entries). It grows with the transactions the engine steps. So: 9 user
+rules (rule k writes `o(26 + k mod 5) = k`, so later rules displace earlier
+ones), then ordinary transfers, three per block. At each checkpoint (60, 180,
+360 transfers) it measures, over RPC:
 
   * the first answer at the tip (a fresh replay of the whole journal),
   * the same answer again (cache),
@@ -33,7 +34,7 @@ import e2e_rules_at_block as rab  # noqa: E402  (ports, Producer, Rules, rules()
 
 say, check, ok, produce = h.say, h.check, h.ok, h.produce
 AUTHORS = ("author", "pad1", "pad2")
-CHECKPOINTS = (100, 300, 600)
+CHECKPOINTS = (60, 180, 360)
 STREAMS = 5
 RULES = 9
 
@@ -74,32 +75,41 @@ def run(base, log_dir, deadline):
                 return 1
         newest = {26 + j % STREAMS: j for j in range(RULES)}
         t0 = time.time()
+        sent = 0
         for cp in CHECKPOINTS:
-            while node.height() < cp:
-                if not produce(node, node.height() + 1, allow_empty=True):
-                    check(f"empty block {node.height() + 1} mined", False)
+            while sent < cp:
+                for name in AUTHORS:
+                    res = sg.transfer(node, name, "miner", 1)
+                    if not ok(res):
+                        check(f"transfer {sent} admitted", False, json.dumps(res)[:300])
+                        return 1
+                    sent += 1
+                if not produce(node, node.height() + 1):
+                    check(f"block after transfer {sent} mined", False)
                     return 1
-                if node.height() % 25 == 0:
-                    heads[node.height()] = node.head()
-            heads[cp] = node.head()
+                heads[sent] = node.head()
             tip = rab.rules(node)
             again = rab.rules(node)
             mid_h = min(heads, key=lambda x: abs(x - cp // 2))
             mid = rab.rules(node, heads[mid_h]["block_hash"])
             text = rab.spec_of(tip).get("text", "")
-            check(f"{cp} blocks: the newest rule of every stream is in force",
+            check(f"{cp} transfers: the newest rule of every stream is in force",
                   all("o%d[t]:bv[24] = { %d }:bv[24]" % (o, j) in text for o, j in newest.items()))
             d = tip.get("data") or {}
-            in_force = sum(1 for r in d.get("revisions") or [] if r.get("status") == "in_force")
-            check(f"{cp} blocks: exactly {STREAMS} user rules in force", in_force == STREAMS, in_force)
+            mine = {rule(j) for j in range(RULES)}
+            in_force = sum(1 for r in d.get("revisions") or []
+                           if r.get("rule_text") in mine and r.get("status") == "in_force")
+            check(f"{cp} transfers: exactly {STREAMS} of the 9 user rules in force",
+                  in_force == STREAMS, in_force)
             row = {
-                "blocks": cp,
+                "transfers": cp,
+                "height": node.height(),
                 "journal_entries": d.get("journal_sequence"),
                 "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
                 "tip_first_s": tip["_seconds"],
                 "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
                 "tip_cached_s": again["_seconds"],
-                "mid_height": mid_h,
+                "mid_transfers": mid_h,
                 "mid_replayed_entries": rab.spec_of(mid).get("replayed_entries"),
                 "mid_first_s": mid["_seconds"],
                 "wall_s_since_rules": round(time.time() - t0, 1),
