@@ -39,6 +39,16 @@ STREAMS = 5
 RULES = 9
 
 
+def retry(fn, tries=20):
+    """ADMISSION_UNAVAILABLE is transient (authority warming up): resubmit."""
+    for _ in range(tries):
+        res = fn()
+        if (res.get("error") or {}).get("code") != "ADMISSION_UNAVAILABLE":
+            return res
+        time.sleep(2.0)
+    return res
+
+
 def rule(k):
     return "always ( o%d[t]:bv[24] = { %d }:bv[24] )." % (26 + k % STREAMS, k)
 
@@ -65,7 +75,7 @@ def run(base, log_dir, deadline):
             for name in AUTHORS:
                 if k >= RULES:
                     break
-                res = sg.rule(node, name, rule(k))
+                res = retry(lambda: sg.rule(node, name, rule(k)))
                 if not ok(res):
                     check(f"rule {k} admitted", False, json.dumps(res)[:300])
                     return 1
@@ -79,7 +89,7 @@ def run(base, log_dir, deadline):
         for cp in CHECKPOINTS:
             while sent < cp:
                 for name in AUTHORS:
-                    res = sg.transfer(node, name, "miner", 1)
+                    res = retry(lambda: sg.transfer(node, name, "miner", 1))
                     if not ok(res):
                         check(f"transfer {sent} admitted", False, json.dumps(res)[:300])
                         return 1
