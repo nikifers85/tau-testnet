@@ -6,16 +6,16 @@
 [isolation] node2 db: /home/claude/tau-testnet/.local/rab-e2e/node2/data/node.db
 [isolation] node2 genesis: /home/claude/tau-testnet/.local/rab-e2e/node2/data/genesis.json
 [isolation] node2 identity: /home/claude/tau-testnet/.local/rab-e2e/node2/data/identity.key
-[node1] started pid=2422 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+[node1] started pid=5418 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
 1. tip and earlier blocks
   PASS  genesis tip: answered from the journal  [{'status': 'ok', 'command': 'getrules', 'data': {'status': 'ok', 'block_hash': '6dfcd68c48585ea53ea2a1913aa35aff620ac24a4c0de3063234106058e0c87c', 'height': 0, 'head_height': 0, 'journal_head': 'a907b5cf96a8286a', 'journal_sequence': 6, 'verified': {'mode': 'rules_only', 'entries_replayed': 6, 'checks': "hash links to the block's journal head; the semantic result fingerprint of every replayed entry; spec_revision against the block's commit record"}, 'cached': False, 'running_spec': {'text': "always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && (o0[t]:tau' = 0 || i0[t]:tau != 0) && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = {  …
-  PASS  unit 1 (o26=7, o27=9): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "f77849f13d75479e7e1e3fd92ac5eb70f56e10ad70c6b78dbab5231f839cb1c2"}}]
+  PASS  unit 1 (o26=7, o27=9): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "d46130eeea56bb766114c2594659be9e1430bcc94128caa6b2882e2533e1807f"}}]
   PASS  unit 1 (o26=7, o27=9): mined
-  PASS  unit 2 (o26=3): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "f51e0490c553101cadeff09a8a0b918a8f2884df2304da6c182ef91e57a0b476"}}]
+  PASS  unit 2 (o26=3): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "4af136d42a2731ca8c34e65310b521fb36291d17dc67f747b89d6a0956a8dfbe"}}]
   PASS  unit 2 (o26=3): mined
   PASS  tip: o26 = 3 and o27 = 9, never o26 = 7  [spec text elided; full text in getrules]
-  PASS  tip: read at the head block  [8b62fa2f01965643db151b737ba34e54bb8280400472d6f9caee9193288cb26b]
-  PASS  tip: both rules in the journal, with the block that committed each  [[{'journal_seq': 7, 'block_hash': '745c1c3d0bcb7579fd651256998e7512c304d2de28fc8d1f85ff0e3802ab702e', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'd785155bd830132def2359c29f6b4ecb58e1f9aebdd38244371665b237167844', 'rule_text': 'always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'origin': 'transaction', 'submitter': '831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111', 'tx_index': 0, 'tx_hash': 'f77849f13d75479e7e1e3fd92ac5eb70f56e10ad70c6b78dbab5231f839cb1c2', 'attribution': 'block_position', 'status': 'partially_displace …
+  PASS  tip: read at the head block  [a9188b3527fec944161df363a789071fa8af044a8e285b69a18a54706926810c]
+  PASS  tip: both rules in the journal, with the block that committed each  [[{'journal_seq': 7, 'block_hash': '20b697d79c21b56172d905b0b7041ce0a85cab13571b6853178f18255427da91', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': 'd785155bd830132def2359c29f6b4ecb58e1f9aebdd38244371665b237167844', 'rule_text': 'always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'origin': 'transaction', 'submitter': '831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111', 'tx_index': 0, 'tx_hash': 'd46130eeea56bb766114c2594659be9e1430bcc94128caa6b2882e2533e1807f', 'attribution': 'block_position', 'status': 'partially_displace …
   PASS  tip: the engine's outcome for each  [['ACCEPTED_CHANGED', 'ACCEPTED_CHANGED']]
   PASS  per rule: U1 partially displaced, owns only o27 = 9  [('partially_displaced', ['o27[t]:bv[24] = { 9 }:bv[24]'])]
   PASS  per rule: U2 in force, owns o26 = 3  [('in_force', ['o26[t]:bv[24] = { 3 }:bv[24]'])]
@@ -25,68 +25,68 @@
   PASS  block h1 by height: same answer
   PASS  h1 runs an earlier spec_revision than the tip  [(7, 8)]
   PASS  block before h1: neither rule  [spec text elided; full text in getrules]
-  timings: {'tip_first': 0.35, 'h1_first': 0.001, 'h1_cached': 0.001, 'replay_seconds_h1': 0.339, 'replayed_entries_h1': 7, 'replay_seconds_tip': 0.348, 'replayed_entries_tip': 8}
+  timings: {'tip_first': 0.372, 'h1_first': 0.001, 'h1_cached': 0.001, 'replay_seconds_h1': 0.321, 'replayed_entries_h1': 7, 'replay_seconds_tip': 0.369, 'replayed_entries_tip': 8}
 1b. who sent each rule, the account view, and the two replays
-  PASS  each rule is tied to its transaction and sender by block position  [{'always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).': ('block_position', 'f77849f13d75479e7e1e3fd92ac5eb70f56e10ad70c6b78dbab5231f839cb1c2'), 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).': ('block_position', 'f51e0490c553101cadeff09a8a0b918a8f2884df2304da6c182ef91e57a0b476')}]
-  PASS  U1 names the transaction that displaced its o26 = 7  [[{'journal_seq': 10, 'tx_hash': 'f51e0490c553101cadeff09a8a0b918a8f2884df2304da6c182ef91e57a0b476', 'block_hash': '8b62fa2f01965643db151b737ba34e54bb8280400472d6f9caee9193288cb26b'}]]
+  PASS  each rule is tied to its transaction and sender by block position  [{'always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).': ('block_position', 'd46130eeea56bb766114c2594659be9e1430bcc94128caa6b2882e2533e1807f'), 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).': ('block_position', '4af136d42a2731ca8c34e65310b521fb36291d17dc67f747b89d6a0956a8dfbe')}]
+  PASS  U1 names the transaction that displaced its o26 = 7  [[{'journal_seq': 10, 'tx_hash': '4af136d42a2731ca8c34e65310b521fb36291d17dc67f747b89d6a0956a8dfbe', 'block_hash': 'a9188b3527fec944161df363a789071fa8af044a8e285b69a18a54706926810c'}]]
   PASS  genesis rules are listed as genesis, not as anyone's  [{'transaction', 'genesis'}]
   PASS  the text is canonical: address streams at bv[384], none interned  [always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && (o0[t]:tau' = 0 || i0[t]:tau != 0) && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o6[t]:bv[16] = i10[t]:bv[16] && (o2[t]:bv[24] = 0 && i2[t]:bv[24] < i1[t]:bv[24] || o2[t]:bv[24] = { 1 }:bv[24] && i2[t]:bv[24] !< ]
   PASS  the default answer came from the rules-only replay, with no fallback  [spec text elided; full text in getrules]
   PASS  tip: replaying every entry gives the same text as replaying the rules only  [('full', 12, 8)]
   PASS  h1: replaying every entry gives the same text as replaying the rules only  [('full', 9, 7)]
-  PASS  pad1 o5 policy: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "ed37a08a8ed010b8225efa4cce9de27cc4836dff11d73e6c5f3bd885ba07d160"}}]
+  PASS  pad1 o5 policy: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "6292092640e6b927f314924123acad80c10c941b8ce024960b8937fea917e770"}}]
   PASS  pad1 o5 policy: mined
   PASS  an o5 policy does not enter the shared spec or the journal's rules
-  PASS  getrules <author>: exactly the author's two rules, no registry rule  [{'available': True, 'as_of_block': 'dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', 'top': 0, 'chain': [{'level': 0, 'name': 'R0', 'rule': None, 'judged_by': None}], 'other_clauses': [], 'rule_change_requests': [], 'note': 'failure_reason of a request is node-local'}]
-  PASS  getrules <pad1>: no shared-spec rule; its o5 policy is R0, judged by nothing  [{'available': True, 'as_of_block': 'dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', 'top': 0, 'chain': [{'level': 0, 'name': 'R0', 'rule': {'stream': 5, 'body': '(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )', 'sha256': 'b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17'}, 'judged_by': None}], 'other_clauses': [], 'rule_change_requests': [], 'note': 'failure_reason of a request is node-local'}]
+  PASS  getrules <author>: exactly the author's two rules, no registry rule  [{'available': True, 'as_of_block': 'f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', 'top': 0, 'chain': [{'level': 0, 'name': 'R0', 'rule': None, 'judged_by': None}], 'other_clauses': [], 'rule_change_requests': [], 'note': 'failure_reason of a request is node-local'}]
+  PASS  getrules <pad1>: no shared-spec rule; its o5 policy is R0, judged by nothing  [{'available': True, 'as_of_block': 'f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', 'top': 0, 'chain': [{'level': 0, 'name': 'R0', 'rule': {'stream': 5, 'body': '(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )', 'sha256': 'b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17'}, 'judged_by': None}], 'other_clauses': [], 'rule_change_requests': [], 'note': 'failure_reason of a request is node-local'}]
   PASS  at an earlier block the registry part says it is not available  [{'available': False, 'reason': 'the clause registry is stored at the canonical tip only'}]
 2. restart
-[node1] started pid=2484 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+[node1] started pid=5480 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
   PASS  node1 restarted
-  PASS  restart: h1 same block, sha256 and spec_revision  [(('745c1c3d0bcb7579fd651256998e7512c304d2de28fc8d1f85ff0e3802ab702e', '5df97e4e1169d2648af9bf1857603d78a5da0601eeb8bc5f862bebf4353d1a73', 7), ('745c1c3d0bcb7579fd651256998e7512c304d2de28fc8d1f85ff0e3802ab702e', '5df97e4e1169d2648af9bf1857603d78a5da0601eeb8bc5f862bebf4353d1a73', 7))]
-  PASS  restart: tip same block, sha256 and spec_revision  [(('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
+  PASS  restart: h1 same block, sha256 and spec_revision  [(('20b697d79c21b56172d905b0b7041ce0a85cab13571b6853178f18255427da91', '5df97e4e1169d2648af9bf1857603d78a5da0601eeb8bc5f862bebf4353d1a73', 7), ('20b697d79c21b56172d905b0b7041ce0a85cab13571b6853178f18255427da91', '5df97e4e1169d2648af9bf1857603d78a5da0601eeb8bc5f862bebf4353d1a73', 7))]
+  PASS  restart: tip same block, sha256 and spec_revision  [(('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
 3. reorganisation over p2p
-[node2] started pid=2500 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
+[node2] started pid=5496 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
   PASS  node2 ready
   PASS  node2 syncs to h2
-  PASS  node2: same answer at h2 as node1  [(('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
-  PASS  branch A: o26=5 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "d123c97a7f2143076b6083079f004f4c1e454a97fd9933e75e98200538fd1e9d"}}]
+  PASS  node2: same answer at h2 as node1  [(('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
+  PASS  branch A: o26=5 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "8ece235c24c68065a70502363f5d79b5487cbe4ed7e88b003bfb6195c4e279e0"}}]
   PASS  branch A: o26=5 at h3: mined
   PASS  branch A tip: o26 = 5  [spec text elided; full text in getrules]
-[node2] started pid=2531 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
+[node2] started pid=5526 rpc=64762 p2p=64782 log=/home/claude/tau-testnet/.local/rab-e2e-node2.log
   PASS  node2 restarted alone
-  PASS  branch B: o28=1 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "5f479a4f1831c02f89416272d911cbc6dced54867bc64fd9057de7b3ab6f8186"}}]
+  PASS  branch B: o28=1 at h3: admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "ef87029d9335f618278055b9c5ba59baee0d890c44209152c6b101dd77425ed8"}}]
   PASS  branch B: o28=1 at h3: mined
   PASS  branch B: h4 (empty)
   PASS  branch B is longer
-[node1] started pid=2558 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+[node1] started pid=5552 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
   PASS  node1 restarted, connected to node2
-  PASS  node1 reorganises onto branch B  [06526071441ef3ceddbf4bd81f79620ba670ff8c60e0e64f29a8531565618c7a]
-  PASS  orphaned block A answers NOT_CANONICAL  [{'status': 'error', 'command': 'getrules', 'error': {'code': 'NOT_CANONICAL', 'message': 'not_canonical', 'details': {'status': 'not_canonical', 'block_hash': '3d20994054677a9689c12ede63353726f65c6db467743668aa0125d65027303f', 'height': 4, 'head_height': 5}}, '_seconds': 0.001}]
+  PASS  node1 reorganises onto branch B  [c81673d0273e635549fef2490947352b9a8da19ef6c320566252a7e527bf59da]
+  PASS  orphaned block A answers NOT_CANONICAL  [{'status': 'error', 'command': 'getrules', 'error': {'code': 'NOT_CANONICAL', 'message': 'not_canonical', 'details': {'status': 'not_canonical', 'block_hash': '0ccc70f962b1bbe59a49fca26b68558d258763d299e8c6b80ed89c2c7bd868d9', 'height': 4, 'head_height': 5}}, '_seconds': 0.002}]
   PASS  node1 tip: o26 = 3, o27 = 9, o28 = 1, never o26 = 5  [spec text elided; full text in getrules]
-  PASS  node1 and node2 agree at the new tip  [(('06526071441ef3ceddbf4bd81f79620ba670ff8c60e0e64f29a8531565618c7a', 'ae2fda2804e2723d448aa54d901f6c329ad4caa0f843b3b6cab0d65a643ff397', 9), ('06526071441ef3ceddbf4bd81f79620ba670ff8c60e0e64f29a8531565618c7a', 'ae2fda2804e2723d448aa54d901f6c329ad4caa0f843b3b6cab0d65a643ff397', 9))]
+  PASS  node1 and node2 agree at the new tip  [(('c81673d0273e635549fef2490947352b9a8da19ef6c320566252a7e527bf59da', 'ae2fda2804e2723d448aa54d901f6c329ad4caa0f843b3b6cab0d65a643ff397', 9), ('c81673d0273e635549fef2490947352b9a8da19ef6c320566252a7e527bf59da', 'ae2fda2804e2723d448aa54d901f6c329ad4caa0f843b3b6cab0d65a643ff397', 9))]
   PASS  journal after the reorg: UB recorded, UA gone
-  PASS  answer at h2 unchanged by the reorg  [(('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
+  PASS  answer at h2 unchanged by the reorg  [(('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8), ('f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660', '6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2', 8))]
   PASS  block B at h3 by hash on node1: o28 = 1  [spec text elided; full text in getrules]
 4a. a rule that changes nothing, and a rule the engine refuses
-  PASS  U2 again (already in force): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "ee53e85eff7babaea1fac2c103ef75911b358342dc8b576c24be1e6b032a6d0d"}}]
+  PASS  U2 again (already in force): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "a03ff99e148689340e479c911e95a6d5e73356e2462aaf3524c6817f771bb3c8"}}]
   PASS  U2 again (already in force): mined
-  PASS  U2 again: recorded at its block, status no_change, owns nothing  [[{'journal_seq': 18, 'block_hash': '2e0b472809e55f92c1545c8c3cdb30000319369337444fe26b46345786274c0c', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '30e0e02211c7563b2cec8de7e451dcd5a909d63cc9addd62ccd3616c1e1aadcb', 'rule_text': 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'origin': 'transaction', 'submitter': '831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111', 'tx_index': 0, 'tx_hash': 'ee53e85eff7babaea1fac2c103ef75911b358342dc8b576c24be1e6b032a6d0d', 'attribution': 'block_position', 'status': 'no_change', 'owns': [], 'displaced_by': []}]]
+  PASS  U2 again: recorded at its block, status no_change, owns nothing  [[{'journal_seq': 18, 'block_hash': 'cbd9f254db9bbb579e9840746e71e07ba5f0e219d6544a5d3b390deaf359cfaf', 'phase': 'speculative', 'outcome': 'ACCEPTED_CHANGED', 'rule_sha256': '30e0e02211c7563b2cec8de7e451dcd5a909d63cc9addd62ccd3616c1e1aadcb', 'rule_text': 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'origin': 'transaction', 'submitter': '831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111', 'tx_index': 0, 'tx_hash': 'a03ff99e148689340e479c911e95a6d5e73356e2462aaf3524c6817f771bb3c8', 'attribution': 'block_position', 'status': 'no_change', 'owns': [], 'displaced_by': []}]]
   PASS  U2 again: the spec text is unchanged
   refused rule: {'admission': 'error', 'status': None, 'reason': {'code': 'TX_REJECTED', 'message': 'Transaction rejected by Tau (rule validation). REJECTED_NOT_ROUTED', 'details': {'outcome': 'REJECTED_NOT_ROUTED'}}}
   PASS  a refused rule never reaches a canonical block (dropped or not admitted)  [{'admission': {'status': 'error', 'command': 'sendtx', 'error': {'code': 'TX_REJECTED', 'message': 'Transaction rejected by Tau (rule validation). REJECTED_NOT_ROUTED', 'details': {'outcome': 'REJECTED_NOT_ROUTED'}}}}]
   PASS  and the rules in force are unchanged by it
 4. governance activation re-initializes the evaluator
-  PASS  A again (o26=7, o27=9): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "2748982108fbdb845f7f0769cb0604b88756622f914a0a96f0f5ad8065dd2c3d"}}]
+  PASS  A again (o26=7, o27=9): admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "78bd0641e83e956dc154defef80612bf078660c44256a2bf0bb7c6adafb673ab"}}]
   PASS  A again (o26=7, o27=9): mined
   PASS  A again: o26 = 7 in force  [spec text elided; full text in getrules]
   PASS  per rule before the activation: U1, U2, U2, U1 = partially displaced, displaced, no_change, in force  [[('always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'partially_displaced'), ('always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'displaced'), ('always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'no_change'), ('always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'in_force')]]
-  PASS  governance update admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "5da38efd733f1f012e97265c19c85ea7cc15078bdf6726710ccae94ff17555c8", "update_id": "1438249ad276b4d50d679a2e0c54c6d4f7f99d16ab1b79b5fa9631964eb7e029"}}]
+  PASS  governance update admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "08012506a9194e50d0b81770eb4cda9c4a0572cf51d7a17286af3a0c439aef9c", "update_id": "1438249ad276b4d50d679a2e0c54c6d4f7f99d16ab1b79b5fa9631964eb7e029"}}]
   PASS  update mined
-  PASS  vote admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "eadc229939d906fd4c32949ffb4edc4618f32211569084ca9b68443d7d1d61d7"}}]
+  PASS  vote admitted  [{"status": "ok", "command": "sendtx", "data": {"message": "Transaction queued.", "tx_hash": "08ab9270ef06fcdb612d6a32c9eb4989437ec1d0881029bb752466445d35ef1f"}}]
   PASS  vote mined
   PASS  chain reaches the activation height  [(14, 13)]
-  PASS  a RESET is in the journal, with the units it re-initialized from  [[{'journal_seq': 25, 'block_hash': '20aedbaafbb152cca3a7a6c16b55970259e8843d244c35ccccbf6c23cb941a64', 'phase': 'speculative', 'outcome': 'RESET', 'reinitialized_from': ['always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).', '((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)', 'always ( ((i1[t]:bv[24] > i2[t]:bv[24]) && o2[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] <= i2[t]:bv[24]) && o2[t] = { #x000001 }:bv[24]) ).', 'always ( ((i3[t]:bv[384] = i4[t]:bv[384]) && o3[t] = { #x0000 }:bv[16]) || ((i3[t]:bv[384] != i4[t]:bv[384 …
+  PASS  a RESET is in the journal, with the units it re-initialized from  [[{'journal_seq': 25, 'block_hash': '7efafb0a5ee9656792b46fce29bfe5cca082a5ae356b939b777955d7b7a405d7', 'phase': 'speculative', 'outcome': 'RESET', 'reinitialized_from': ['always ( o6[t]:bv[16] = i10[t]:bv[16] && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o30[t]:bv[24] = { 2 }:bv[24] ).', '((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)', 'always ( ((i1[t]:bv[24] > i2[t]:bv[24]) && o2[t] = { #x000000 }:bv[24]) || ((i1[t]:bv[24] <= i2[t]:bv[24]) && o2[t] = { #x000001 }:bv[24]) ).', 'always ( ((i3[t]:bv[384] = i4[t]:bv[384]) && o3[t] = { #x0000 }:bv[16]) || ((i3[t]:bv[384] != i4[t]:bv[384 …
   RESET units with o26, in order: ['always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'always ( o26[t]:bv[24] = { 3 }:bv[24] ).']
   PASS  per rule after the activation: every earlier rule is 'reinitialized'  [[('always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'reinitialized'), ('always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'reinitialized'), ('always ( o26[t]:bv[24] = { 3 }:bv[24] ).', 'reinitialized'), ('always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).', 'reinitialized')]]
   PASS  the unit o26 = 3 is attributed to U2 inside the RESET  [always ( o26[t]:bv[24] = { 3 }:bv[24] ).]
@@ -94,9 +94,9 @@
   PASS  after the activation: o26 = 3 in force again, not 7 (A, B, A became A, B)  [spec text elided; full text in getrules]
   PASS  block before the activation still answers o26 = 7  [spec text elided; full text in getrules]
   PASS  node2 reaches the same head
-  PASS  node2: same answer after the activation  [(('08505934c6a08e4b773f2efbfa89bb516e317ee2d7cbe49b0e20a1fa450a4956', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9), ('08505934c6a08e4b773f2efbfa89bb516e317ee2d7cbe49b0e20a1fa450a4956', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9))]
-[node1] started pid=2680 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
+  PASS  node2: same answer after the activation  [(('2e1779d37183d5b76542a669267b923d80c1fc39c9c947b937c23060a6a6635d', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9), ('2e1779d37183d5b76542a669267b923d80c1fc39c9c947b937c23060a6a6635d', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9))]
+[node1] started pid=5679 rpc=64752 p2p=64772 log=/home/claude/tau-testnet/.local/rab-e2e-node1.log
   PASS  node1 restarted after the activation
-  PASS  restart after the activation: same answer  [(('08505934c6a08e4b773f2efbfa89bb516e317ee2d7cbe49b0e20a1fa450a4956', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9), ('08505934c6a08e4b773f2efbfa89bb516e317ee2d7cbe49b0e20a1fa450a4956', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9))]
+  PASS  restart after the activation: same answer  [(('2e1779d37183d5b76542a669267b923d80c1fc39c9c947b937c23060a6a6635d', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9), ('2e1779d37183d5b76542a669267b923d80c1fc39c9c947b937c23060a6a6635d', '3fe329010309a015ab581e9a59997041b4d7e0f0b76d4cbf153fd35cada3adb7', 9))]
 
 All checks passed.
