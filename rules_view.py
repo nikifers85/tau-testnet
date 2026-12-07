@@ -384,6 +384,7 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     """
     import db
     import tau_authority
+    import tau_speculation
 
     owner = tau_authority.owner()
     if not owner.enabled:
@@ -429,6 +430,12 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                         replayed = _replay(view["rows"], commit, baseline=baseline,
                                            cwd=cwd, env=env)
                         replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
+        except tau_speculation.WorkerLost as exc:
+            # Node-local and operational: the view's own worker died or timed
+            # out. It says nothing about the rules, so it is not an answer.
+            return {"status": VIEW_UNAVAILABLE,
+                    "reason": f"the view's worker was lost: {exc}",
+                    "block_hash": view["block_hash"], "height": view["height"]}
         except Exception as exc:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": f"replay of the committed journal failed: {exc}",

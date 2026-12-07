@@ -227,6 +227,47 @@ def test_without_worker_authority_there_is_no_answer(chain, monkeypatch):
     assert rules_view.rules_at(chain["h1"])["status"] == rules_view.VIEW_UNAVAILABLE
 
 
+def test_a_lost_worker_is_unavailable_not_an_answer(chain, monkeypatch):
+    import tau_authority
+    import tau_speculation
+
+    class On:
+        enabled = True
+    monkeypatch.setattr(tau_authority, "owner", lambda: On())
+    monkeypatch.setattr(tau_authority, "program_baseline", lambda: "baseline")
+
+    def lost(*a, **k):
+        raise tau_speculation.WorkerLost("killed")
+    monkeypatch.setattr(rules_view, "_replay", lost)
+    rules_view.clear_cache()
+    out = rules_view.rules_at(chain["h1"])
+    assert out["status"] == rules_view.VIEW_UNAVAILABLE and "lost" in out["reason"]
+
+
+def test_a_failed_fast_replay_falls_back_to_every_entry(chain, monkeypatch):
+    import tau_authority
+
+    class On:
+        enabled = True
+    monkeypatch.setattr(tau_authority, "owner", lambda: On())
+    monkeypatch.setattr(tau_authority, "program_baseline", lambda: "baseline")
+    monkeypatch.setattr(db, "get_genesis_hash", lambda: "h0")
+    calls = []
+
+    def replay(rows, commit, *, rules_only=False, **kw):
+        calls.append(rules_only)
+        if rules_only:
+            raise tau_journal.DivergenceError("replay diverged at entry 3")
+        return {"running_spec": {"text": "always (a).", "mode": "full", "replayed_entries": 3},
+                "units": [], "introduced": {}, "lost": {}, "owner": {}, "slice_start": 1}
+    monkeypatch.setattr(rules_view, "_replay", replay)
+    rules_view.clear_cache()
+    out = rules_view.rules_at(chain["h1"])
+    assert calls == [True, False] and out["status"] == "ok"
+    assert "diverged" in out["running_spec"]["rules_only_failed"]
+    assert rules_view.rules_at(chain["h1"])["cached"] is True and calls == [True, False]
+
+
 # --- the command --------------------------------------------------------------
 
 @pytest.mark.parametrize("line,want", [
