@@ -100,6 +100,10 @@ def run(base, log_dir, deadline):
                 heads[sent] = node.head()
             tip = rab.rules(node)
             again = rab.rules(node)
+            slow = rab.rules(node, None, "full")
+            check(f"{cp} transfers: the full replay gives the same text",
+                  rab.spec_of(slow).get("mode") == "full"
+                  and rab.spec_of(slow).get("text_sha256") == rab.spec_of(tip).get("text_sha256"))
             mid_h = min(heads, key=lambda x: abs(x - cp // 2))
             mid = rab.rules(node, heads[mid_h]["block_hash"])
             text = rab.spec_of(tip).get("text", "")
@@ -119,6 +123,8 @@ def run(base, log_dir, deadline):
                 "tip_first_s": tip["_seconds"],
                 "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
                 "tip_cached_s": again["_seconds"],
+                "full_replayed_entries": rab.spec_of(slow).get("replayed_entries"),
+                "full_first_s": slow["_seconds"],
                 "mid_transfers": mid_h,
                 "mid_replayed_entries": rab.spec_of(mid).get("replayed_entries"),
                 "mid_first_s": mid["_seconds"],

@@ -1,28 +1,42 @@
 """The rules in force at a block (bounty 02, #42).
 
-Usage: ``getrules [block_hash|height]`` (default: the canonical tip).
+Usage: ``getrules [<address>|all] [<block_hash>|<height>] [full]``
 
-Computed from the committed journal, not read from a node-local record: the
-journal up to that block's commit is verified, replayed into a separate worker
-with every semantic result fingerprint checked, and the worker's own
-``current_spec()`` is returned beside the engine's outcome for every rule the
-journal records. A block that is not on the canonical chain answers
-``not_canonical``; a node that cannot replay answers ``VIEW_UNAVAILABLE`` and
+Defaults: every rule, the canonical tip, the rules-only replay. With an address
+the per-rule list is narrowed to the rules that account submitted and its
+registry clauses (o5 policy and authority chain) are added.
+
+Computed from the committed journal, not read from a node-local record; see
+``rules_view``. A block that is not on the canonical chain answers
+``NOT_CANONICAL``; a node that cannot replay answers ``VIEW_UNAVAILABLE`` and
 never falls back to stored text.
 """
+import re
+
 import api_response
 import rules_view
 
 _CMD = "getrules"
+_USAGE = f"Usage: {_CMD} [<address>|all] [<block_hash>|<height>] [full]"
+_ADDRESS = re.compile(r"^[0-9a-fA-F]{96}$")
+_BLOCK = re.compile(r"^(?:[0-9a-fA-F]{64}|[0-9]{1,19})$")
 
 
 def execute(raw_command: str, container):
-    parts = raw_command.split()
-    if len(parts) > 2:
-        return api_response.error_response(_CMD, f"Usage: {_CMD} [block_hash|height]",
-                                           "INVALID_PARAMS")
-    ref = parts[1] if len(parts) == 2 else None
-    result = rules_view.rules_at(ref)
+    address = ref = None
+    full = False
+    for part in raw_command.split()[1:]:
+        if part == "full" and not full:
+            full = True
+        elif part == "all" and address is None:
+            address = "all"
+        elif _ADDRESS.match(part) and address is None:
+            address = part.lower()
+        elif _BLOCK.match(part) and ref is None:
+            ref = part
+        else:
+            return api_response.error_response(_CMD, _USAGE, "INVALID_PARAMS")
+    result = rules_view.rules_at(ref, address=address, full=full)
     status = result.get("status")
     if status == "ok":
         return api_response.success_response(_CMD, result)

@@ -91,9 +91,10 @@ class Rules(h.Signer):
         return self.submit(node, self.sign(name, payload))
 
 
-def rules(node, ref=None):
+def rules(node, ref=None, *extra):
     t0 = time.time()
-    res = node.rpc("getrules" + (f" {ref}" if ref is not None else ""), timeout=600)
+    args = [str(a) for a in extra] + ([str(ref)] if ref is not None else [])
+    res = node.rpc(" ".join(["getrules"] + args), timeout=600)
     res["_seconds"] = round(time.time() - t0, 3)
     return res
 
@@ -107,9 +108,13 @@ def has(res, *needles, absent=()):
     return all(n in text for n in needles) and not any(a in text for a in absent)
 
 
-def send_rule(node, sg, text, label):
-    res = sg.rule(node, "author", text)
+TX = {}
+
+
+def send_rule(node, sg, text, label, who="author"):
+    res = sg.rule(node, who, text)
     check(f"{label}: admitted", ok(res), json.dumps(res)[:400])
+    TX[label] = (res.get("data") or {}).get("tx_hash")
     target = node.height() + 1
     check(f"{label}: mined", produce(node, target))
     return node.head()
@@ -163,6 +168,67 @@ def scenario_blocks(node, sg):
                            "replayed_entries_tip": spec_of(tip).get("replayed_entries")}
     say(f"  timings: {EVIDENCE['timings']}")
     return {"b0": h0, "b1": b1, "b2": b2, "tip": tip, "at1": at1}
+
+
+SPEND_LIMIT = ("always ( (i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? "
+               "( o5[t]:bv[24] = { #x000000 }:bv[24] ) : "
+               "( o5[t]:bv[24] = { #x000001 }:bv[24] ) ).")
+
+
+def scenario_account(node, sg, seen):
+    say("1b. who sent each rule, the account view, and the two replays")
+    author, pad1 = sg.pk("author"), sg.pk("pad1")
+    tip = rules(node)
+    d = tip.get("data") or {}
+    revs = {r["rule_text"]: r for r in d.get("revisions") or [] if r.get("rule_text") in (U1, U2)}
+    check("each rule is tied to its transaction and sender by block position",
+          all(revs.get(u, {}).get("attribution") == "block_position"
+              and revs[u].get("submitter") == author for u in (U1, U2))
+          and revs[U1].get("tx_hash") == TX["unit 1 (o26=7, o27=9)"]
+          and revs[U2].get("tx_hash") == TX["unit 2 (o26=3)"],
+          {u: (r.get("attribution"), r.get("tx_hash")) for u, r in revs.items()})
+    check("U1 names the transaction that displaced its o26 = 7",
+          [x.get("tx_hash") for x in revs.get(U1, {}).get("displaced_by") or []]
+          == [TX["unit 2 (o26=3)"]], revs.get(U1, {}).get("displaced_by"))
+    origins = {r.get("origin") for r in d.get("revisions") or []}
+    check("genesis rules are listed as genesis, not as anyone's", "genesis" in origins, origins)
+    text = spec_of(tip).get("text", "")
+    check("the text is canonical: address streams at bv[384], none interned",
+          "bv[384]" in text and "bv[8]" not in text
+          and spec_of(tip).get("representation") == "canonical", text[:300])
+    check("the default answer came from the rules-only replay, with no fallback",
+          spec_of(tip).get("mode") == "rules_only" and "rules_only_failed" not in spec_of(tip),
+          spec_of(tip))
+    for label, ref in (("tip", seen["b2"]["block_hash"]), ("h1", seen["b1"]["block_hash"])):
+        fast, slow = rules(node, ref), rules(node, ref, "full")
+        check(f"{label}: replaying every entry gives the same text as replaying the rules only",
+              spec_of(slow).get("mode") == "full"
+              and spec_of(slow).get("text_sha256") == spec_of(fast).get("text_sha256")
+              and spec_of(slow).get("replayed_entries", 0) > spec_of(fast).get("replayed_entries", 0),
+              (spec_of(slow).get("mode"), spec_of(slow).get("replayed_entries"),
+               spec_of(fast).get("replayed_entries")))
+    send_rule(node, sg, SPEND_LIMIT, "pad1 o5 policy", who="pad1")
+    after = rules(node)
+    check("an o5 policy does not enter the shared spec or the journal's rules",
+          spec_of(after).get("text_sha256") == spec_of(tip).get("text_sha256")
+          and SPEND_LIMIT not in [r.get("rule_text") for r in (after.get("data") or {}).get("revisions") or []])
+    mine = rules(node, None, author).get("data") or {}
+    check("getrules <author>: exactly the author's two rules, no registry rule",
+          [r.get("rule_text") for r in mine.get("revisions") or []] == [U1, U2]
+          and (mine.get("registry") or {}).get("available") is True
+          and (mine.get("registry") or {}).get("top") == 0
+          and (mine["registry"]["chain"][0].get("rule") is None), mine.get("registry"))
+    theirs = rules(node, None, pad1).get("data") or {}
+    r0 = ((theirs.get("registry") or {}).get("chain") or [{}])[0]
+    check("getrules <pad1>: no shared-spec rule; its o5 policy is R0, judged by nothing",
+          theirs.get("revisions") == [] and r0.get("name") == "R0"
+          and " ".join(((r0.get("rule") or {}).get("body") or "").split())
+          and r0.get("judged_by") is None, theirs.get("registry"))
+    EVIDENCE["pad1_registry"] = theirs.get("registry")
+    old = rules(node, seen["b1"]["block_hash"], pad1).get("data") or {}
+    check("at an earlier block the registry part says it is not available",
+          (old.get("registry") or {}).get("available") is False, old.get("registry"))
+    seen["b2"], seen["tip"] = node.head(), after
 
 
 def answer_key(res):
@@ -351,6 +417,7 @@ def run(base, log_dir, deadline):
             say("node1 did not become ready")
             return 2
         seen = scenario_blocks(node1, sg)
+        scenario_account(node1, sg, seen)
         scenario_restart(node1, seen)
         scenario_reorg(node1, node2, sg, seen)
         scenario_noop_and_refused(node1, sg)

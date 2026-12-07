@@ -2,24 +2,26 @@
 
 The answer is computed, never read back from a node-local record:
 
-1. ``db.committed_view_at(block)`` reads, under one lock, whether the block is
-   canonical, its commit record and the committed journal up to the head that
-   record names.
-2. The prefix's hash links are verified (``Journal.verify_chain``).
-3. The prefix is replayed into a SEPARATE worker process at the program
-   baseline, under the representation plan stored with that block's commit,
-   with every entry's semantic result fingerprint compared to the committed one
-   (``WorkerSession.reconstruct(verify=True)``). Any divergence is an error, not
-   an answer.
-4. The worker's own ``current_spec()`` and ``spec_revision`` are read, and the
-   worker is disposed. The live authoritative evaluator is never queried.
+1. ``db.committed_view_at(block)`` reads by key, under one lock, the block's
+   commit record and the committed journal from the last RESET at or before the
+   record's ``journal_head`` to that head.
+2. The slice's hash links are verified up to ``journal_head``.
+3. The slice is replayed into a SEPARATE worker process at the program
+   baseline, in the CANONICAL representation (no stream interned, so the text
+   does not depend on any node's id allocation). Every replayed entry's semantic
+   result fingerprint is compared with the committed one, and the replayed
+   ``spec_revision`` with the commit record's. A divergence is an error, not an
+   answer.
+4. After every rule the worker's own ``current_spec()`` is read, so each
+   conjunct of the final spec is attributed to the journal entry after which it
+   last appeared. The worker is disposed. The live evaluator is never queried.
 
-What the engine did with each rule is the journal's REVISION entries: the
-canonical text, the block that committed it and the engine's outcome.
+By default only RESET and REVISION entries are replayed (main refuses rule text
+that reads another step); ``full=True`` replays every entry, and the full replay
+also runs if the rules-only one fails any check.
 
-Answers are cached by the block's journal head, which names the whole history
-it covers. A reorganisation rebuilds the journal through the commit protocol;
-a block it orphaned has no commit record and answers ``not_canonical``.
+Each rule is tied to the transaction that carried it by position in its block,
+read from the canonical block itself.
 """
 from __future__ import annotations
 
@@ -59,6 +61,7 @@ def _revisions(entries) -> list:
                 "outcome": e.get("outcome"),
                 "rule_sha256": _sha(e["rule_text"]),
                 "rule_text": e["rule_text"],
+                "_accumulate": bool(e.get("accumulate", True)),
             })
         elif e.get("kind") == tau_journal.RESET:
             out.append({"journal_seq": e["seq"], "block_hash": e.get("tip"),
@@ -109,6 +112,27 @@ def _strip_parens(t: str) -> str:
     return t
 
 
+def canonical_plan(commit, entries=()):
+    """The representation the view replays in: the block's stored plan with
+    every interned stream made plain. Nothing is interned, so the engine prints
+    full-width (canonical) text and no id allocation enters the answer. The
+    semantic fingerprints are representation-independent, so they still verify."""
+    import json
+    import tau_journal
+    import tau_reconstruction
+    if commit.get("plan_json"):
+        stored = tau_reconstruction.RepresentationPlan.from_json(commit["plan_json"])
+        if commit.get("plan_id") and stored.plan_id != commit["plan_id"]:
+            raise RuntimeError("the stored representation plan does not hash to its id")
+    else:
+        stored = tau_reconstruction.plan_representation(
+            history_rules=[e.rule_text for e in entries
+                           if e.kind == tau_journal.REVISION and e.rule_text])
+    return tau_reconstruction.RepresentationPlan(
+        width=stored.width, interned=frozenset(),
+        plain=frozenset(stored.interned) | frozenset(stored.plain))
+
+
 def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> dict:
     """Replay the slice in a fresh worker, verifying every entry replayed, and
     read the engine's spec after each rule so every conjunct of the final spec
@@ -135,14 +159,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                                start_seq=entries[0].seq - 1)
     if entries[-1].link != commit["journal_head"]:
         raise RuntimeError("the slice does not end at the block's journal head")
-    if commit.get("plan_json"):
-        plan = tau_reconstruction.RepresentationPlan.from_json(commit["plan_json"])
-        if commit.get("plan_id") and plan.plan_id != commit["plan_id"]:
-            raise RuntimeError("the stored representation plan does not hash to its id")
-    else:
-        plan = tau_reconstruction.plan_representation(
-            history_rules=[e.rule_text for e in entries
-                           if e.kind == tau_journal.REVISION and e.rule_text])
+    plan = canonical_plan(commit, entries)
     alloc = tau_reconstruction.ReplayAllocator(tau_allocator.DbMappingSnapshot())
     expected = journal.fingerprints()
 
@@ -155,6 +172,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
     owner = {}          # conjunct -> journal seq of the rule after which it appeared
     introduced = {}     # journal seq -> conjuncts that rule introduced
     unit_owner = {}     # for a RESET: conjunct -> unit text
+    lost = {}           # journal seq -> seqs of the rules that removed its conjuncts
     try:
         if entries[0].kind != tau_journal.RESET:
             session = spawn()
@@ -188,6 +206,10 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                 observed = (session.last_outcome or {}).get("outputs")
                 outcome = (session.last_outcome or {}).get("outcome")
                 now = set(conjuncts(session.current_spec().get("text", "")))
+                for c in prev - now:
+                    was = owner.pop(c, None)
+                    if was:
+                        lost.setdefault(was, set()).add(entry.seq)
                 introduced[entry.seq] = sorted(now - prev)
                 for c in now - prev:
                     owner[c] = entry.seq
@@ -215,9 +237,9 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
         "running_spec": {
             "text": text,
             "text_sha256": _sha(text),
-            "representation": {"plan_id": plan.plan_id},
+            "representation": "canonical",
             "spec_revision": spec.get("spec_revision"),
-            "time_point": spec.get("time_point"),
+            "time_point": commit.get("time_point"),
             "replayed_entries": len(entries) if not rules_only else sum(
                 1 for e in entries if e.kind != tau_journal.STEP),
             "mode": "rules_only" if rules_only else "full",
@@ -227,6 +249,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                    **({"reinitialized_from": unit_owner[c]} if c in unit_owner else {})}
                   for c in final],
         "introduced": introduced,
+        "lost": {k: sorted(v) for k, v in lost.items()},
         "owner": {c: owner.get(c) for c in final},
         "slice_start": entries[0].seq,
     }
@@ -246,8 +269,119 @@ def _status(seq, introduced, owner, slice_start):
     return "partially_displaced" if kept else "displaced"
 
 
-def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
-    """The rules in force after block `ref` (hash or height; None = tip)."""
+def _norm(text) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _attribute(revisions, genesis_hash) -> None:
+    """Tie each journal REVISION to the transaction that carried it.
+
+    By position, from canonical data only: the k-th accumulating REVISION the
+    journal records for a block is the k-th transaction of that block whose
+    operation 0 is a shared-spec rule (an o5 clause never enters the shared
+    spec). The text must also be equal; a block where the counts or a text
+    differ is reported ``unmatched`` rather than guessed.
+    """
+    import db
+    try:
+        from consensus.admission import counts_toward_shared_budget
+    except Exception:  # pragma: no cover
+        counts_toward_shared_budget = lambda text: True
+    by_tip = {}
+    for r in revisions:
+        if r.get("outcome") == "RESET":
+            r["origin"] = "governance_activation"
+            continue
+        if r.get("block_hash") == genesis_hash or not r.get("block_hash"):
+            r["origin"] = "genesis"
+        elif not r.pop("_accumulate", True):
+            r["origin"] = "governance_activation"
+        else:
+            r["origin"] = "transaction"
+            by_tip.setdefault(r["block_hash"], []).append(r)
+        r.pop("_accumulate", None)
+    for tip, revs in by_tip.items():
+        block = db.get_block_by_hash(tip) or {}
+        txs, ids = block.get("transactions") or [], block.get("tx_ids") or []
+        carriers = []
+        for index, tx in enumerate(txs):
+            ops = tx.get("operations") if isinstance(tx, dict) else None
+            text = ops.get("0") if isinstance(ops, dict) else None
+            if isinstance(text, str) and text.strip():
+                try:
+                    shared = counts_toward_shared_budget(text)
+                except Exception:
+                    shared = True
+                if shared:
+                    carriers.append((index, tx, text))
+        ok = len(carriers) == len(revs) and all(
+            _norm(c[2]) == _norm(r["rule_text"]) for c, r in zip(carriers, revs))
+        for k, r in enumerate(revs):
+            if not ok:
+                r.update({"submitter": None, "tx_hash": None, "attribution": "unmatched"})
+                continue
+            index, tx, _ = carriers[k]
+            r.update({"submitter": tx.get("sender_pubkey"), "tx_index": index,
+                      "tx_hash": ids[index] if index < len(ids) else None,
+                      "attribution": "block_position"})
+
+
+def _registry(address, block_hash) -> dict:
+    """The account's own rules outside the shared spec: its o5 policy (R0) and
+    its authority chain R1..R4, with the rule that judges a change to each.
+
+    The clause registry is committed state (its root is in the state hash) but
+    is stored for the canonical tip only, so this part is answered at the tip
+    and says so for any earlier block.
+    """
+    import db
+    import tau_defs
+    head = (db.get_canonical_head_block() or {}).get("block_hash")
+    if head != block_hash:
+        return {"available": False,
+                "reason": "the clause registry is stored at the canonical tip only"}
+    levels, other = {}, []
+    for row in db.load_rule_clauses():
+        if row.get("acceptor_pubkey") != address:
+            continue
+        stream, body = int(row["target_stream"]), row.get("clause_body") or ""
+        item = {"stream": stream, "body": body, "sha256": _sha(body)}
+        if stream == tau_defs.USER_POLICY_STREAM_INDEX:
+            levels[0] = item
+        elif tau_defs.authority_level(stream) is not None:
+            levels[tau_defs.authority_level(stream)] = item
+        else:
+            other.append(item)
+    if (db.get_canonical_head_block() or {}).get("block_hash") != head:
+        return {"available": False, "reason": "the tip moved during the read; retry"}
+    top = max([lv for lv in levels if lv > 0], default=0)
+    chain = []
+    for level in range(0, top + 1):
+        judge = min(level + 1, top) if top else None
+        chain.append({"level": level, "name": f"R{level}",
+                      "rule": levels.get(level),
+                      "judged_by": f"R{judge}" if judge else None})
+    requests = []
+    try:
+        for req in db.load_rule_change_requests():
+            if req.get("sender_pubkey") == address:
+                requests.append({k: req.get(k) for k in (
+                    "request_id", "kind", "ready", "created_height", "expire_at_height",
+                    "status", "failure_reason")})
+    except Exception:
+        requests = None
+    return {"available": True, "as_of_block": head, "top": top, "chain": chain,
+            "other_clauses": other, "rule_change_requests": requests,
+            "note": "failure_reason of a request is node-local"}
+
+
+def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env=None) -> dict:
+    """The rules in force after block `ref` (hash or height; None = tip).
+
+    `address` narrows the per-rule list to the rules that account submitted and
+    adds its registry clauses. `full` replays every journal entry instead of the
+    rules only.
+    """
     import db
     import tau_authority
 
@@ -272,57 +406,87 @@ def rules_at(ref=None, *, baseline=None, cwd=None, env=None) -> dict:
                 **{k: view[k] for k in ("block_hash", "height") if k in view}}
 
     commit = view["commit"]
-    key = commit["journal_head"] or "empty"
+    # The head link names the journal content up to it; the head entry's own
+    # block is added because a rebuilt journal can repeat content under new blocks.
+    key = (commit["journal_head"], view["head_seq"],
+           view["rows"][-1].get("tip") if view["rows"] else None, bool(full))
     with _cache_lock:
-        hit = _cache.get(key)
-        if hit is not None:
+        replayed = _cache.get(key)
+        if replayed is not None:
             _cache.move_to_end(key)
-    if hit is None:
+    cached = replayed is not None
+    if replayed is None:
         baseline = baseline or tau_authority.program_baseline()
         try:
             with _replay_lock:
-                try:
-                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
-                                       env=env, rules_only=True)
-                except Exception as fast_exc:  # divergence on the fast path
-                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
-                                       env=env)
-                    replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
+                if full:
+                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd, env=env)
+                else:
+                    try:
+                        replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
+                                           env=env, rules_only=True)
+                    except Exception as fast_exc:
+                        replayed = _replay(view["rows"], commit, baseline=baseline,
+                                           cwd=cwd, env=env)
+                        replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
         except Exception as exc:
             return {"status": VIEW_UNAVAILABLE,
                     "reason": f"replay of the committed journal failed: {exc}",
                     "block_hash": view["block_hash"], "height": view["height"]}
-        history = db.journal_revisions_through(view["head_seq"], commit["journal_head"])
-        if history is None:
-            return {"status": VIEW_UNAVAILABLE,
-                    "reason": "the committed journal changed during the read; retry",
-                    "block_hash": view["block_hash"], "height": view["height"]}
-        running = replayed["running_spec"]
-        running["replay_started_at_reset"] = bool(view.get("starts_at_reset"))
-        revisions = _revisions(history)
-        for r in revisions:
-            if r.get("outcome") == "RESET":
-                continue
-            r["status"] = _status(r["journal_seq"], replayed["introduced"],
-                                  replayed["owner"], replayed["slice_start"])
-            r["owns"] = [c for c, o in replayed["owner"].items() if o == r["journal_seq"]]
-        hit = {"running_spec": running, "units": replayed["units"], "revisions": revisions}
+        replayed["running_spec"]["replay_started_at_reset"] = bool(view.get("starts_at_reset"))
         with _cache_lock:
-            _cache[key] = hit
+            _cache[key] = replayed
             while len(_cache) > _CACHE_MAX:
                 _cache.popitem(last=False)
-        cached = False
-    else:
-        cached = True
-    return {
+
+    history = db.journal_revisions_through(view["head_seq"], commit["journal_head"])
+    if history is None:
+        return {"status": VIEW_UNAVAILABLE,
+                "reason": "the committed journal changed during the read; retry",
+                "block_hash": view["block_hash"], "height": view["height"]}
+    revisions = _revisions(history)
+    _attribute(revisions, db.get_genesis_hash() or None)
+    by_seq = {r["journal_seq"]: r for r in revisions}
+    for r in revisions:
+        if r.get("outcome") == "RESET":
+            continue
+        seq = r["journal_seq"]
+        r["status"] = _status(seq, replayed["introduced"], replayed["owner"],
+                              replayed["slice_start"])
+        r["owns"] = [c for c, o in replayed["owner"].items() if o == seq]
+        r["displaced_by"] = [
+            {"journal_seq": s, "tx_hash": (by_seq.get(s) or {}).get("tx_hash"),
+             "block_hash": (by_seq.get(s) or {}).get("block_hash")}
+            for s in replayed["lost"].get(seq, [])]
+    result = {
         "status": "ok",
         "block_hash": view["block_hash"],
         "height": view["height"],
         "head_height": view["head_height"],
         "journal_head": commit["journal_head"],
         "journal_sequence": view["head_seq"],
-        "verified": "every entry replayed in a separate worker and its semantic "
-                    "result fingerprint matched the committed journal",
+        "verified": {
+            "mode": replayed["running_spec"]["mode"],
+            "entries_replayed": replayed["running_spec"]["replayed_entries"],
+            "checks": "hash links to the block's journal head; the semantic result "
+                      "fingerprint of every replayed entry; spec_revision against "
+                      "the block's commit record",
+        },
         "cached": cached,
-        **hit,
+        "running_spec": dict(replayed["running_spec"]),
+        "units": replayed["units"],
     }
+    if address and address != "all":
+        result["address"] = address
+        result["revisions"] = [r for r in revisions if r.get("submitter") == address]
+        result["registry"] = _registry(address, view["block_hash"])
+    else:
+        result["revisions"] = revisions
+    result["limits"] = [
+        "a conjunct is a top-level conjunct as the engine prints it; if the engine "
+        "merges two rules into one conjunct, the later rule owns it",
+        "a rule the engine refuses never reaches a canonical block, so it is not "
+        "listed here; admission and gettxstatus report it, node-locally",
+        "the registry part is answered at the canonical tip only",
+    ]
+    return result

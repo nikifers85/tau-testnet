@@ -989,10 +989,11 @@ def journal_revisions_through(head_seq: int, head_link: str):
         if h is None or h[0] != head_link:
             return None
         cur.execute(
-            "SELECT seq, kind, phase, rule_text, outcome, tip, units FROM tau_journal_v1 "
+            "SELECT seq, kind, phase, rule_text, outcome, tip, units, accumulate "
+            "FROM tau_journal_v1 "
             "WHERE seq <= ? AND kind IN ('revision', 'reset') ORDER BY seq", (int(head_seq),))
         return [{"seq": int(r[0]), "kind": r[1], "phase": r[2], "rule_text": r[3],
-                 "outcome": r[4], "tip": r[5],
+                 "outcome": r[4], "tip": r[5], "accumulate": bool(r[7]),
                  "units": [tuple(u) for u in json.loads(r[6] or "[]")]}
                 for r in cur.fetchall()]
 
