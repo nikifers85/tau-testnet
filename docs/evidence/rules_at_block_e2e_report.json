@@ -2,13 +2,33 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.338,
+      "tip_first": 0.35,
       "h1_first": 0.001,
       "h1_cached": 0.001,
-      "replay_seconds_h1": 0.309,
+      "replay_seconds_h1": 0.339,
       "replayed_entries_h1": 7,
-      "replay_seconds_tip": 0.335,
+      "replay_seconds_tip": 0.348,
       "replayed_entries_tip": 8
+    },
+    "pad1_registry": {
+      "available": true,
+      "as_of_block": "dbca038650d36be93a61c7f41c39a647dd2171d805ff9fca412380373832a79a",
+      "top": 0,
+      "chain": [
+        {
+          "level": 0,
+          "name": "R0",
+          "rule": {
+            "stream": 5,
+            "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
+            "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17"
+          },
+          "judged_by": null
+        }
+      ],
+      "other_clauses": [],
+      "rule_change_requests": [],
+      "note": "failure_reason of a request is node-local"
     },
     "resend_outcome": "ACCEPTED_CHANGED",
     "refused_rule": {
@@ -37,9 +57,9 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 0.3,
+      "first": 0.377,
       "replayed_entries": 1,
-      "journal_sequence": 23
+      "journal_sequence": 25
     }
   }
 }
