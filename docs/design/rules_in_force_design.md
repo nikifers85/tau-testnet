@@ -98,7 +98,7 @@ The clause registry is committed (its root is in the state hash) but main stores
 | A resend; a refused rule | `no_change`; refused at admission, nothing changes |
 | A, B, B, A, then a governance activation | `partially_displaced`, `displaced`, `no_change`, `in_force`; after the activation B's part is in force again, the replay starts at the RESET, and the block before it still answers A |
 
-- **Tests.** `tests/test_rules_view_native.py`, 8 on the real engine: rules-only equals the full replay; the text is canonical although the recording worker interned its address streams; a changed fingerprint, a wrong `spec_revision`, a wrong head and a broken link are each refused. `tests/test_rules_view.py`, 31 without the engine: the storage read, attribution, the chain and its judges, the command.
+- **Tests.** `tests/test_rules_view_native.py`, 8 on the real engine: rules-only equals the full replay; the text is canonical although the recording worker interned its address streams; a changed fingerprint, a wrong `spec_revision`, a wrong head and a broken link are each refused. `tests/test_rules_view.py`, 33 without the engine: the storage read, attribution, the chain and its judges, a lost worker, the fallback to the full replay, the command.
 - **Cost** (`scripts/scale_rules_at_block.py`: one node, 9 rules, then transfers, 3 per block; empty blocks add no journal entry, each transaction adds one):
 
 | Transfers | Journal entries | Rules only: entries, first answer | Every entry (`full`): entries, first answer | Cached |
