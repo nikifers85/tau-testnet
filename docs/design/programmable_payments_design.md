@@ -92,7 +92,7 @@ Ordinary `user_tx` operations: register a rule, set the arrival rule and its reg
 
 ### 8. Evidence, on tau-lang `6ea436e8`
 
-[`design/one-rule-amendment`](https://github.com/nikifers85/tau-testnet/tree/design/one-rule-amendment) at `EVIDENCE_HASH`:
+[`design/one-rule-amendment`](https://github.com/nikifers85/tau-testnet/tree/design/one-rule-amendment) at `a22afe4`:
 
 - `tests/test_amendment4_rules_native.py`, 6 on the real engine: the two texts in full and the run of §3; the form check and what it refuses; the engine's answer that both texts have one result for every input; the open rule caught.
 - `scripts/amendment4_search.py` and [its output](https://github.com/nikifers85/tau-testnet/blob/design/one-rule-amendment/docs/evidence/amendment4_search.txt): the 19 texts of §6 with bytes, build, step and the engine's answer for each.
