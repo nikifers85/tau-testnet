@@ -26,6 +26,7 @@ read from the canonical block itself.
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -33,6 +34,9 @@ from collections import OrderedDict
 VIEW_UNAVAILABLE = "VIEW_UNAVAILABLE"
 
 _CACHE_MAX = 16
+# A full replay costs about 14 ms an entry on the pinned engine: the bound keeps
+# it near 15 s. Past it the view answers VIEW_UNAVAILABLE rather than run on.
+FULL_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_FULL_MAX", "1000"))
 _cache: "OrderedDict[str, dict]" = OrderedDict()
 _cache_lock = threading.Lock()
 _replay_lock = threading.Lock()   # one replay worker at a time
@@ -41,6 +45,7 @@ _replay_lock = threading.Lock()   # one replay worker at a time
 def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
+        _held_tip.clear()
 
 
 def _sha(text: str) -> str:
@@ -255,7 +260,12 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
     }
 
 
-def _status(seq, introduced, owner, slice_start):
+_ACCEPTED = ("ACCEPTED_CHANGED", "ACCEPTED_NOOP")
+
+
+def _status(seq, introduced, owner, slice_start, outcome=None):
+    if outcome is not None and outcome not in _ACCEPTED:
+        return "refused"         # the engine's own verdict, recorded in the journal
     if seq < slice_start:
         return "reinitialized"   # before the last RESET: the RESET decides
     intro = introduced.get(seq)
@@ -273,14 +283,21 @@ def _norm(text) -> str:
     return " ".join(str(text or "").split())
 
 
-def _attribute(revisions, genesis_hash) -> None:
-    """Tie each journal REVISION to the transaction that carried it.
+def _attribute(revisions, genesis_hash) -> list:
+    """Tie each journal REVISION to the transaction that carried it, and return
+    the rule transactions of those blocks that have no journal entry.
 
-    By position, from canonical data only: the k-th accumulating REVISION the
-    journal records for a block is the k-th transaction of that block whose
-    operation 0 is a shared-spec rule (an o5 clause never enters the shared
-    spec). The text must also be equal; a block where the counts or a text
-    differ is reported ``unmatched`` rather than guessed.
+    From canonical data only. A block's transactions whose operation 0 is a
+    shared-spec rule are its carriers (an o5 clause never enters the shared
+    spec). The journal's REVISIONs for the block are aligned with the carriers
+    in order, text for text. A carrier may have no entry: apply rejects a
+    transaction and goes on, so a block of another builder can carry a rule that
+    was rejected before the engine was asked (fee, sequence, budget, a text the
+    engine cannot read). Those are returned as ``not_taken``.
+
+    An entry with no carrier is ``unmatched``. Where a carrier without an entry
+    has the same text as a matched one of the same block, which of the two the
+    engine took cannot be told from the block alone: both are ``ambiguous``.
     """
     import db
     try:
@@ -300,6 +317,7 @@ def _attribute(revisions, genesis_hash) -> None:
             r["origin"] = "transaction"
             by_tip.setdefault(r["block_hash"], []).append(r)
         r.pop("_accumulate", None)
+    not_taken = []
     for tip, revs in by_tip.items():
         block = db.get_block_by_hash(tip) or {}
         txs, ids = block.get("transactions") or [], block.get("tx_ids") or []
@@ -313,17 +331,34 @@ def _attribute(revisions, genesis_hash) -> None:
                 except Exception:
                     shared = True
                 if shared:
-                    carriers.append((index, tx, text))
-        ok = len(carriers) == len(revs) and all(
-            _norm(c[2]) == _norm(r["rule_text"]) for c, r in zip(carriers, revs))
-        for k, r in enumerate(revs):
-            if not ok:
+                    carriers.append({"index": index, "tx": tx, "text": _norm(text),
+                                     "tx_hash": ids[index] if index < len(ids) else None})
+        pos, matched = 0, {}
+        for r in revs:
+            want = _norm(r["rule_text"])
+            at = next((k for k in range(pos, len(carriers)) if carriers[k]["text"] == want), None)
+            if at is None:
                 r.update({"submitter": None, "tx_hash": None, "attribution": "unmatched"})
                 continue
-            index, tx, _ = carriers[k]
-            r.update({"submitter": tx.get("sender_pubkey"), "tx_index": index,
-                      "tx_hash": ids[index] if index < len(ids) else None,
-                      "attribution": "block_position"})
+            matched[at] = r
+            pos = at + 1
+        left = [k for k in range(len(carriers)) if k not in matched]
+        doubtful = {carriers[k]["text"] for k in left} & {carriers[k]["text"] for k in matched}
+        for k, r in matched.items():
+            c = carriers[k]
+            r.update({"submitter": c["tx"].get("sender_pubkey"), "tx_index": c["index"],
+                      "tx_hash": c["tx_hash"],
+                      "attribution": "ambiguous" if c["text"] in doubtful else "block_position"})
+        for k in left:
+            c = carriers[k]
+            not_taken.append({
+                "block_hash": tip, "tx_index": c["index"], "tx_hash": c["tx_hash"],
+                "submitter": c["tx"].get("sender_pubkey"),
+                "rule_text": c["tx"]["operations"]["0"], "rule_sha256": _sha(c["tx"]["operations"]["0"]),
+                "status": "not_taken",
+                "attribution": "ambiguous" if c["text"] in doubtful else "block_position",
+            })
+    return not_taken
 
 
 def _registry(address, block_hash) -> dict:
@@ -375,6 +410,20 @@ def _registry(address, block_hash) -> dict:
             "note": "failure_reason of a request is node-local"}
 
 
+def _committed_head():
+    """The last committed head: main's own answer, which stays the same head
+    while a rebuild runs."""
+    try:
+        import chain_state
+        head = chain_state.get_committed_head_hash()
+        if head:
+            return head
+    except Exception:
+        pass
+    import db
+    return (db.get_canonical_head_block() or {}).get("block_hash")
+
+
 def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env=None) -> dict:
     """The rules in force after block `ref` (hash or height; None = tip).
 
@@ -390,13 +439,20 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     if not owner.enabled:
         return {"status": VIEW_UNAVAILABLE,
                 "reason": "worker-backed authority is not enabled on this node"}
+    committed_head = _committed_head()
+    ref_was_tip = ref is None or ref == committed_head
     if ref is None:
-        head = db.get_canonical_head_block() or {}
-        ref = head.get("block_hash")
+        ref = committed_head
         if not ref:
-            return {"status": VIEW_UNAVAILABLE, "reason": "no canonical head"}
+            return {"status": VIEW_UNAVAILABLE, "reason": "no committed head"}
     view = db.committed_view_at(ref)
     status = view.get("status")
+    if status != "ok" and ref_was_tip:
+        # The last committed head has no record only while a rebuild runs.
+        held = _held_answer(address, full, committed_head,
+                            view.get("reason") or "the commit records are being rebuilt")
+        if held is not None:
+            return held
     if status in ("unknown_block", "not_canonical"):
         return {k: view[k] for k in ("status", "block_hash", "height", "head_height")
                 if k in view}
@@ -405,6 +461,11 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                 "reason": view.get("reason") or
                 "the block has no commit record (journal rebuilding or absent)",
                 **{k: view[k] for k in ("block_hash", "height") if k in view}}
+    if full and len(view["rows"]) > FULL_REPLAY_MAX_ENTRIES:
+        return {"status": VIEW_UNAVAILABLE,
+                "reason": f"a full replay of {len(view['rows'])} entries is over the bound "
+                          f"of {FULL_REPLAY_MAX_ENTRIES}",
+                "block_hash": view["block_hash"], "height": view["height"]}
 
     commit = view["commit"]
     # The head link names the journal content up to it; the head entry's own
@@ -427,6 +488,11 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                         replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
                                            env=env, rules_only=True)
                     except Exception as fast_exc:
+                        if len(view["rows"]) > FULL_REPLAY_MAX_ENTRIES:
+                            raise RuntimeError(
+                                f"the rules-only replay failed ({str(fast_exc)[:120]}) and a "
+                                f"full replay of {len(view['rows'])} entries is over the "
+                                f"bound of {FULL_REPLAY_MAX_ENTRIES}") from fast_exc
                         replayed = _replay(view["rows"], commit, baseline=baseline,
                                            cwd=cwd, env=env)
                         replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
@@ -452,14 +518,14 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                 "reason": "the committed journal changed during the read; retry",
                 "block_hash": view["block_hash"], "height": view["height"]}
     revisions = _revisions(history)
-    _attribute(revisions, db.get_genesis_hash() or None)
+    not_taken = _attribute(revisions, db.get_genesis_hash() or None)
     by_seq = {r["journal_seq"]: r for r in revisions}
     for r in revisions:
         if r.get("outcome") == "RESET":
             continue
         seq = r["journal_seq"]
         r["status"] = _status(seq, replayed["introduced"], replayed["owner"],
-                              replayed["slice_start"])
+                              replayed["slice_start"], r.get("outcome"))
         r["owns"] = [c for c, o in replayed["owner"].items() if o == seq]
         r["displaced_by"] = [
             {"journal_seq": s, "tx_hash": (by_seq.get(s) or {}).get("tx_hash"),
@@ -486,14 +552,41 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     if address and address != "all":
         result["address"] = address
         result["revisions"] = [r for r in revisions if r.get("submitter") == address]
+        result["not_taken"] = [r for r in not_taken if r.get("submitter") == address]
         result["registry"] = _registry(address, view["block_hash"])
     else:
         result["revisions"] = revisions
+        result["not_taken"] = not_taken
     result["limits"] = [
-        "a conjunct is a top-level conjunct as the engine prints it; if the engine "
-        "merges two rules into one conjunct, the later rule owns it",
-        "a rule the engine refuses never reaches a canonical block, so it is not "
-        "listed here; admission and gettxstatus report it, node-locally",
+        "ownership is read from the engine's text: when the engine takes a rule it "
+        "can drop conjuncts the new one implies (after o31 > 3 and o31 < 10, o31 = 5 "
+        "leaves only o31 = 5). Those rules read `displaced` although what they asked "
+        "still holds; the text alone does not tell that from being overridden",
+        "`refused` is the engine's recorded verdict on a rule it was asked to take; "
+        "`not_taken` is a rule transaction in a canonical block with no journal entry "
+        "(rejected before the engine was asked); the reason is in gettxstatus, node-locally",
+        "a rule refused at admission never reaches a block and is not listed",
         "the registry part is answered at the canonical tip only",
     ]
+    if ref_was_tip:
+        _hold_tip(address, full, result)
     return result
+
+
+_held_tip: dict = {}   # (address, full) -> the last tip answer, kept for a rebuild
+
+
+def _hold_tip(address, full, result) -> None:
+    with _cache_lock:
+        _held_tip[(address or "all", bool(full))] = result
+
+
+def _held_answer(address, full, block_hash, reason):
+    """During a rebuild main answers its reads for the last committed head. The
+    journal and the commit records are deleted while it runs, so the view cannot
+    replay; it can return the answer it last computed for that same head."""
+    with _cache_lock:
+        held = _held_tip.get((address or "all", bool(full)))
+    if held is None or held.get("block_hash") != block_hash:
+        return None
+    return dict(held, cached=True, held={"during": "rebuild", "why": reason})

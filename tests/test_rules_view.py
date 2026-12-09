@@ -46,6 +46,13 @@ def test_status_comes_from_what_the_rule_still_owns(seq, want):
     introduced = {10: ["a"], 11: ["b", "c"], 12: ["d"], 13: []}
     owner = {"a": 10, "b": 11, "c": 20}
     assert rules_view._status(seq, introduced, owner, slice_start=5) == want
+    assert rules_view._status(seq, introduced, owner, 5, "ACCEPTED_CHANGED") == want
+
+
+@pytest.mark.parametrize("outcome", ["REJECTED_RULE", "REJECTED_NOT_ROUTED"])
+def test_a_rule_the_engine_refused_reads_refused_whatever_else(outcome):
+    assert rules_view._status(13, {13: []}, {}, 5, outcome) == "refused"
+    assert rules_view._status(3, {}, {}, 5, outcome) == "refused"
 
 
 # --- the canonical representation ---------------------------------------------
@@ -97,12 +104,39 @@ def test_rules_are_tied_to_transactions_in_block_order(monkeypatch):
     assert all("_accumulate" not in r for r in revs)
 
 
-def test_a_block_that_does_not_line_up_is_unmatched_not_guessed(monkeypatch):
+def test_an_entry_with_no_carrier_is_unmatched_not_guessed(monkeypatch):
     _blocks(monkeypatch, {"b1": {"tx_ids": ["t0"], "transactions": [
         {"sender_pubkey": A, "operations": {"0": "always ( o26[t] = 9 )."}}]}})
     revs = [_rev(7, "always ( o26[t] = 1 ).", "b1")]
-    rules_view._attribute(revs, "g")
+    left = rules_view._attribute(revs, "g")
     assert revs[0]["attribution"] == "unmatched" and revs[0]["submitter"] is None
+    assert [(x["tx_hash"], x["status"]) for x in left] == [("t0", "not_taken")]
+
+
+def test_a_rule_transaction_apply_rejected_stays_in_the_block_and_is_listed(monkeypatch):
+    """Apply rejects a transaction and goes on, so another builder's block can
+    carry a rule with no journal entry. The rules around it keep their senders."""
+    _blocks(monkeypatch, {"b1": {"tx_ids": ["t0", "t1", "t2"], "transactions": [
+        {"sender_pubkey": A, "operations": {"0": "always ( o26[t] = 1 )."}},
+        {"sender_pubkey": B, "operations": {"0": "always ( o28[t] = 8 )."}},   # rejected: fee
+        {"sender_pubkey": A, "operations": {"0": "always ( o27[t] = 2 )."}},
+    ]}})
+    revs = [_rev(7, "always ( o26[t] = 1 ).", "b1"), _rev(8, "always ( o27[t] = 2 ).", "b1")]
+    left = rules_view._attribute(revs, "g")
+    assert [(r["tx_hash"], r["attribution"]) for r in revs] == [
+        ("t0", "block_position"), ("t2", "block_position")]
+    assert [(x["tx_hash"], x["submitter"], x["status"], x["attribution"]) for x in left] == [
+        ("t1", B, "not_taken", "block_position")]
+
+
+def test_the_same_text_twice_with_one_entry_is_ambiguous(monkeypatch):
+    text = "always ( o26[t] = 1 )."
+    _blocks(monkeypatch, {"b1": {"tx_ids": ["t0", "t1"], "transactions": [
+        {"sender_pubkey": A, "operations": {"0": text}},
+        {"sender_pubkey": B, "operations": {"0": text}}]}})
+    revs = [_rev(7, text, "b1")]
+    left = rules_view._attribute(revs, "g")
+    assert revs[0]["attribution"] == "ambiguous" and left[0]["attribution"] == "ambiguous"
 
 
 # --- the account's own rules: R0 and the authority chain ----------------------------
@@ -266,6 +300,67 @@ def test_a_failed_fast_replay_falls_back_to_every_entry(chain, monkeypatch):
     assert calls == [True, False] and out["status"] == "ok"
     assert "diverged" in out["running_spec"]["rules_only_failed"]
     assert rules_view.rules_at(chain["h1"])["cached"] is True and calls == [True, False]
+
+
+def _fake_replay(monkeypatch, calls=None):
+    import tau_authority
+
+    class On:
+        enabled = True
+    monkeypatch.setattr(tau_authority, "owner", lambda: On())
+    monkeypatch.setattr(tau_authority, "program_baseline", lambda: "baseline")
+    monkeypatch.setattr(db, "get_genesis_hash", lambda: "h0")
+
+    def replay(rows, commit, *, rules_only=False, **kw):
+        if calls is not None:
+            calls.append((rules_only, len(rows)))
+        return {"running_spec": {"text": "always (a).", "replayed_entries": len(rows),
+                                 "mode": "rules_only" if rules_only else "full"},
+                "units": [], "introduced": {}, "lost": {}, "owner": {}, "slice_start": 1}
+    monkeypatch.setattr(rules_view, "_replay", replay)
+    rules_view.clear_cache()
+
+
+def test_a_full_replay_over_the_bound_is_refused_not_run(chain, monkeypatch):
+    calls = []
+    _fake_replay(monkeypatch, calls)
+    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 2)
+    out = rules_view.rules_at(chain["h1"], full=True)            # 3 entries
+    assert out["status"] == rules_view.VIEW_UNAVAILABLE and "bound" in out["reason"]
+    assert calls == []
+    assert rules_view.rules_at(chain["h1"])["status"] == "ok"    # rules only still answers
+
+
+def test_a_failed_fast_replay_over_the_bound_does_not_fall_back(chain, monkeypatch):
+    _fake_replay(monkeypatch)
+    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 2)
+    calls = []
+
+    def replay(rows, commit, *, rules_only=False, **kw):
+        calls.append(rules_only)
+        raise tau_journal.DivergenceError("replay diverged at entry 3")
+    monkeypatch.setattr(rules_view, "_replay", replay)
+    out = rules_view.rules_at(chain["h1"])
+    assert out["status"] == rules_view.VIEW_UNAVAILABLE and calls == [True]
+    assert "diverged" in out["reason"] and "bound" in out["reason"]
+
+
+def test_during_a_rebuild_the_last_committed_head_keeps_its_answer(chain, monkeypatch):
+    """Main answers its reads for the last committed head while a rebuild runs.
+    The view returns what it last computed for that head; it never replays a
+    half-rebuilt journal, and a head it never answered is unavailable."""
+    _fake_replay(monkeypatch)
+    monkeypatch.setattr(rules_view, "_committed_head", lambda: chain["h3"])
+    before = rules_view.rules_at()
+    assert before["status"] == "ok" and before["block_hash"] == chain["h3"]
+    db.reset_committed_journal()                                  # the rebuild begins
+    during = rules_view.rules_at()
+    assert during["status"] == "ok" and during["block_hash"] == chain["h3"]
+    assert during["held"]["during"] == "rebuild" and during["running_spec"] == before["running_spec"]
+    assert rules_view.rules_at(chain["h3"])["held"]["during"] == "rebuild"
+    assert rules_view.rules_at(chain["h1"])["status"] == rules_view.VIEW_UNAVAILABLE
+    rules_view.clear_cache()
+    assert rules_view.rules_at()["status"] == rules_view.VIEW_UNAVAILABLE
 
 
 # --- the command --------------------------------------------------------------

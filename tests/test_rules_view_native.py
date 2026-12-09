@@ -62,6 +62,86 @@ def recorded():
             "runtime_text": runtime_text}
 
 
+A_GT = "always ( o31[t]:bv[24] > { 3 }:bv[24] )."
+B_LT = "always ( o31[t]:bv[24] < { 10 }:bv[24] )."
+C_EQ = "always ( o31[t]:bv[24] = { 5 }:bv[24] )."
+D_EQ = "always ( o31[t]:bv[24] = { 20 }:bv[24] )."
+REFUSED = "always ( o29[t]:bv[24] = { 4 }:bv[24] && o29[t]:bv[24] = { 5 }:bv[24] )."
+
+
+@pytest.fixture(scope="module")
+def one_output():
+    """Four rules on ONE output and one the engine refuses, as a worker ran them."""
+    import tau_allocator
+    import tau_authority
+    import tau_reconstruction
+    import tau_session
+
+    baseline = tau_authority.program_baseline()
+    plan = tau_reconstruction.plan_representation(
+        history_rules=[baseline, A_GT, B_LT, C_EQ, D_EQ, REFUSED])
+    session = tau_session.WorkerSession.spawn(
+        baseline, plan=plan,
+        allocation=tau_reconstruction.ReplayAllocator(tau_allocator.DbMappingSnapshot()))
+    marks = {}
+    try:
+        for name, text in (("a", A_GT), ("b", B_LT), ("x", REFUSED), ("c", C_EQ), ("d", D_EQ)):
+            session.apply_rule(text)
+            marks[name] = (session.journal.entries()[-1].seq,
+                           len(session.journal.entries()),
+                           session.current_spec()["spec_revision"])
+        rows = [dataclasses.asdict(e) for e in session.journal.entries()]
+    finally:
+        session.dispose()
+
+    def upto(name):
+        seq, count, rev = marks[name]
+        cut = rows[:count]
+        commit = {"journal_head": cut[-1]["link"], "plan_json": plan.to_json(),
+                  "plan_id": plan.plan_id, "spec_revision": rev, "time_point": 0}
+        return rules_view._replay(cut, commit, baseline=baseline, rules_only=True)
+    return {"rows": rows, "seq": {k: v[0] for k, v in marks.items()}, "upto": upto}
+
+
+def _statuses(one_output, out, names):
+    by_seq = {r["seq"]: r for r in one_output["rows"]}
+    return [rules_view._status(one_output["seq"][n], out["introduced"], out["owner"],
+                               out["slice_start"], by_seq[one_output["seq"][n]]["outcome"])
+            for n in names]
+
+
+def test_two_rules_on_one_output_are_two_conjuncts_each_with_its_owner(one_output):
+    out = one_output["upto"]("b")
+    seq = one_output["seq"]
+    assert out["owner"]["{ 3 }:bv[24] < o31[t]:bv[24]"] == seq["a"]      # as the engine prints it
+    assert out["owner"]["o31[t]:bv[24] < { 10 }:bv[24]"] == seq["b"]
+    assert _statuses(one_output, out, "ab") == ["in_force", "in_force"]
+
+
+def test_a_rule_the_engine_refuses_is_in_the_journal_and_reads_refused(one_output):
+    refused = next(r for r in one_output["rows"] if r["seq"] == one_output["seq"]["x"])
+    assert refused["kind"] == tau_journal.REVISION and refused["outcome"].startswith("REJECTED")
+    before, after = one_output["upto"]("b"), one_output["upto"]("x")
+    assert after["running_spec"]["text"] == before["running_spec"]["text"]
+    assert _statuses(one_output, after, "abx") == ["in_force", "in_force", "refused"]
+
+
+def test_a_rule_the_engine_folds_away_reads_displaced_though_it_still_holds(one_output):
+    """o31 = 5 implies o31 > 3 and o31 < 10. The engine keeps only o31 = 5, so
+    the text shows both earlier rules displaced by it: the limit the view states."""
+    out = one_output["upto"]("c")
+    seq = one_output["seq"]
+    assert [c for c in out["owner"] if "o31" in c] == ["o31[t]:bv[24] = { 5 }:bv[24]"]
+    assert _statuses(one_output, out, "abc") == ["displaced", "displaced", "in_force"]
+    assert out["lost"][seq["a"]] == [seq["c"]] and out["lost"][seq["b"]] == [seq["c"]]
+
+
+def test_a_rule_that_is_overridden_reads_displaced_too(one_output):
+    out = one_output["upto"]("d")
+    assert _statuses(one_output, out, "cd") == ["displaced", "in_force"]
+    assert out["lost"][one_output["seq"]["c"]] == [one_output["seq"]["d"]]
+
+
 def _replay(recorded, rows=None, commit=None, **kw):
     return rules_view._replay(rows or recorded["rows"], commit or recorded["commit"],
                               baseline=recorded["baseline"], **kw)
