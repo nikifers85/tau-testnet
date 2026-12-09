@@ -2675,6 +2675,11 @@ def _record_clause_history(head_hash, head_num, rule_clauses) -> None:
     if head_hash is None or head_num is None:
         return
     try:
+        # A rebuild records each block as it replays it (record_clause_history);
+        # its one canonical save at the end must not record that head again.
+        if _db_conn.execute('SELECT 1 FROM rule_clause_roots_v1 WHERE block_hash = ?',
+                            (head_hash,)).fetchone():
+            return
         _db_conn.execute('SAVEPOINT clause_history')
     except Exception:
         return
@@ -2711,6 +2716,40 @@ def _record_clause_history(head_hash, head_num, rule_clauses) -> None:
         except Exception:
             pass
         logger.warning("rule clause history not recorded at height %s: %s", head_num, exc)
+
+
+def record_clause_history(block_hash: str, height: int, changes, root: str) -> None:
+    """Record one replayed block's registry changes and root, during a rebuild.
+
+    A rebuild commits each block journal-only and writes the canonical rows
+    once at the end, so the per-block history is written here, in a transaction
+    of its own. It never raises: a fault marks a gap and the rebuild goes on.
+    """
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    try:
+        with _db_lock:
+            with _db_conn:
+                for acceptor, stream, body in changes:
+                    _db_conn.execute(
+                        'INSERT INTO rule_clause_changes_v1 '
+                        '(height, block_hash, acceptor_pubkey, target_stream, clause_body) '
+                        'VALUES (?, ?, ?, ?, ?)',
+                        (int(height), block_hash, acceptor, int(stream), body))
+                _db_conn.execute(
+                    'INSERT OR REPLACE INTO rule_clause_roots_v1 (block_hash, height, root) '
+                    'VALUES (?, ?, ?)', (block_hash, int(height), root))
+    except Exception as exc:
+        try:
+            with _db_lock:
+                with _db_conn:
+                    _db_conn.execute(
+                        'INSERT OR IGNORE INTO chain_state (key, value) VALUES (?, ?)',
+                        (_CLAUSE_HISTORY_GAP_KEY, str(int(height))))
+        except Exception:
+            pass
+        logger.warning("rule clause history not recorded at height %s: %s", height, exc)
 
 
 def clause_registry_at(block_hash: str, height: int):

@@ -291,6 +291,41 @@ def test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap(history
     assert db.clause_registry_at("b4", 4)[2] == 5
 
 
+def test_a_rebuild_records_each_replayed_block_and_its_final_save_adds_nothing(temp_database):
+    """A rebuild commits blocks journal-only and saves the canonical rows once.
+    The history is written per replayed block; the final save finds the head
+    already recorded and records nothing more."""
+    import chain_state
+    from consensus.clause_registry import ClauseRegistry
+
+    class Offers:
+        def __init__(self, reg):
+            self._accepted_clauses = reg
+
+    class Manager:
+        def __init__(self, reg):
+            self.rule_offers = Offers(reg)
+    chain_state._clause_history_prev.clear()
+    reg = ClauseRegistry()
+    chain_state._note_rebuilt_clauses("b0", 0, Manager(reg))
+    reg[(A, 5)] = "policy v1"
+    chain_state._note_rebuilt_clauses("b1", 1, Manager(reg))
+    reg[(A, 5)] = "policy v2"
+    reg[(B, 5)] = "other"
+    chain_state._note_rebuilt_clauses("b2", 2, Manager(reg))
+    del reg[(B, 5)]
+    chain_state._note_rebuilt_clauses("b3", 3, Manager(reg))
+    _save("b3", 3, reg)                                   # the rebuild's one canonical save
+    for head, height, want in (("b1", 1, {(A, 5): "policy v1"}),
+                               ("b2", 2, {(A, 5): "policy v2", (B, 5): "other"}),
+                               ("b3", 3, {(A, 5): "policy v2"})):
+        clauses, root, gap = db.clause_registry_at(head, height)
+        assert clauses == want and root == ClauseRegistry(want).root().hex() and gap is None
+    with db._db_lock:
+        count = db._db_conn.execute("SELECT COUNT(*) FROM rule_clause_changes_v1").fetchone()[0]
+    assert count == 4                                     # v1, v2, other, other removed
+
+
 def test_a_rebuild_empties_the_history_with_the_journal(history):
     db.reset_committed_journal()
     assert db.clause_registry_at("b3", 3) == ({}, None, None)

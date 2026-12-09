@@ -1248,6 +1248,33 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
                 publication.enter_context(admission_window())
 
 
+_clause_history_prev: dict = {}
+_CLAUSE_GONE = object()
+
+
+def _note_rebuilt_clauses(block_hash, height, manager) -> None:
+    """Record what a replayed block changed in the clause registry, and its root
+    (the rules-in-force view answers the account's registry at earlier blocks
+    from these records). Read-only on consensus state; never raises."""
+    try:
+        registry = manager.rule_offers._accepted_clauses
+        keys = set(registry.keys()) | set(_clause_history_prev)
+        changes = []
+        for key in sorted(keys):
+            now = registry.get(key, _CLAUSE_GONE)
+            if _clause_history_prev.get(key, _CLAUSE_GONE) == now:
+                continue
+            if now is _CLAUSE_GONE:
+                _clause_history_prev.pop(key, None)
+                changes.append((key[0], key[1], None))
+            else:
+                _clause_history_prev[key] = now
+                changes.append((key[0], key[1], now))
+        db.record_clause_history(block_hash, height, changes, registry.root().hex())
+    except Exception as e:
+        print(f"[WARN][chain_state] clause history not recorded for block #{height}: {e}")
+
+
 def _replay_chain(start_block, path_hashes):
     print(f"[INFO][chain_state] Starting blockchain state reconstruction from block {start_block}...")
     global _canonical_head_hash, _tau_engine_state_hash, _application_rules_state, _consensus_rules_state
@@ -1300,6 +1327,7 @@ def _replay_chain(start_block, path_hashes):
             import db as _db
             try:
                 _db.reset_committed_journal()
+                _clause_history_prev.clear()
                 _owner.rebuild_genesis(_db.get_genesis_hash() or None)
             except Exception as exc:
                 logger.error("[chain_state] rebuild could not re-commit genesis: %s", exc)
@@ -1551,6 +1579,8 @@ def _replay_chain(start_block, path_hashes):
                     )
                     _owner.mark_unavailable(f"superseded by rebuilt block #{block_number}")
                     _owner.promote(_proposal, _prepared)
+                    _note_rebuilt_clauses(block.block_hash, block_number,
+                                          next_snapshot.metadata.get("lifecycle_manager"))
                 except Exception as e:
                     _dispose_quietly(_proposal)
                     print(f"[ERROR][chain_state] Could not commit rebuilt block #{block_number}: {e}")
