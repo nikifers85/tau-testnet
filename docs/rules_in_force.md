@@ -55,8 +55,11 @@ replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
     shared-spec rule of the block is the k-th REVISION the journal records for
     it; the texts must also be equal, else `unmatched`);
   - `outcome`: the engine's;
-  - `status`, `owns`, `displaced_by`;
+  - `status`, `owns`, `kept_inside` (conjuncts the engine keeps for the rule
+    inside an alternative of a later, guarded rule), `displaced_by`;
   and every RESET with `reinitialized_from`.
+- `not_taken`: rule transactions in canonical blocks with no journal entry
+  (apply rejected them before the engine was asked), with hash and sender.
 - `registry` (with an address): `chain` lists R0 (the o5 policy) to R(top), each
   with body, sha256 and `judged_by` (`R(min(level + 1, top))`, or nothing when
   the account has no authority rule), plus the account's rule-change requests.
@@ -70,6 +73,7 @@ replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
 | `partially_displaced` | it owns some; `displaced_by` names the rules that removed the others |
 | `displaced` | it owns none |
 | `no_change` | it introduced no conjunct (a resend; the engine still reports `ACCEPTED_CHANGED`) |
+| `refused` | the engine was asked to take it and refused (a journal entry with that outcome) |
 | `reinitialized` | it precedes the last RESET, whose units are listed |
 
 ## Errors
@@ -78,17 +82,36 @@ replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
 `VIEW_UNAVAILABLE` (no commit record, e.g. while the journal is rebuilt; a
 replay that fails or diverges; the journal changed during the read).
 
+## Units
+
+The engine prints `always (c1 && c2 && ...)` and, once a rule under a guard
+meets an earlier rule, `always (...) && (always (A) || always (B))`. `&&` binds
+tighter than `||`: a text with `||` at its top level is one unit; an
+`always (...)` group is opened and split at `&&`. A unit of alternatives lists
+them, and a conjunct that leaves the top level but is kept inside an
+alternative of a unit added in the same step stays with its owner.
+
+## Bounds and rebuilds
+
+- A full replay over `TAU_RULES_VIEW_FULL_MAX` entries (1000) is not run, as a
+  fallback or on request: `VIEW_UNAVAILABLE`.
+- The tip is main's last committed head. While a rebuild runs, the view returns
+  the answer it last computed for that head, marked `held`; anything else is
+  `VIEW_UNAVAILABLE` until re-committed.
+- `journal_head` is the node's own; nodes share the block, the text and
+  `spec_revision`.
+
 ## Limits
 
-- A conjunct is a top-level conjunct as the engine prints it. If the engine
-  merges two rules into one conjunct, the later rule owns it.
-- A rule the engine refuses never reaches a canonical block (admission refuses
-  it; a refusal at apply rejects the block), so there is nothing canonical to
-  list. Admission and `gettxstatus` report it, node-locally.
-- The clause registry is committed state but stored for the tip only, so the
-  `registry` part is answered at the tip and says so for an earlier block.
-- The answer is computed by the node from committed history. It is the same on
-  every node that holds the same chain, but it is not proven to a light client.
+- Ownership is read from the engine's text. The engine can drop conjuncts a new
+  rule implies (`o31 > 3`, `o31 < 10`, then `o31 = 5` leaves `o31 = 5`); those
+  rules read `displaced` although what they asked still holds.
+- A rule kept inside an alternative is recognised when its conjunct appears
+  there as printed before.
+- `not_taken` gives no reason; a rule refused at admission is not listed.
+- The clause registry is stored for the tip only, so `registry` is answered at
+  the tip and says so for an earlier block.
+- Computed by the node from committed history; not proven to a light client.
 
 ## Tests
 

@@ -2,17 +2,17 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.372,
-      "h1_first": 0.001,
-      "h1_cached": 0.001,
-      "replay_seconds_h1": 0.321,
+      "tip_first": 0.402,
+      "h1_first": 0.002,
+      "h1_cached": 0.002,
+      "replay_seconds_h1": 0.453,
       "replayed_entries_h1": 7,
-      "replay_seconds_tip": 0.369,
+      "replay_seconds_tip": 0.399,
       "replayed_entries_tip": 8
     },
     "pad1_registry": {
       "available": true,
-      "as_of_block": "f3948e77944e7288a433b2767480856fba71ade7bb501462c9719b93328d0660",
+      "as_of_block": "20c8c16883cf01af0a037d53f7f12a13742c41f4560589e5e63bc16ecd8f93d7",
       "top": 0,
       "chain": [
         {
@@ -57,7 +57,7 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 0.391,
+      "first": 0.431,
       "replayed_entries": 1,
       "journal_sequence": 25
     }
