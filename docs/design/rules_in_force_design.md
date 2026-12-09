@@ -1,6 +1,6 @@
 ## Bounty 02: the design as it stands, in one text
 
-This is the one text I ask you to review. It replaces my posts here since 27 Nov (the amendment of 2 Dec and the three follow-ups of 4 Dec), which stay below as history. Rewritten in place on 7 Dec and edited twice on 9 Dec; what each edit changed is listed at the end, and the earlier wording is in the edit history. No pull request is open and none will be before approval. A prototype on my fork runs everything described here, so that each claim can be reproduced: [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) at `EVIDENCE_HASH`, on main `569b09d`, engine tau-lang `6ea436e8`.
+This is the one text I ask you to review. It replaces my posts here since 27 Nov (the amendment of 2 Dec and the three follow-ups of 4 Dec), which stay below as history. Rewritten in place on 7 Dec and edited twice on 9 Dec; what each edit changed is listed at the end, and the earlier wording is in the edit history. No pull request is open and none will be before approval. A prototype on my fork runs everything described here, so that each claim can be reproduced: [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) at `cee6861`, on main `569b09d`, engine tau-lang `6ea436e8`.
 
 ### The criteria of 27 Nov, and where this text answers them
 
