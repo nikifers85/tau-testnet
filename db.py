@@ -393,6 +393,27 @@ def init_db():
                     PRIMARY KEY (acceptor_pubkey, target_stream)
                 );
             ''')
+            # getrules (bounty 02): the registry's changes and root per block,
+            # so the account view can answer at an earlier block. Derived
+            # records: written beside the registry, never read by consensus.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_clause_changes_v1 (
+                    height          INTEGER NOT NULL,
+                    block_hash      TEXT NOT NULL,
+                    acceptor_pubkey TEXT NOT NULL,
+                    target_stream   INTEGER NOT NULL,
+                    clause_body     TEXT
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_rule_clause_changes_height '
+                         'ON rule_clause_changes_v1(height);')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_clause_roots_v1 (
+                    block_hash TEXT PRIMARY KEY,
+                    height     INTEGER NOT NULL,
+                    root       TEXT NOT NULL
+                );
+            ''')
             # Co-signature approval requests: parked transfers awaiting votes.
             # The book root (including which approvers have voted) is bound into
             # consensus_meta_hash, so this must be written in the same
@@ -1072,6 +1093,10 @@ def reset_committed_journal() -> None:
         with _db_conn:
             _db_conn.execute('DELETE FROM tau_journal_v1')
             _db_conn.execute('DELETE FROM block_commits_v1')
+            # The registry history is re-derived by the same replay.
+            _db_conn.execute('DELETE FROM rule_clause_changes_v1')
+            _db_conn.execute('DELETE FROM rule_clause_roots_v1')
+            _db_conn.execute('DELETE FROM chain_state WHERE key = ?', (_CLAUSE_HISTORY_GAP_KEY,))
 
 
 def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
@@ -2635,6 +2660,89 @@ def _insert_clause_rows(rows: List[Dict]) -> None:
     )
 
 
+_CLAUSE_HISTORY_GAP_KEY = 'rule_clause_history_gap'
+
+
+def _record_clause_history(head_hash, head_num, rule_clauses) -> None:
+    """Record what this commit changes in the registry, and the registry's root
+    after it, for the block being committed (bounty 02).
+
+    Runs inside the caller's transaction, BEFORE the registry rows are written,
+    under a savepoint of its own: a fault here is rolled back to the savepoint
+    and leaves a gap mark, and the commit goes on unchanged. Nothing in
+    consensus reads these rows.
+    """
+    if head_hash is None or head_num is None:
+        return
+    try:
+        _db_conn.execute('SAVEPOINT clause_history')
+    except Exception:
+        return
+    try:
+        from consensus.clause_registry import ClauseRegistry
+        if (not isinstance(rule_clauses, list) and rule_clauses.token is not None
+                and rule_clauses.token == _read_rule_clauses_token()):
+            changes = [(a, int(st), body) for (a, st), body in rule_clauses.changes]
+            root = rule_clauses._view.root().hex()
+        else:
+            rows = rule_clauses if isinstance(rule_clauses, list) else rule_clauses.full_rows()
+            new = {(r["acceptor_pubkey"], int(r["target_stream"])): r["clause_body"] for r in rows}
+            old = {(a, int(st)): body for a, st, body in _db_conn.execute(
+                'SELECT acceptor_pubkey, target_stream, clause_body FROM rule_clauses_v1')}
+            changes = [(a, st, new.get((a, st))) for (a, st) in sorted(set(old) | set(new))
+                       if old.get((a, st)) != new.get((a, st))]
+            root = ClauseRegistry(new).root().hex()
+        for acceptor, stream, body in changes:
+            _db_conn.execute(
+                'INSERT INTO rule_clause_changes_v1 '
+                '(height, block_hash, acceptor_pubkey, target_stream, clause_body) '
+                'VALUES (?, ?, ?, ?, ?)', (int(head_num), head_hash, acceptor, stream, body))
+        _db_conn.execute(
+            'INSERT OR REPLACE INTO rule_clause_roots_v1 (block_hash, height, root) '
+            'VALUES (?, ?, ?)', (head_hash, int(head_num), root))
+        _db_conn.execute('RELEASE SAVEPOINT clause_history')
+    except Exception as exc:  # never fail or change a commit
+        try:
+            _db_conn.execute('ROLLBACK TO SAVEPOINT clause_history')
+            _db_conn.execute('RELEASE SAVEPOINT clause_history')
+            _db_conn.execute(
+                'INSERT OR IGNORE INTO chain_state (key, value) VALUES (?, ?)',
+                (_CLAUSE_HISTORY_GAP_KEY, str(int(head_num))))
+        except Exception:
+            pass
+        logger.warning("rule clause history not recorded at height %s: %s", head_num, exc)
+
+
+def clause_registry_at(block_hash: str, height: int):
+    """The clause registry as it stood after one canonical block, folded from
+    the recorded changes, with the root recorded for that block (bounty 02).
+
+    Returns ``(clauses, recorded_root, gap)``: `clauses` maps (acceptor, stream)
+    to body; `recorded_root` is None when no root was recorded for the block;
+    `gap` is the first height whose changes could not be recorded, if any. The
+    caller recomputes the root with main's ClauseRegistry and compares. The
+    tables hold canonical blocks only: a rebuild from genesis empties them.
+    """
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        root = cur.execute('SELECT root FROM rule_clause_roots_v1 WHERE block_hash = ? '
+                           'AND height = ?', (block_hash, int(height))).fetchone()
+        gap = cur.execute('SELECT value FROM chain_state WHERE key = ?',
+                          (_CLAUSE_HISTORY_GAP_KEY,)).fetchone()
+        clauses = {}
+        for acceptor, stream, body in cur.execute(
+                'SELECT acceptor_pubkey, target_stream, clause_body FROM rule_clause_changes_v1 '
+                'WHERE height <= ? ORDER BY height, rowid', (int(height),)):
+            if body is None:
+                clauses.pop((acceptor, int(stream)), None)
+            else:
+                clauses[(acceptor, int(stream))] = body
+    return clauses, (root[0] if root else None), (int(gap[0]) if gap else None)
+
+
 def _write_rule_clauses(rule_clauses) -> None:
     """Write the registry rows inside the caller's transaction.
 
@@ -2819,6 +2927,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
             )
 
     if rule_clauses is not None:
+        _record_clause_history(head_hash, head_num, rule_clauses)
         _write_rule_clauses(rule_clauses)
 
     # Approval requests, same full-replace semantics and same

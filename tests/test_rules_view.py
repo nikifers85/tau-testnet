@@ -195,9 +195,105 @@ def test_no_authority_rule_means_nothing_judges(monkeypatch):
     assert reg["top"] == 0 and reg["chain"][0]["judged_by"] is None
 
 
-def test_the_registry_is_not_answered_for_an_earlier_block(monkeypatch):
+def test_an_earlier_block_without_a_recorded_root_says_so(monkeypatch):
     _registry(monkeypatch, [])
-    assert rules_view._registry(A, "an earlier block")["available"] is False
+    monkeypatch.setattr(db, "clause_registry_at", lambda h, n: ({}, None, None))
+    out = rules_view._registry(A, "an earlier block", 3)
+    assert out["available"] is False and "no registry root" in out["reason"]
+
+
+# --- the registry at an earlier block: recorded changes, folded and checked -------
+
+def _save(head, height, registry):
+    """What a block commit does for the registry, in one transaction."""
+    plan = registry.storage_plan()
+    with db._db_lock, db._db_conn:
+        db._record_clause_history(head, height, plan)
+        db._write_rule_clauses(plan)
+    plan.confirm()
+
+
+@pytest.fixture
+def history(temp_database):
+    from consensus.clause_registry import ClauseRegistry
+    reg = ClauseRegistry()
+    _save("b0", 0, reg)
+    reg[(A, 5)] = "policy v1"
+    _save("b1", 1, reg)
+    _save("b2", 2, reg)                                   # a block that changes nothing
+    reg[(A, 5)] = "policy v2"
+    reg[(A, 0xFFFFFFFF)] = "guard"
+    reg[(B, 5)] = "other"
+    _save("b3", 3, reg)
+    del reg[(B, 5)]
+    _save("b4", 4, reg)
+    db.set_chain_state_value("canonical_head_hash", "b4")
+    return reg
+
+
+def test_each_commit_records_its_changes_and_the_root_after_it(history):
+    from consensus.clause_registry import ClauseRegistry
+    for head, height, want in (("b0", 0, {}), ("b1", 1, {(A, 5): "policy v1"}),
+                               ("b2", 2, {(A, 5): "policy v1"}),
+                               ("b3", 3, {(A, 5): "policy v2", (A, 0xFFFFFFFF): "guard",
+                                          (B, 5): "other"}),
+                               ("b4", 4, {(A, 5): "policy v2", (A, 0xFFFFFFFF): "guard"})):
+        clauses, root, gap = db.clause_registry_at(head, height)
+        assert clauses == want and gap is None, head
+        assert root == ClauseRegistry(want).root().hex(), head
+    assert db.clause_registry_at("b4", 4)[1] == history.root().hex()
+
+
+def test_the_account_view_at_an_earlier_block_is_the_fold_checked_against_the_root(
+        history, monkeypatch):
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
+    at1 = rules_view._registry(A, "b1", 1)
+    assert at1["available"] and at1["source"] == "folded" and at1["top"] == 0
+    assert at1["chain"][0]["rule"]["body"] == "policy v1" and at1["chain"][0]["judged_by"] is None
+    at3 = rules_view._registry(A, "b3", 3)
+    assert [(c["name"], c["rule"]["body"], c["judged_by"]) for c in at3["chain"]] == [
+        ("R0", "policy v2", "R1"), ("R1", "guard", "R1")]
+    assert rules_view._registry(B, "b3", 3)["chain"][0]["rule"]["body"] == "other"
+    assert rules_view._registry(A, "b0", 0)["chain"][0]["rule"] is None
+
+
+def test_a_fold_that_does_not_reproduce_the_recorded_root_is_not_an_answer(history, monkeypatch):
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("UPDATE rule_clause_changes_v1 SET clause_body = 'forged' "
+                            "WHERE height = 1")
+    out = rules_view._registry(A, "b2", 2)
+    assert out["available"] is False and "do not fold" in out["reason"]
+    # b3 replaced that clause, so its fold is whole again and its root agrees
+    assert rules_view._registry(A, "b3", 3)["available"] is True
+
+
+def test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap(history, monkeypatch):
+    """The history write runs under its own savepoint: it can fail without
+    failing or changing the commit it rides in."""
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b6"})
+    history[(B, 5)] = "back"
+    plan = history.storage_plan()
+    real = plan._view.root
+    monkeypatch.setattr(type(plan._view), "root", lambda self: 1 / 0)
+    with db._db_lock, db._db_conn:
+        db._record_clause_history("b5", 5, plan)           # faults inside
+        db._write_rule_clauses(plan)                         # the commit's own write
+    plan.confirm()
+    monkeypatch.undo()
+    rows = {(r["acceptor_pubkey"], r["target_stream"]): r["clause_body"]
+            for r in db.load_rule_clauses()}
+    assert rows[(B, 5)] == "back"                            # the commit landed whole
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b6"})
+    out = rules_view._registry(A, "b5", 5)
+    assert out["available"] is False
+    assert rules_view._registry(A, "b3", 3)["available"] is True    # before the gap: still good
+    assert db.clause_registry_at("b4", 4)[2] == 5
+
+
+def test_a_rebuild_empties_the_history_with_the_journal(history):
+    db.reset_committed_journal()
+    assert db.clause_registry_at("b3", 3) == ({}, None, None)
 
 
 # --- one read of committed storage --------------------------------------------

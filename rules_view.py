@@ -425,41 +425,68 @@ def _attribute(revisions, genesis_hash) -> list:
     return not_taken
 
 
-def _registry(address, block_hash) -> dict:
-    """The account's own rules outside the shared spec: its o5 policy (R0) and
-    its authority chain R1..R4, with the rule that judges a change to each.
-
-    The clause registry is committed state (its root is in the state hash) but
-    is stored for the canonical tip only, so this part is answered at the tip
-    and says so for any earlier block.
-    """
-    import db
+def _chain_of(address, clauses) -> dict:
+    """R0 (the o5 policy) to R(top) for one account, with the judge of each."""
     import tau_defs
-    head = (db.get_canonical_head_block() or {}).get("block_hash")
-    if head != block_hash:
-        return {"available": False,
-                "reason": "the clause registry is stored at the canonical tip only"}
     levels, other = {}, []
-    for row in db.load_rule_clauses():
-        if row.get("acceptor_pubkey") != address:
+    for (acceptor, stream), body in sorted(clauses.items()):
+        if acceptor != address:
             continue
-        stream, body = int(row["target_stream"]), row.get("clause_body") or ""
-        item = {"stream": stream, "body": body, "sha256": _sha(body)}
-        if stream == tau_defs.USER_POLICY_STREAM_INDEX:
+        item = {"stream": int(stream), "body": body or "", "sha256": _sha(body or "")}
+        if int(stream) == tau_defs.USER_POLICY_STREAM_INDEX:
             levels[0] = item
-        elif tau_defs.authority_level(stream) is not None:
-            levels[tau_defs.authority_level(stream)] = item
+        elif tau_defs.authority_level(int(stream)) is not None:
+            levels[tau_defs.authority_level(int(stream))] = item
         else:
             other.append(item)
-    if (db.get_canonical_head_block() or {}).get("block_hash") != head:
-        return {"available": False, "reason": "the tip moved during the read; retry"}
     top = max([lv for lv in levels if lv > 0], default=0)
     chain = []
     for level in range(0, top + 1):
         judge = min(level + 1, top) if top else None
-        chain.append({"level": level, "name": f"R{level}",
-                      "rule": levels.get(level),
+        chain.append({"level": level, "name": f"R{level}", "rule": levels.get(level),
                       "judged_by": f"R{judge}" if judge else None})
+    return {"top": top, "chain": chain, "other_clauses": other}
+
+
+def _registry(address, block_hash, height=None) -> dict:
+    """The account's own rules outside the shared spec: its o5 policy (R0) and
+    its authority chain R1..R4, with the rule that judges a change to each.
+
+    At the tip: the committed registry itself. At an earlier block: the changes
+    recorded at each commit are folded up to that block, the root is recomputed
+    with main's own ClauseRegistry, and it must equal the root recorded when
+    that block was committed. No transaction is re-read and no rule of the
+    registry is re-implemented; if the fold does not reproduce the root, or a
+    commit could not record its changes, the part says it is not available.
+    """
+    import db
+    from consensus.clause_registry import ClauseRegistry
+    head = (db.get_canonical_head_block() or {}).get("block_hash")
+    if head != block_hash:
+        if height is None:
+            return {"available": False, "reason": "no height for the block"}
+        clauses, recorded, gap = db.clause_registry_at(block_hash, height)
+        if recorded is None:
+            return {"available": False,
+                    "reason": "no registry root was recorded for this block"}
+        if gap is not None and gap <= int(height):
+            return {"available": False,
+                    "reason": f"the registry changes of block {gap} were not recorded"}
+        computed = ClauseRegistry(clauses).root().hex()
+        if computed != recorded:
+            return {"available": False,
+                    "reason": "the recorded changes do not fold to the root recorded "
+                              "for this block"}
+        return {"available": True, "as_of_block": block_hash, "source": "folded",
+                "root": recorded, **_chain_of(address, clauses),
+                "rule_change_requests": None,
+                "note": "folded from the changes recorded at each commit and checked "
+                        "against the root recorded for this block; rule-change requests "
+                        "are answered at the tip only"}
+    clauses = {(row.get("acceptor_pubkey"), int(row["target_stream"])): row.get("clause_body") or ""
+               for row in db.load_rule_clauses()}
+    if (db.get_canonical_head_block() or {}).get("block_hash") != head:
+        return {"available": False, "reason": "the tip moved during the read; retry"}
     requests = []
     try:
         for req in db.load_rule_change_requests():
@@ -469,8 +496,9 @@ def _registry(address, block_hash) -> dict:
                     "status", "failure_reason")})
     except Exception:
         requests = None
-    return {"available": True, "as_of_block": head, "top": top, "chain": chain,
-            "other_clauses": other, "rule_change_requests": requests,
+    return {"available": True, "as_of_block": head, "source": "committed registry",
+            "root": ClauseRegistry(clauses).root().hex(), **_chain_of(address, clauses),
+            "rule_change_requests": requests,
             "note": "failure_reason of a request is node-local"}
 
 
@@ -619,7 +647,7 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         result["address"] = address
         result["revisions"] = [r for r in revisions if r.get("submitter") == address]
         result["not_taken"] = [r for r in not_taken if r.get("submitter") == address]
-        result["registry"] = _registry(address, view["block_hash"])
+        result["registry"] = _registry(address, view["block_hash"], view["height"])
     else:
         result["revisions"] = revisions
         result["not_taken"] = not_taken
@@ -632,7 +660,9 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         "`not_taken` is a rule transaction in a canonical block with no journal entry "
         "(rejected before the engine was asked); the reason is in gettxstatus, node-locally",
         "a rule refused at admission never reaches a block and is not listed",
-        "the registry part is answered at the canonical tip only",
+        "the registry at an earlier block is folded from changes recorded at commit "
+        "and checked against the root recorded for that block; rule-change requests "
+        "are answered at the tip only",
     ]
     if ref_was_tip:
         _hold_tip(address, full, result)

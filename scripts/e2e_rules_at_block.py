@@ -225,10 +225,31 @@ def scenario_account(node, sg, seen):
           and " ".join(((r0.get("rule") or {}).get("body") or "").split())
           and r0.get("judged_by") is None, theirs.get("registry"))
     EVIDENCE["pad1_registry"] = theirs.get("registry")
-    old = rules(node, seen["b1"]["block_hash"], pad1).get("data") or {}
-    check("at an earlier block the registry part says it is not available",
-          (old.get("registry") or {}).get("available") is False, old.get("registry"))
+    old = (rules(node, seen["b1"]["block_hash"], pad1).get("data") or {}).get("registry") or {}
+    check("at a block before the policy: the registry is folded, checked against the root "
+          "recorded for that block, and pad1 has no R0 yet",
+          old.get("available") is True and old.get("source") == "folded"
+          and old["chain"][0].get("rule") is None, old)
+    seen["policy_block"] = node.head()
     seen["b2"], seen["tip"] = node.head(), after
+    SEEN_REG["pad1"], SEEN_REG["r0"] = pad1, (r0.get("rule") or {}).get("sha256")
+
+
+SEEN_REG = {}
+
+
+def check_registry_history(node, seen, label):
+    """The policy block is an earlier block by now: R0 must come from the fold."""
+    reg = (rules(node, seen["policy_block"]["block_hash"], SEEN_REG["pad1"]).get("data")
+           or {}).get("registry") or {}
+    check(f"{label}: pad1's R0 at the block that set it, folded and root-checked",
+          reg.get("available") is True and reg.get("source") == "folded"
+          and ((reg.get("chain") or [{}])[0].get("rule") or {}).get("sha256") == SEEN_REG["r0"],
+          reg)
+    before = (rules(node, seen["b1"]["block_hash"], SEEN_REG["pad1"]).get("data")
+              or {}).get("registry") or {}
+    check(f"{label}: and no R0 at the block before it",
+          before.get("available") is True and before["chain"][0].get("rule") is None, before)
 
 
 def answer_key(res):
@@ -297,6 +318,8 @@ def scenario_reorg(node1, node2, sg, seen):
     back = rules(node1, seen["b2"]["block_hash"])
     check("answer at h2 unchanged by the reorg", answer_key(back) == answer_key(seen["tip"]),
           (answer_key(back), answer_key(seen["tip"])))
+    check_registry_history(node1, seen, "after the reorg (rebuilt from genesis) on node1")
+    check_registry_history(node2, seen, "on node2, which followed over p2p")
     b3x = rules(node1, b3["block_hash"])
     check("block B at h3 by hash on node1: o28 = 1", has(b3x, O28_1), spec_of(b3x))
 
