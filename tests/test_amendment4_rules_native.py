@@ -79,14 +79,152 @@ DUE = f"{I(5, 64)} >= {I(41, 64)}"
 KEEP = (f"{O(51, 64)} = {I(40, 64)} && {O(52, 64)} = {I(41, 64)} && {O(53, 64)} = {I(42, 64)} && "
         f"{O(55)} = {I(44)} && {O(57)} = {I(46)} && {O(58)} = {I(47)} && {O(59, 64)} = {I(41, 64)}")
 PAID = (f"{O(11)} = {c(PAY)} && {O(12, 384)} = {I(14, 384)} && {O(13)} = {I(13)} && {KEEP} && {NO_MORE}")
-ALLOWANCE = (
+# Three cases; the node closes the text with "in any other case, nothing"
+# (`closed` below), so a refused draw is the closing case.
+ALLOWANCE_CASES = (
     f"((({DRAW}) && ({FRESH})) -> ({PAID} && {O(54, 64)} = {I(5, 64)} && {O(56)} = {I(13)})) && "
     f"((({DRAW}) && !({FRESH}) && ({ROOM})) -> "
     f"({PAID} && {O(54, 64)} = {I(43, 64)} && {O(56)} = {I(45)} + {I(13)})) && "
-    f"(({DUE}) -> ({O(11)} = {c(RETURN)} && {O(12, 384)} = {I(4, 384)} && {O(13)} = {I(1)} && {NO_MORE})) && "
-    f"((!({DRAW}) && !({DUE})) -> {O(11)} = {c(0)}) && "
-    f"((({DRAW}) && !({FRESH}) && !({ROOM})) -> {O(11)} = {c(0)})"
+    f"(({DUE}) -> ({O(11)} = {c(RETURN)} && {O(12, 384)} = {I(4, 384)} && {O(13)} = {I(1)} && "
+    f"{KEEP} && {O(54, 64)} = {I(43, 64)} && {O(56)} = {I(45)} && {NO_MORE}))"
 )
+
+
+class NotCaseForm(ValueError):
+    pass
+
+
+def _split_top(text, sep):
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and text.startswith(sep, i):
+            parts.append(text[start:i].strip())
+            i += len(sep)
+            start = i
+            continue
+        i += 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _bare(text):
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(text):
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0 and i < len(text) - 1:
+                return text
+        text = text[1:-1].strip()
+    return text
+
+
+def closed(text):
+    """The form a payment rule must have, checked without the engine, and the
+    text the node builds from it.
+
+    A rule is cases `(guard) -> (body)` joined by `&&` (or one body alone).  A
+    guard reads inputs only.  A body is `o = term` for each output, the term
+    reading inputs only, and every body writes the same outputs.  The node adds
+    the closing case: when no guard holds, every one of those outputs is 0.
+
+    So for any input: a guard holds and its body fixes every output, or the
+    closing case does.  Two guards that hold with bodies that disagree leave no
+    result at all, which is a refused step.  There is never a second result."""
+    import re
+    out_stream = re.compile(r"\bo\d+\[t\]")
+    assign = re.compile(r"^o(\d+)\[t\]:bv\[(\d+)\] = (.+)$", re.S)
+
+    def body_outputs(body):
+        seen = {}
+        for part in _split_top(_bare(body), "&&"):
+            m = assign.match(_bare(part))
+            if not m or out_stream.search(m.group(3)):
+                raise NotCaseForm(f"not `output = term over inputs`: {_bare(part)[:60]}")
+            if int(m.group(1)) in seen:
+                raise NotCaseForm(f"o{m.group(1)} is written twice in one case")
+            seen[int(m.group(1))] = int(m.group(2))
+        return seen
+
+    parts = [_bare(p) for p in _split_top(_bare(text), "&&")]
+    if not any(len(_split_top(p, "->")) > 1 for p in parts):
+        body_outputs(text)
+        return text                       # one unconditional body: nothing to close
+    guards, written = [], None
+    for part in parts:
+        sides = _split_top(part, "->")
+        if len(sides) != 2:
+            raise NotCaseForm(f"not a case `(guard) -> (body)`: {part[:60]}")
+        if out_stream.search(sides[0]):
+            raise NotCaseForm("a guard reads an output")
+        outs = body_outputs(sides[1])
+        if written is not None and outs != written:
+            raise NotCaseForm("the cases do not write the same outputs")
+        guards.append(sides[0])
+        written = outs
+    nothing = " && ".join(f"o{n}[t]:bv[{w}] = {c(0, w)}" for n, w in sorted(written.items()))
+    none_holds = " && ".join(f"!({g})" for g in guards)
+    return f"{text} && (({none_holds}) -> ({nothing}))"
+
+
+ALLOWANCE = closed(ALLOWANCE_CASES)
+
+# An allowance with the amount left open in the idle case: what a careless
+# author writes.  Registration must refuse it.
+OPEN_RULE = (
+    f"(({I(15)} = {c(EXECUTE)}) -> ({O(11)} = {c(PAY)} && {O(12, 384)} = {I(16, 384)} && {NO_MORE})) && "
+    f"(!({I(15)} = {c(EXECUTE)}) -> ({O(11)} = {c(RETURN)} && {O(12, 384)} = {I(4, 384)} && "
+    f"{O(13)} = {I(1)} && {NO_MORE}))"
+)
+
+WIDTH = {**{10 * k + 1: 24 for k in (1, 2, 3, 4)}, **{10 * k + 2: 384 for k in (1, 2, 3, 4)},
+         **{10 * k + 3: 24 for k in (1, 2, 3, 4)}, **{10 * k + 4: 256 for k in (1, 2, 3, 4)},
+         **{n: 64 for n in (51, 52, 53, 54, 59, 61, 62, 63, 64, 69)},
+         **{n: 24 for n in (55, 56, 57, 58, 65, 66, 67, 68)}}
+
+
+def two_results(rule, differ=True):
+    """The question the node asks the engine once, when a rule is registered:
+    is there an input for which this text has two different results?
+
+    The text is written twice over the same inputs -- the inputs renamed to
+    free streams (i<n> -> o<200+n>), the second copy's outputs to o<300+n> --
+    and the two copies are required to differ on an output the text names.
+    The engine answers `unsat` exactly when no input has two results."""
+    import re
+    first = re.sub(r"\bi(\d+)\[t\]", lambda m: f"o{200 + int(m.group(1))}[t]", rule)
+    second = re.sub(r"\bo(\d+)\[t\]",
+                    lambda m: m.group(0) if int(m.group(1)) >= 200 else f"o{300 + int(m.group(1))}[t]", first)
+    named = [n for n in sorted(WIDTH) if re.search(rf"\bo{n}\[t\]", rule)]
+    same = " && ".join(f"o{n}[t]:bv[{WIDTH[n]}] = o{300 + n}[t]:bv[{WIDTH[n]}]" for n in named)
+    # o399 only gives the text an input to read; the evaluator asks for one.
+    need = f" && !({same})" if differ else ""
+    return f"({first}) && ({second}){need} && (o399[t]:bv[24] = i1[t]:bv[24])"
+
+
+def one_result_only(rule):
+    """(True, None) when the engine shows the text has one result per input;
+    (False, the outputs that can differ) when it finds an input with two."""
+    ev = tau_policy.PolicyEvaluator(pool="payout")
+    try:
+        question = two_results(rule)
+        build = ev.validate(question, timeout=300)
+        if not build.ok:
+            # The engine's own words for "no input has two results"; its log
+            # is capped, so any of the three it prints on the way counts.
+            assert any(m in build.error for m in (
+                "specification is unsat", "no executable candidate", "reduces to false")), build.error[-300:]
+            return True, None
+        outs = ev.outputs(question, {"i1": "0"}, timeout=300)
+        return False, sorted(k for k in outs if int(k[1:]) < 200 and outs.get(f"o{300 + int(k[1:])}") not in (None, outs[k]))
+    finally:
+        ev.close()
 
 
 def _inputs(**kw):
@@ -161,3 +299,34 @@ def test_a_draw_at_the_deadline_is_a_return_not_a_payment():
     outs = step(ALLOWANCE, i15=EXECUTE, i14=BOB, i13=10, i5=DEADLINE, i1=300,
                 i40=DEC1, i41=DEADLINE, i42=WEEK, i43=0, i44=100, i45=0)
     assert got(outs, "o11", "o12", "o13") == {"o11": RETURN, "o12": ALICE, "o13": 300}
+
+
+def test_the_form_is_checked_without_the_engine():
+    """Registration reads the form of the text; it asks the engine nothing."""
+    assert closed(SPLIT) == SPLIT
+    assert ALLOWANCE.startswith(ALLOWANCE_CASES) and ALLOWANCE.count("->") == 4
+    with pytest.raises(NotCaseForm, match="do not write the same outputs"):
+        closed(OPEN_RULE)
+    with pytest.raises(NotCaseForm, match="not `output = term over inputs`"):
+        closed(f"(({I(15)} = {c(EXECUTE)}) -> ({O(13)} <= {I(1)}))")
+    with pytest.raises(NotCaseForm, match="not `output = term over inputs`"):
+        closed(f"(({I(15)} = {c(EXECUTE)}) -> ({O(13)} = {O(11)}))")
+    with pytest.raises(NotCaseForm, match="a guard reads an output"):
+        closed(f"(({O(11)} = {c(1)}) -> ({O(13)} = {I(1)}))")
+    with pytest.raises(NotCaseForm, match="written twice"):
+        closed(f"(({I(15)} = {c(EXECUTE)}) -> ({O(13)} = {I(1)} && {O(13)} = {I(13)}))")
+
+
+def test_both_rules_have_one_result_for_every_input():
+    """The form promises one result per input.  Here the engine is asked the
+    question itself, once per text: is there an input with two results?  For
+    both rules, as the node would build them, it answers no."""
+    assert one_result_only(SPLIT) == (True, None)
+    assert one_result_only(ALLOWANCE) == (True, None)
+
+
+def test_a_rule_that_leaves_an_amount_open_is_caught():
+    """The pay case never says how much.  The engine finds an input with two
+    results and names the output they differ on; registration refuses the text."""
+    single, differ = one_result_only(OPEN_RULE)
+    assert single is False and differ == ["o13"]

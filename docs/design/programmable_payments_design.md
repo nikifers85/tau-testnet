@@ -1,6 +1,6 @@
 ## Bounty 01 (#34, #35, #63): the design as it stands, in one text
 
-This is the one text I ask you to review. It replaces my design of 27 Nov, the addendum of 30 Nov and amendment 3 of 2 Dec, which stay in the thread as history; the earlier wording of this comment is in its edit history. Rewritten in place on 7 Dec. Design only: #128 is a draft of the superseded design and I will not build on it; nothing is pushed before approval.
+This is the one text I ask you to review. It replaces my design of 27 Nov, the addendum of 30 Nov and amendment 3 of 2 Dec, which stay in the thread as history; the earlier wording of this comment is in its edit history. Rewritten in place on 7 Dec and edited on 9 Dec; what that edit changed is listed at the end. Design only: #128 is a draft of the superseded design and I will not build on it; nothing is pushed before approval.
 
 **What is shared and what is mine.** The architecture below — a rule that writes whole actions, a holding that carries its own registers, a wake written by the rule — is the one @jimb000o posted first, and your review of 2 Dec named it as what the criteria ask for. I arrived at holdings and rule-written actions in amendment 3 and adopt registers here; I claim no priority for any of it. What I add is narrower: rule texts with **no literal in them**, so one registered text serves every payment of its kind (§3), and public, runnable evidence on the pinned engine for every rule text and number in this comment (§8).
 
@@ -53,7 +53,7 @@ Then the same path every time: **step → decode → check → apply**. The chec
 
 ### 3. The composition, as two texts without a literal
 
-**SPLIT**, an account's arrival rule: hold `incoming × a0 / a1` for the key in `k0` under the rule in `h0`, and give the new holding its registers (start, deadline, window length, cap). **ALLOWANCE**, the holding's rule: the beneficiary may draw up to the cap per window between start and deadline. The rule opens a new window and adds up what was drawn by writing the next registers (`o54`, `o56`); at the deadline, on the clock wake it scheduled itself (`o59`), it returns the balance to the holding's source read from `i4`.
+**SPLIT**, an account's arrival rule: hold `incoming × a0 / a1` for the key in `k0` under the rule in `h0`, and give the new holding its registers (start, deadline, window length, cap). **ALLOWANCE**, the holding's rule: the beneficiary may draw up to the cap per window between start and deadline. It is three cases (a draw that opens a window, a draw inside one, the deadline); the node adds the closing case, "otherwise nothing" (§6). The rule opens a new window and adds up what was drawn by writing the next registers (`o54`, `o56`); at the deadline, on the clock wake it scheduled itself (`o59`), it returns the balance to the holding's source read from `i4`.
 
 Neither text contains a number or a key. Alice's "30% to Bob, 100 a week, December" and another account's "25% to Carol, 50 a week" are the same two texts with other registers. A node builds each text once.
 
@@ -73,11 +73,18 @@ Run on the real engine, feeding back only what the rule wrote: Carol pays Alice 
 
 ### 6. Engine time per block
 
-- **Built once.** A text is built at registration and cached per text. Because the texts carry no literal, a new payment of an existing kind builds nothing. The screen at registration is syntactic (size, the streams of §2 only, references to `[t]` only, cf. #115), so admission is deterministic.
-- **Budget:** at most 1 registration and 24 steps per block. Measured: building the larger text and stepping it once takes 0.58 s; a cached step of it takes 24 ms (median of 64; max 41 ms). So a full block spends 0.6–1.0 s in steps, and 0.6 s more in a block that registers a text.
+- **Built once.** A text is built at registration and cached per text. Because the texts carry no literal, a new payment of an existing kind builds nothing. The screen at registration is syntactic (size, the streams of §2 only, references to `[t]` only, cf. #115; at most 64 comparisons and 8 `*` or `/`; the case form below), so admission is deterministic and asks the engine nothing.
+- **Budget:** at most 1 registration and 24 steps per block. The numbers are no longer those of my own two texts but of the slowest text the screen admits, looked for by search (`scripts/amendment4_search.py`: five families pushed to the screen's limits and 12 random texts at the size limit, fixed seed): the slowest build plus first step is 5.8 s and the slowest cached step 110 ms (on a 2-core host that was also running a test suite; alone, 4.8 s and 103 ms). ALLOWANCE itself: 1.8 s and 64 ms; SPLIT: 0.17 s and 12 ms. So a full block of the slowest admitted text spends 2.6 s in steps, and 5.8 s more if it registers one. A search is not a proof of a maximum; the size limit is the parameter that lowers these numbers, and it is yours to set.
 - **Queue.** Clock work beyond the budget waits, ordered by `(wake, holding id)`: delayed, never skipped. Arrival and execute transactions beyond it stay in the mempool.
 - **A validator over its own time limit** on a build or step treats it as a node-local failure, stops applying the block and retries, as #185 does for node-local errors. It does not reject the transaction, so a slow node falls behind and the network does not split.
-- **An output the rule leaves unconstrained** is whatever the engine picks (measured: 0), the same on every node at the pin. The node reads registers and wake only from a step whose action 1 is not kind 0. A badly written rule can therefore misdirect only money its own account or holding has, within the checks of §2; `previewpayment` (§7) steps a text on given inputs without sending anything.
+- **One result per input.** The node acts on what the rule writes, so a text that leaves an output open for some input is a text on which the engine chooses. Registration therefore admits only the **case form**, read from the text without the engine:
+  - a rule is cases `(guard) -> (body)` joined by `&&`, or one body alone;
+  - a guard reads inputs only;
+  - a body is `output = term` for each output, the term reading inputs only, and every case writes the same outputs;
+  - the node adds the closing case itself: when no guard holds, each of those outputs is 0 (action kind 0: nothing changes).
+
+  So for any input a guard holds and its body fixes every output, or the closing case does. Two guards that hold with bodies that disagree leave no result, which is a refused step. There is no input with two results.
+- **The same question, asked of the engine.** As a check of the form, not as the admission mechanism: the text is written twice over the same inputs and the two copies are required to differ on an output; the engine answers whether that can be satisfied. For SPLIT and ALLOWANCE as the node builds them it answers no (0.3 s and 3.8 s). For a rule whose pay case does not say how much, it finds an input with two results and names the output, `o13`. It also found a fault in my text of 7 Dec: the refused cases of ALLOWANCE wrote only the action kind and left the next registers open. The node did not read them there, so no money could move; the text was still not a function, and it is now. Why this is not the screen: it is a build of twice the text (up to 7.8 s for the hand-made families), and for the 12 random texts at the size limit the engine gave no answer within the worker's time limit, a minute each. A check that may not answer cannot decide admission; the form can.
 
 ### 7. Interfaces
 
@@ -85,10 +92,11 @@ Ordinary `user_tx` operations: register a rule, set the arrival rule and its reg
 
 ### 8. Evidence, on tau-lang `6ea436e8`
 
-[`design/one-rule-amendment`](https://github.com/nikifers85/tau-testnet/tree/design/one-rule-amendment) at `64d3480`:
+[`design/one-rule-amendment`](https://github.com/nikifers85/tau-testnet/tree/design/one-rule-amendment) at `EVIDENCE_HASH`:
 
-- `tests/test_amendment4_rules_native.py`: the two texts in full and the run of §3, on the real engine.
-- `scripts/amendment4_budget.py`: build plus first step 0.58 s (ALLOWANCE) and 0.09 s (SPLIT); cached step 24 ms and 14 ms (medians); and what the engine writes on an output a refused step leaves unconstrained (0).
+- `tests/test_amendment4_rules_native.py`, 6 on the real engine: the two texts in full and the run of §3; the form check and what it refuses; the engine's answer that both texts have one result for every input; the open rule caught.
+- `scripts/amendment4_search.py` and [its output](https://github.com/nikifers85/tau-testnet/blob/design/one-rule-amendment/docs/evidence/amendment4_search.txt): the 19 texts of §6 with bytes, build, step and the engine's answer for each.
+- `scripts/amendment4_budget.py`: build, first step and 64 cached steps of the two texts.
 
 Not shown, and not claimed: the node path. Two nodes over `sendtx`, block apply and RPC, with a restart, a replay from genesis and a reorganisation that drops the arrival block, are the first deliverable of the build.
 
@@ -105,3 +113,10 @@ Not shown, and not claimed: the node path. Two nodes over `sendtx`, block apply 
 2. Holdings with registers, wakes and the clock queue.
 3. Budget, node-local failure handling, fees.
 4. RPC, CLI, documentation.
+
+### What the edit of 9 Dec changed
+
+It follows your reviews of 9 Dec of other designs on this issue; two of their points applied to this text.
+
+- **Wrong before:** §6 said an output a rule leaves open "is whatever the engine picks, the same on every node". That rests the result on the engine's choice. Registration now admits only the case form, in which no output is open for any input, and the engine confirms it for both texts. The refused cases of ALLOWANCE, which left registers open, are replaced by the closing case.
+- **Wrong before:** the budget was computed from my own two texts. It is now computed from the slowest text the screen admits, found by search.

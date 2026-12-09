@@ -1,0 +1,25 @@
+{'family': '63 key comparisons (bv[384]), 4 actions', 'bytes': 5215, 'build_s': 0.949, 'step_ms': 23.1, 'question_s': 3.59, 'one_result': True, 'sent_bytes': 2607}
+{'family': '8 mul/div on bv[24]', 'bytes': 272, 'build_s': 0.161, 'step_ms': 4.9, 'question_s': 0.31, 'one_result': True, 'sent_bytes': 272}
+{'family': '63 bv[64] comparisons with +', 'bytes': 6251, 'build_s': 3.979, 'step_ms': 20.2, 'question_s': 6.76, 'one_result': True, 'sent_bytes': 3121}
+{'family': 'all 34 outputs under 8 guards', 'bytes': 2777, 'build_s': 1.053, 'step_ms': 95.8, 'question_s': 7.76, 'one_result': True, 'sent_bytes': 1399}
+{'family': '8 mul on bv[64]', 'bytes': 301, 'build_s': 0.149, 'step_ms': 3.2, 'question_s': 0.32, 'one_result': True, 'sent_bytes': 301}
+{'family': "ALLOWANCE (the design's rule)", 'bytes': 3189, 'build_s': 1.839, 'step_ms': 63.7, 'question_s': 3.83, 'one_result': True, 'sent_bytes': 2096}
+{'family': "SPLIT (the design's rule)", 'bytes': 552, 'build_s': 0.168, 'step_ms': 12.4, 'question_s': 0.27, 'one_result': True, 'sent_bytes': 552}
+{'family': 'random 1 (24 comparisons as sent)', 'bytes': 5455, 'build_s': 3.034, 'step_ms': 56.9, 'question_s': 60.1, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3994}
+{'family': 'random 2 (24 comparisons as sent)', 'bytes': 5471, 'build_s': 3.091, 'step_ms': 77.8, 'question_s': 60.12, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3986}
+{'family': 'random 3 (24 comparisons as sent)', 'bytes': 5437, 'build_s': 5.773, 'step_ms': 110.3, 'question_s': 60.14, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3986}
+{'family': 'random 4 (24 comparisons as sent)', 'bytes': 5349, 'build_s': 3.003, 'step_ms': 60.4, 'question_s': 60.1, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3926}
+{'family': 'random 5 (24 comparisons as sent)', 'bytes': 5259, 'build_s': 2.643, 'step_ms': 39.4, 'question_s': 60.12, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3896}
+{'family': 'random 6 (24 comparisons as sent)', 'bytes': 5388, 'build_s': 2.972, 'step_ms': 51.2, 'question_s': 60.09, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3961}
+{'family': 'random 7 (24 comparisons as sent)', 'bytes': 5390, 'build_s': 2.156, 'step_ms': 78.9, 'question_s': 60.1, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3963}
+{'family': 'random 8 (24 comparisons as sent)', 'bytes': 5568, 'build_s': 2.142, 'step_ms': 46.9, 'question_s': 60.11, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 4051}
+{'family': 'random 9 (24 comparisons as sent)', 'bytes': 5489, 'build_s': 2.971, 'step_ms': 56.3, 'question_s': 60.11, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3996}
+{'family': 'random 10 (24 comparisons as sent)', 'bytes': 5356, 'build_s': 2.303, 'step_ms': 64.0, 'question_s': 60.11, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3929}
+{'family': 'random 11 (24 comparisons as sent)', 'bytes': 5396, 'build_s': 2.379, 'step_ms': 64.5, 'question_s': 60.11, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3965}
+{'family': 'random 12 (24 comparisons as sent)', 'bytes': 5392, 'build_s': 2.945, 'step_ms': 88.0, 'question_s': 60.06, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3963}
+texts measured: 19; build or step over 60s: 0
+slowest admitted build: {'family': 'random 3 (24 comparisons as sent)', 'bytes': 5437, 'build_s': 5.773, 'step_ms': 110.3, 'question_s': 60.14, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3986}
+slowest admitted step: {'family': 'random 3 (24 comparisons as sent)', 'bytes': 5437, 'build_s': 5.773, 'step_ms': 110.3, 'question_s': 60.14, 'one_result': 'no answer in 30s (WorkerTimeout)', 'sent_bytes': 3986}
+uniqueness question answered within 30s: 7 of 19; every answer 'one result': True
+slowest answered question: {'family': 'all 34 outputs under 8 guards', 'bytes': 2777, 'build_s': 1.053, 'step_ms': 95.8, 'question_s': 7.76, 'one_result': True, 'sent_bytes': 1399}
+not answered: ['random 1', 'random 2', 'random 3', 'random 4', 'random 5', 'random 6', 'random 7', 'random 8', 'random 9', 'random 10', 'random 11', 'random 12']

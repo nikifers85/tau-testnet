@@ -1,5 +1,5 @@
 """Bounty 01 (#34): engine time of the two register-driven rule texts, and what
-the engine does with an output a rule leaves unconstrained. Pinned engine."""
+the closing case writes on a refused draw. Pinned engine."""
 import os, statistics, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO); sys.path.insert(0, os.path.join(REPO, "tests"))
@@ -32,8 +32,8 @@ print("build + first step: ALLOWANCE %.3fs, SPLIT %.3fs" % (first_allow, first_s
 print("cached ALLOWANCE step: median %.1f ms, max %.1f ms; 64 steps %.2fs" % (
     1000 * statistics.median(steps), 1000 * max(steps), sum(steps)))
 print("cached SPLIT step: median %.1f ms, max %.1f ms" % (1000 * statistics.median(splits), 1000 * max(splits)))
-# A refused draw leaves the register outputs unconstrained: what does the engine write?
+# A refused draw is the closing case the node adds: every output is 0.
 outs = allowance(0, i14=t.CAROL)
-print("refused draw: o11=%s; unconstrained o13=%s o56=%s o21=%s" % tuple(
+print("refused draw (the closing case): o11=%s; o13=%s o56=%s o21=%s" % tuple(
     tau_amount(outs.get(n)) if outs.get(n) is not None else None for n in ("o11", "o13", "o56", "o21")))
 ev.close()
