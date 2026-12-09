@@ -27,9 +27,35 @@ def test_conjuncts_split_only_at_the_top_level():
     ]
 
 
-def test_a_spec_that_is_one_conjunct_stays_one():
-    assert rules_view.conjuncts("always (a = 0) || (b = 0).") == ["(a = 0) || (b = 0)"]
+def test_a_disjunction_is_one_unit_because_and_binds_tighter():
+    assert rules_view.conjuncts("always (a = 0 || b = 0 && c = 0).") == ["a = 0 || b = 0 && c = 0"]
     assert rules_view.conjuncts("") == []
+
+
+def test_the_shape_the_engine_prints_once_a_guard_meets_an_earlier_rule():
+    """always (c1 && c2) && (always (A) || always (B)): the first group is
+    opened, the alternatives stay one unit, and each alternative can be read."""
+    alt = ("always (o26[t]:bv[24] = { 7 }:bv[24] && { 5 }:bv[24] !< i1[t]:bv[24]) || "
+           "always (o26[t]:bv[24] = { 3 }:bv[24] || { 5 }:bv[24] !< i1[t]:bv[24])")
+    text = ("always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && "
+            "o27[t]:bv[24] = { 9 }:bv[24]) && (" + alt + ")")
+    assert rules_view.conjuncts(text) == [
+        "i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau",
+        "o27[t]:bv[24] = { 9 }:bv[24]", alt]
+    assert rules_view.alternatives(alt) == [
+        ["o26[t]:bv[24] = { 7 }:bv[24]", "{ 5 }:bv[24] !< i1[t]:bv[24]"],
+        ["o26[t]:bv[24] = { 3 }:bv[24] || { 5 }:bv[24] !< i1[t]:bv[24]"]]
+    assert rules_view.alternatives("a = 0 || b = 0") == []
+    assert rules_view.alternatives("o27[t]:bv[24] = { 9 }:bv[24]") == []
+
+
+def test_a_conjunct_kept_inside_an_alternative_makes_the_rule_partly_displaced():
+    introduced, owner = {10: ["a"], 11: ["ALT"]}, {"ALT": 11}
+    assert rules_view._status(10, introduced, owner, 5) == "displaced"
+    shares = {"ALT": {"a": 10}}
+    assert rules_view._status(10, introduced, owner, 5, None, shares) == "partially_displaced"
+    assert rules_view._kept_inside(10, shares) == [{"conjunct": "a", "inside": "ALT"}]
+    assert rules_view._status(11, introduced, owner, 5, None, shares) == "in_force"
 
 
 # --- a status per rule ---------------------------------------------------------

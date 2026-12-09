@@ -142,6 +142,67 @@ def test_a_rule_that_is_overridden_reads_displaced_too(one_output):
     assert out["lost"][one_output["seq"]["c"]] == [one_output["seq"]["d"]]
 
 
+ONLY_7 = "always ( o26[t]:bv[24] = { 7 }:bv[24] )."
+GUARD_3 = "always ( (i1[t]:bv[24] > { 5 }:bv[24]) -> (o26[t]:bv[24] = { 3 }:bv[24]) )."
+OTHER = "always ( o33[t]:bv[24] = { 1 }:bv[24] )."
+TERNARY = ("always ( (i1[t]:bv[24] > { 5 }:bv[24]) ? (o32[t]:bv[24] = { 1 }:bv[24]) "
+           ": (o32[t]:bv[24] = { 2 }:bv[24]) ).")
+GUARD_4 = "always ( (i2[t]:bv[24] > { 8 }:bv[24]) -> (o32[t]:bv[24] = { 4 }:bv[24]) )."
+
+
+def _record_and_replay(rules):
+    import tau_allocator
+    import tau_authority
+    import tau_reconstruction
+    import tau_session
+
+    baseline = tau_authority.program_baseline()
+    plan = tau_reconstruction.plan_representation(history_rules=[baseline] + rules)
+    session = tau_session.WorkerSession.spawn(
+        baseline, plan=plan,
+        allocation=tau_reconstruction.ReplayAllocator(tau_allocator.DbMappingSnapshot()))
+    try:
+        for text in rules:
+            session.apply_rule(text)
+        rows = [dataclasses.asdict(e) for e in session.journal.entries()]
+        rev = session.current_spec()["spec_revision"]
+    finally:
+        session.dispose()
+    commit = {"journal_head": rows[-1]["link"], "plan_json": plan.to_json(),
+              "plan_id": plan.plan_id, "spec_revision": rev, "time_point": 0}
+    out = rules_view._replay(rows, commit, baseline=baseline, rules_only=True)
+    seqs = [r["seq"] for r in rows if r["kind"] == tau_journal.REVISION]
+    status = [rules_view._status(q, out["introduced"], out["owner"], out["slice_start"],
+                                 None, out["shares"]) for q in seqs]
+    return out, seqs, status
+
+
+def test_a_later_rule_under_a_guard_leaves_the_earlier_one_partly_displaced():
+    """o26 = 7, then `i1 > 5 -> o26 = 3`. The engine keeps o26 = 7 for i1 <= 5,
+    inside an alternative. The earlier rule is partly displaced and is named
+    inside the unit the later rule owns; a third rule elsewhere changes neither."""
+    out, (first, guard, other), status = _record_and_replay([ONLY_7, GUARD_3, OTHER])
+    assert status == ["partially_displaced", "in_force", "in_force"]
+    unit = next(u for u in out["units"] if u.get("alternatives"))
+    assert unit["owner_seq"] == guard
+    assert unit["kept_inside"] == [{"conjunct": "o26[t]:bv[24] = { 7 }:bv[24]", "owner_seq": first}]
+    assert ["o26[t]:bv[24] = { 7 }:bv[24]", "{ 5 }:bv[24] !< i1[t]:bv[24]"] in unit["alternatives"]
+    assert rules_view._kept_inside(first, out["shares"])[0]["inside"] == unit["conjunct"]
+    assert out["lost"].get(first) is None          # nothing of it was removed outright
+    assert out["owner"]["o33[t]:bv[24] = { 1 }:bv[24]"] == other
+
+
+def test_two_rules_that_read_an_input_and_meet_on_one_output():
+    """A rule over i1 writes o32 in both cases; a rule over i2 then writes o32
+    under its guard. Both of the first rule's conjuncts are kept inside."""
+    out, (first, second), status = _record_and_replay([TERNARY, GUARD_4])
+    assert status == ["partially_displaced", "in_force"]
+    unit = next(u for u in out["units"] if u.get("alternatives"))
+    assert unit["owner_seq"] == second
+    assert [k["owner_seq"] for k in unit["kept_inside"]] == [first, first]
+    assert len(out["introduced"][first]) == 2
+
+
 def _replay(recorded, rows=None, commit=None, **kw):
     return rules_view._replay(rows or recorded["rows"], commit or recorded["commit"],
                               baseline=recorded["baseline"], **kw)

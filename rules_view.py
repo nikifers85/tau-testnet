@@ -75,33 +75,23 @@ def _revisions(entries) -> list:
     return out
 
 
-def conjuncts(spec_text: str) -> list:
-    """The top-level conjuncts of an engine spec ``always (c1 && c2 && ...)``,
-    each stripped of redundant outer parentheses. Text in the engine's own
-    printing, from one worker, so equal conjuncts print equally."""
-    text = (spec_text or "").strip()
-    if text.endswith("."):
-        text = text[:-1].strip()
-    if text.startswith("always"):
-        text = text[len("always"):].strip()
-    text = _strip_parens(text)
-    out, depth, cur, i = [], 0, [], 0
+def _split_top(text: str, op: str) -> list:
+    """Split at `op` where no parenthesis is open."""
+    out, depth, start, i = [], 0, 0, 0
     while i < len(text):
         ch = text[i]
         if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
-        if depth == 0 and text.startswith("&&", i):
-            out.append("".join(cur).strip())
-            cur = []
-            i += 2
+        elif depth == 0 and text.startswith(op, i):
+            out.append(text[start:i].strip())
+            i += len(op)
+            start = i
             continue
-        cur.append(ch)
         i += 1
-    if "".join(cur).strip():
-        out.append("".join(cur).strip())
-    return [_strip_parens(c) for c in out if c]
+    out.append(text[start:].strip())
+    return [part for part in out if part]
 
 
 def _strip_parens(t: str) -> str:
@@ -115,6 +105,46 @@ def _strip_parens(t: str) -> str:
                 return t
         t = t[1:-1].strip()
     return t
+
+
+def conjuncts(spec_text: str) -> list:
+    """The units of an engine spec, in the engine's own printing.
+
+    The engine prints ``always (c1 && c2 && ...)`` and, once a rule under a
+    guard meets an earlier rule, ``always (c1 && ...) && (always (A) || always (B))``.
+    `&&` binds tighter than `||`, so: a text with `||` at its top level is one
+    unit (a plain disjunction, or the engine's alternatives); otherwise it is
+    split at `&&`, and an ``always (...)`` group is opened and split in turn.
+    Text from one worker, so equal units print equally.
+    """
+    text = (spec_text or "").strip()
+    if text.endswith("."):
+        text = text[:-1].strip()
+    return _flat(text)
+
+
+def _flat(text: str) -> list:
+    text = _strip_parens(text)
+    if not text:
+        return []
+    if len(_split_top(text, "||")) > 1:
+        return [text]
+    parts = _split_top(text, "&&")
+    if len(parts) > 1:
+        return [c for part in parts for c in _flat(part)]
+    if text.startswith("always"):
+        inner = text[len("always"):].strip()
+        return _flat(inner) if inner else []
+    return [text]
+
+
+def alternatives(unit: str) -> list:
+    """For a unit the engine prints as ``always (A) || always (B)``: the
+    conjuncts of each alternative. Empty for any other unit."""
+    parts = _split_top(_strip_parens(unit), "||")
+    if len(parts) < 2 or not all(p.startswith("always") for p in parts):
+        return []
+    return [_flat(p) for p in parts]
 
 
 def canonical_plan(commit, entries=()):
@@ -178,6 +208,31 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
     introduced = {}     # journal seq -> conjuncts that rule introduced
     unit_owner = {}     # for a RESET: conjunct -> unit text
     lost = {}           # journal seq -> seqs of the rules that removed its conjuncts
+    shares = {}         # an alternatives unit -> {conjunct kept inside it: owning seq}
+
+    def take(prev, now, seq):
+        """Move ownership from `prev` to `now` for the rule at `seq`. A conjunct
+        that leaves the top level but is kept by the engine inside an
+        alternative of a unit added in the same step stays with its owner, as a
+        share of that unit: the engine still applies it where the guard is off."""
+        added = now - prev
+        homes = {u: {c for alt in alternatives(u) for c in alt} for u in added}
+        for gone in prev - now:
+            was = owner.pop(gone, None)
+            carried = dict(shares.pop(gone, {}))
+            if not alternatives(gone) and was is not None:
+                carried[gone] = was
+            elif was:
+                lost.setdefault(was, set()).add(seq)
+            for conjunct, holder in carried.items():
+                home = next((u for u, inside in homes.items() if conjunct in inside), None)
+                if home is not None:
+                    shares.setdefault(home, {})[conjunct] = holder
+                elif holder:
+                    lost.setdefault(holder, set()).add(seq)
+        for conjunct in added:
+            owner[conjunct] = seq
+        return sorted(added)
     try:
         if entries[0].kind != tau_journal.RESET:
             session = spawn()
@@ -192,7 +247,9 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                 if session is not None:
                     session.dispose()
                 session = fresh
-                owner, prev = {}, set(conjuncts(session.current_spec().get("text", "")))
+                owner.clear()
+                shares.clear()
+                prev = set(conjuncts(session.current_spec().get("text", "")))
                 for c in prev:
                     owner[c] = 0
                 for text, persist in entry.units:
@@ -202,8 +259,8 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                             f"reset at entry {entry.seq} could not re-apply a unit")
                     now = set(conjuncts(session.current_spec().get("text", "")))
                     for c in now - prev:
-                        owner[c] = entry.seq
                         unit_owner[c] = text
+                    take(prev, now, entry.seq)
                     prev = now
                 observed, outcome = None, f"RESET:{len(entry.units)}"
             elif entry.kind == tau_journal.REVISION:
@@ -211,13 +268,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                 observed = (session.last_outcome or {}).get("outputs")
                 outcome = (session.last_outcome or {}).get("outcome")
                 now = set(conjuncts(session.current_spec().get("text", "")))
-                for c in prev - now:
-                    was = owner.pop(c, None)
-                    if was:
-                        lost.setdefault(was, set()).add(entry.seq)
-                introduced[entry.seq] = sorted(now - prev)
-                for c in now - prev:
-                    owner[c] = entry.seq
+                introduced[entry.seq] = take(prev, now, entry.seq)
                 prev = now
             else:
                 if rules_only:
@@ -251,8 +302,13 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
             "replay_seconds": round(elapsed, 3),
         },
         "units": [{"conjunct": c, "owner_seq": owner.get(c),
-                   **({"reinitialized_from": unit_owner[c]} if c in unit_owner else {})}
+                   **({"reinitialized_from": unit_owner[c]} if c in unit_owner else {}),
+                   **({"alternatives": alternatives(c),
+                       "kept_inside": [{"conjunct": k, "owner_seq": v}
+                                       for k, v in sorted(shares.get(c, {}).items())]}
+                      if alternatives(c) else {})}
                   for c in final],
+        "shares": {u: dict(inside) for u, inside in shares.items() if u in owner},
         "introduced": introduced,
         "lost": {k: sorted(v) for k, v in lost.items()},
         "owner": {c: owner.get(c) for c in final},
@@ -263,7 +319,13 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
 _ACCEPTED = ("ACCEPTED_CHANGED", "ACCEPTED_NOOP")
 
 
-def _status(seq, introduced, owner, slice_start, outcome=None):
+def _kept_inside(seq, shares) -> list:
+    return [{"conjunct": c, "inside": unit}
+            for unit, inside in sorted((shares or {}).items())
+            for c, holder in sorted(inside.items()) if holder == seq]
+
+
+def _status(seq, introduced, owner, slice_start, outcome=None, shares=None):
     if outcome is not None and outcome not in _ACCEPTED:
         return "refused"         # the engine's own verdict, recorded in the journal
     if seq < slice_start:
@@ -276,7 +338,9 @@ def _status(seq, introduced, owner, slice_start, outcome=None):
     kept = [c for c in intro if owner.get(c) == seq]
     if len(kept) == len(intro):
         return "in_force"
-    return "partially_displaced" if kept else "displaced"
+    # A conjunct the engine keeps inside an alternative still applies where the
+    # later rule's guard is off: the rule is partly displaced, not displaced.
+    return "partially_displaced" if kept or _kept_inside(seq, shares) else "displaced"
 
 
 def _norm(text) -> str:
@@ -525,8 +589,10 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
             continue
         seq = r["journal_seq"]
         r["status"] = _status(seq, replayed["introduced"], replayed["owner"],
-                              replayed["slice_start"], r.get("outcome"))
+                              replayed["slice_start"], r.get("outcome"),
+                              replayed.get("shares"))
         r["owns"] = [c for c, o in replayed["owner"].items() if o == seq]
+        r["kept_inside"] = _kept_inside(seq, replayed.get("shares"))
         r["displaced_by"] = [
             {"journal_seq": s, "tx_hash": (by_seq.get(s) or {}).get("tx_hash"),
              "block_hash": (by_seq.get(s) or {}).get("block_hash")}
