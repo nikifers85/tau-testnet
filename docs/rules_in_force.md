@@ -73,7 +73,7 @@ replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
 | `partially_displaced` | it owns some; `displaced_by` names the rules that removed the others |
 | `displaced` | it owns none |
 | `no_change` | it introduced no conjunct (a resend; the engine still reports `ACCEPTED_CHANGED`) |
-| `refused` | the engine was asked to take it and refused (a journal entry with that outcome) |
+| `refused` | a journal entry that carries a rejected revision; a node's committed journal has none (a rejected rule transaction leaves no entry and is under `not_taken`) |
 | `reinitialized` | it precedes the last RESET, whose units are listed |
 
 ## Errors
@@ -108,9 +108,14 @@ alternative of a unit added in the same step stays with its owner.
   rules read `displaced` although what they asked still holds.
 - A rule kept inside an alternative is recognised when its conjunct appears
   there as printed before.
-- `not_taken` gives no reason; a rule refused at admission is not listed.
-- The clause registry is stored for the tip only, so `registry` is answered at
-  the tip and says so for an earlier block.
+- `not_taken` gives no reason, and does not say whether the engine was asked;
+  a rule refused at admission is not listed.
+- `registry` at an earlier block is folded from the changes recorded at each
+  commit (`rule_clause_changes_v1`) and checked against the root recorded for
+  that block (`rule_clause_roots_v1`); if the check fails, or a commit could not
+  record its changes, it says it is not available. The record is written under
+  a savepoint, so a fault in it never changes a commit. Rule-change requests
+  are listed at the tip only.
 - Computed by the node from committed history; not proven to a light client.
 
 ## Tests
@@ -120,7 +125,11 @@ alternative of a unit added in the same step stays with its owner.
 - `tests/test_rules_view_native.py` (real engine): rules-only equals full
   replay, canonical text, ownership, refusals of a changed fingerprint, a wrong
   `spec_revision`, a wrong head and a broken link.
+- `tests/test_rules_view_node_native.py` (the node's own block path, real
+  engine): another builder's block with rejected rule transactions; a query in
+  the middle of a rebuild.
 - `scripts/e2e_rules_at_block.py` (two nodes, real engine): earlier blocks,
+  the registry at an earlier block,
   sender and transaction, account view, restart, follower, reorganisation over
   p2p, a resend, a refused rule, a governance activation.
 - `scripts/scale_rules_at_block.py`: cost as the journal grows.
