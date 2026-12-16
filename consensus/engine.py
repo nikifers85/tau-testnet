@@ -2564,6 +2564,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             accepted_in_block = False
                         else:
                             ok, reason = approvals.can_admit_request(request, int(block_height or 0))
+                            # Payment rules: only a transfer that is final is an
+                            # arrival, so a park for an account with an arrival
+                            # order is refused, as a retractable one is.
+                            if (ok and payment_rules_on
+                                    and lifecycle_mgr.payments.arrival_order(
+                                        request.recipient_pubkey) is not None):
+                                ok, reason = False, "the recipient has an arrival order"
                             if not ok:
                                 tx_receipt["logs"].append(f"Approval request ignored ({reason})")
                                 accepted_in_block = False
@@ -2876,6 +2883,20 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         elif tx_type == TX_TYPE_PAYMENT_ORDER_CANCEL:
                             pending_payment = payment_rules.parse_order_cancel(tx)
                             lifecycle_mgr.payments.check_order_cancel(pending_payment)
+                        if tx_type in (TX_TYPE_PAYMENT_ORDER_SET, TX_TYPE_PAYMENT_ORDER_CANCEL):
+                            # A rule change of the account: its rule-change
+                            # guard judges it, when it has one.
+                            _guarded, _why = sender_policy.payment_order_change_blocked(
+                                lifecycle_mgr.rule_offers.clause_for, sender,
+                                tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_SET
+                                if tx_type == TX_TYPE_PAYMENT_ORDER_SET
+                                else tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_CANCEL,
+                                _payment_now, pool="apply",
+                                timeout=getattr(_session, "request_budget", None),
+                            )
+                            if _guarded:
+                                raise PaymentRefused(
+                                    "GUARD", f"the rule-change guard blocks it: {_why}")
                         else:
                             pending_payment = payment_rules.parse_request(tx)
                             lifecycle_mgr.payments.check_request(pending_payment)
@@ -2883,7 +2904,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         pending_payment = None
                         payment_fee_units = 0
                         tx_receipt["logs"].append(f"Payment transaction ignored: {refusal}")
-                        tx_receipt["reason"] = "payment_refused"
+                        tx_receipt["reason"] = (
+                            RULE_CHANGE_NEEDS_APPROVAL_REASON
+                            if getattr(refusal, "code", "") == "GUARD" else "payment_refused"
+                        )
                         accepted_in_block = False
 
             elif tx_type == 'consensus_rule_vote':
@@ -2926,7 +2950,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     # sendtx/admission gate. Consensus change.
                     if idx in tau_defs.RESERVED_STREAMS or idx in tau_defs.reserved_operation_keys(
                             getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
-                            approval_slots_active=approval_slots_on):
+                            approval_slots_active=approval_slots_on,
+                            payment_rules_active=payment_rules_on):
                          reserved_error = f"Operation key '{k}' matches reserved stream {idx}."
                          reserved_reason = "reserved_operation_key"
                          break
@@ -3284,6 +3309,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 _arrived.get(transfer[1], 0) + int(transfer[2])
                             )
                     try:
+                        if sum(1 for _to_addr in _arrived
+                               if lifecycle_mgr.payments.arrival_order(_to_addr) is not None
+                               ) > payment_rules.STEPS_PER_TX:
+                            raise PaymentRefused(
+                                "TX_STEPS", "a transaction starts at most %d steps"
+                                % payment_rules.STEPS_PER_TX)
                         for _to_addr, _total in _arrived.items():
                             if lifecycle_mgr.payments.arrival_order(_to_addr) is None:
                                 continue

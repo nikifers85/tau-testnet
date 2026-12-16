@@ -316,6 +316,26 @@ def test_a_cancelled_order_stops_in_the_same_block():
     assert chain.book.arrival_order(BOB) is None and chain.book.texts == {}
 
 
+def test_once_the_flag_is_set_only_the_node_feeds_a_number_of_the_band():
+    def with_custom_input(seq):
+        tx = _base(ALICE, seq, "user_tx", 1000)
+        tx["operations"] = {"1": [[ALICE, BOB, 5]], "401": "7"}
+        return bls_keys.sign_payload(tx, SK["alice"])
+
+    off = Chain(START, active=False)
+    tx = with_custom_input(0)
+    off.block(DEC1, [tx])
+    assert off.invalid() == {}                                      # i401 is a custom input there
+    on = Chain(START)
+    tx = with_custom_input(0)
+    on.block(DEC1, [tx])
+    assert on.invalid() == {tx["tx_id"]: "reserved_operation_key"} and on.bal == START
+    import tau_defs
+    assert 400 not in tau_defs.reserved_operation_keys("")
+    reserved = tau_defs.reserved_operation_keys("", payment_rules_active=True)
+    assert {400, 432, 452, 498, 499} <= set(reserved) and 399 not in reserved and 500 not in reserved
+
+
 def test_a_park_for_an_account_with_an_arrival_order_is_refused():
     chain = Chain(START)
     chain.block(DEC1, [route_order(BOB, 0, CAROL)])
@@ -396,6 +416,79 @@ def test_no_fee_no_step_and_the_owner_signs_the_most_a_clock_step_may_cost():
     assert chain.outcomes() == ["paid"] and chain.book.orders[key].wake == FEB1
 
 
+def spend_cap(limit):
+    """A wallet clause as main registers them: it blocks a transfer above `limit`."""
+    return ("( (i1[t]:bv[24] > { #x%06x }:bv[24]) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
+            ": (o5[t]:bv[24] = { #x000001 }:bv[24]) )" % limit)
+
+
+def test_the_owners_wallet_clause_decides_a_payment_out_of_its_balance_and_is_not_asked_of_a_share():
+    """main's own clause registry and its policy worker, on the real engine
+    (the suite's default answers a clause from a mock; this test installs the worker)."""
+    import tau_policy
+    from consensus import sender_policy
+    sender_policy.set_evaluator("apply", tau_policy.get_policy_evaluator("apply"))
+    try:
+        _wallet_clause_story()
+    finally:
+        sender_policy.set_evaluator("apply", None)
+
+
+def test_set_and_cancel_are_rule_changes_and_the_accounts_guard_judges_them():
+    """The account's rule-change guard (main's R1), on its real policy worker."""
+    import tau_defs
+    import tau_policy
+    from consensus import sender_policy
+
+    def guard(blocks):
+        return ("( (%s) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24]) )"
+                % blocks)
+
+    sender_policy.set_evaluator("apply", tau_policy.get_policy_evaluator("apply"))
+    try:
+        chain = Chain(START)
+        chain.block(DEC1, [rent_order(ALICE, 0, BOB)])
+        r1 = (ALICE, tau_defs.authority_index(1))
+        # a guard that blocks the cancel of a payment order and nothing else
+        chain.lm.rule_offers.accepted_clauses[r1] = guard(
+            "i1[t]:bv[24] = { #x%06x }:bv[24]" % tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_CANCEL)
+        blocked = cancel_tx(ALICE, 1, 1)
+        allowed = order_tx(ALICE, 1, 5, texts.ROUTE, s=(1, 1, 0, FAR), k=(DAVE,))
+        chain.block(DEC1 + 60, [blocked, allowed])
+        assert chain.invalid() == {blocked["tx_id"]: "rule_change_needs_approval"}
+        assert sorted(chain.book.orders) == sorted([payments.order_key(ALICE, 1),
+                                                    payments.order_key(ALICE, 5)])
+        # a guard that blocks every change blocks a set too; a request is no change
+        chain.lm.rule_offers.accepted_clauses[r1] = guard("i1[t]:bv[24] > { #x000000 }:bv[24]")
+        another = order_tx(ALICE, 2, 6, texts.ROUTE, s=(1, 1, 0, FAR), k=(DAVE,))
+        ask = request_tx(CAROL, 0, payments.order_key(ALICE, 1))
+        chain.block(DEC1 + 120, [another, ask])
+        assert chain.invalid() == {another["tx_id"]: "rule_change_needs_approval"}
+        assert chain.outcomes() == ["paid"] and chain.seq[ALICE] == 2      # the ask went through
+    finally:
+        sender_policy.set_evaluator("apply", None)
+
+
+def _wallet_clause_story():
+    chain = Chain(START)
+    chain.lm.rule_offers.accepted_clauses[(ALICE, 5)] = spend_cap(1000)
+    chain.lm.rule_offers.accepted_clauses[(BOB, 5)] = spend_cap(10)
+    chain.block(DEC1, [rent_order(ALICE, 0, CAROL, amount=2000),
+                       order_tx(ALICE, 1, 4, texts.RENT, s=(500, 1, 5, 0, FAR), k=(DAVE,), wake=JAN1 + 60),
+                       route_order(BOB, 0, ERIN)])
+    alice = chain.balance(ALICE)
+    chain.block(JAN1 + 5)                               # 2000 is over the clause's 1000
+    assert chain.outcomes() == ["refused:POLICY"]
+    assert chain.balance(CAROL) == START[CAROL] and chain.balance(ALICE) == alice - 10
+    assert chain.book.orders[payments.order_key(ALICE, 1)].wake == 0     # the wake is spent
+    chain.block(JAN1 + 90)                              # 500 passes it
+    assert chain.outcomes() == ["paid"] and chain.balance(DAVE) == START[DAVE] + 500
+    # a share out of an arrival never was the account's spend: bob's clause is not asked
+    chain.block(JAN1 + 120, [pay_tx(CAROL, 0, (BOB, 101))])
+    assert chain.invalid() == {} and chain.outcomes() == ["paid"]
+    assert chain.balance(ERIN) == START[ERIN] + 20
+
+
 # --- holdings: #63, and what the supply check counts ---------------------------------
 
 
@@ -455,6 +548,22 @@ def test_a_block_starts_sixteen_steps_and_the_seventeenth_transaction_waits():
     assert chain.seq[CAROL] == 17 and chain.balance(CAROL) == 100_000 - 17 * 10
     chain.block(DEC1 + 180, [asks[16]])                             # it was never spent: it fits now
     assert chain.invalid() == {} and chain.seq[CAROL] == 18
+
+
+def test_one_transaction_starts_at_most_eight_steps():
+    payees = [bls_keys.pubkey_hex(0x5EED00 + n) for n in range(9)]
+    for n, payee in enumerate(payees):
+        SK_OF[payee] = 0x5EED00 + n
+    chain = Chain({**START, **{payee: 100 for payee in payees}})
+    chain.block(DEC1, [route_order(payee, 0, CAROL) for payee in payees])
+    assert chain.invalid() == {}
+    nine = pay_tx(ALICE, 0, *[(payee, 10) for payee in payees])
+    chain.block(DEC1 + 60, [nine])
+    assert chain.invalid() == {nine["tx_id"]: "payment_step_refused"}
+    eight = pay_tx(ALICE, 0, *[(payee, 10) for payee in payees[:8]])
+    chain.block(DEC1 + 120, [eight])
+    assert chain.invalid() == {} and chain.outcomes() == ["paid"] * 8
+    assert chain.balance(CAROL) == START[CAROL] + 8 * 2
 
 
 def test_one_step_of_a_block_may_be_cold_and_a_refused_step_stays_counted():

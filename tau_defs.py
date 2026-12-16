@@ -138,6 +138,13 @@ MAX_AUTHORITY_LEVELS = 4
 _AUTHORITY_KIND_BASE = 2
 RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
 
+# Payment rules (bounty 01 slice): the set and the cancel of a payment order
+# are rule changes of the account. Two kinds after main's, fed to the
+# rule-change guard on i1 as main feeds a kind; `kind_target` does not know
+# them, so no rule_change_request carries one (that path is not wired).
+RULE_CHANGE_KIND_PAYMENT_ORDER_SET = RULE_CHANGE_KIND_MAX + 1
+RULE_CHANGE_KIND_PAYMENT_ORDER_CANCEL = RULE_CHANGE_KIND_MAX + 2
+
 
 def authority_index(level: int) -> int:
     """Registry stream index of R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
@@ -382,8 +389,14 @@ def approval_slot_indices() -> tuple:
     return tuple(range(APPROVAL_SLOT_BASE, APPROVAL_SLOT_BASE + APPROVAL_SLOT_COUNT))
 
 
+# The payment band (bounty 01 slice): i400-i432 and o400-o452 of a payment
+# text, and the node's own o498, o499. Reserved once payment rules are active.
+PAYMENT_BAND = tuple(range(400, 500))
+
+
 def reserved_operation_keys(
-    eligibility_mode: str = "", approval_slots_active: bool = False
+    eligibility_mode: str = "", approval_slots_active: bool = False,
+    payment_rules_active: bool = False,
 ) -> tuple:
     """Operation keys a user_tx may not target, for the given eligibility mode.
 
@@ -406,6 +419,10 @@ def reserved_operation_keys(
         # Reserved exactly when the node starts feeding them, mirroring the i13
         # and i16 precedents.
         keys = keys + approval_slot_indices()
+    if payment_rules_active:
+        # Reserved from the block after the flag is set, as the approval slots
+        # are: from then on only the node feeds a number of the band.
+        keys = keys + PAYMENT_BAND
     return keys
 
 

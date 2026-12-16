@@ -627,6 +627,13 @@ def _payment_arrival_refusal(sender_pubkey: str, transfers, now: int, height: in
     targets = [to_addr for to_addr in arrived if lm.payments.arrival_order(to_addr) is not None]
     if not targets:
         return None
+    if len(targets) > payments.STEPS_PER_TX:
+        return _qt_err(
+            "TX_REJECTED",
+            f"Transaction rejected: it pays {len(targets)} accounts that have an arrival "
+            f"order, and a transaction starts at most {payments.STEPS_PER_TX} steps.",
+            payment_refusal="TX_STEPS",
+        )
     book = copy.deepcopy(lm.payments)
     staged: dict = {}
 
@@ -1047,6 +1054,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         or idx in tau_defs.reserved_operation_keys(
                             tip_view.eligibility_mode,
                             approval_slots_active=approval_slots_active(tip_view),
+                            payment_rules_active=getattr(
+                                tip_view, "payment_rules_active", False) is True,
                         ):
                     return _qt_err(
                         "TX_INVALID",
