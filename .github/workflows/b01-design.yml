@@ -64,7 +64,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Docker Hub refused anonymous pulls on the evening of 16 Dec 2026
+      # ("authentication required"), so the builder image and the base images
+      # are asked of Google's mirror of Docker Hub first; BuildKit falls back
+      # to Docker Hub for anything the mirror does not hold.
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build standalone image (cached)
         uses: docker/build-push-action@v5
