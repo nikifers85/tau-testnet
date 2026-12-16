@@ -26,6 +26,7 @@ from consensus.rule_offers import (
     RULE_OFFER_TX_TYPES,
 )
 from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
+from consensus.payments import PAYMENT_TX_TYPES, TX_TYPE_PAYMENT_ORDER_SET
 from consensus.approvals import (
     APPROVAL_TX_TYPES,
     approval_slots_active,
@@ -44,6 +45,7 @@ KNOWN_TX_TYPES = frozenset(
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
     | set(RETRACTABLE_TX_TYPES)
+    | set(PAYMENT_TX_TYPES)
 )
 # `approval_request` pays: it parks a transfer and is the ONLY charge for it, so
 # execution later is free and there is no second fee to drift. `transfer_vote` is
@@ -54,6 +56,8 @@ FEE_BEARING_TX_TYPES = frozenset(
     {"user_tx", TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RETRACTABLE_TRANSFER,
      TX_TYPE_RULE_CHANGE_REQUEST}
     | set(RULE_OFFER_TX_TYPES)
+    # Payment rules: in step with consensus.engine.FEE_BEARING_TX_TYPES.
+    | set(PAYMENT_TX_TYPES)
 )
 from db import add_mempool_tx
 from network import bus as network_bus
@@ -603,6 +607,65 @@ def _revision_refusal(receipt: dict):
     )
 
 
+def _payment_arrival_refusal(sender_pubkey: str, transfers, now: int, height: int):
+    """The `_qt_err` verdict when the arrival rule of a recipient refuses these
+    transfers at the tip, else None.
+
+    The step apply will run, on a copy of the tip's book and on balances staged
+    as apply stages them, in the admission pool of payment parts. Advisory, as
+    every admission step is: apply judges on the state before the transaction.
+    """
+    import copy
+    from consensus import payments
+
+    lm = chain_state.get_committed_lifecycle_manager()
+    if lm is None or getattr(lm, "payment_rules_active", False) is not True:
+        return None
+    arrived: dict = {}
+    for _, to_addr, amount in transfers:
+        arrived[to_addr] = arrived.get(to_addr, 0) + int(amount)
+    targets = [to_addr for to_addr in arrived if lm.payments.arrival_order(to_addr) is not None]
+    if not targets:
+        return None
+    if len(targets) > payments.STEPS_PER_TX:
+        return _qt_err(
+            "TX_REJECTED",
+            f"Transaction rejected: it pays {len(targets)} accounts that have an arrival "
+            f"order, and a transaction starts at most {payments.STEPS_PER_TX} steps.",
+            payment_refusal="TX_STEPS",
+        )
+    book = copy.deepcopy(lm.payments)
+    staged: dict = {}
+
+    def read(address):
+        if address in staged:
+            return staged[address]
+        return int(chain_state.get_committed_spendable_balance(address))
+
+    for from_addr, to_addr, amount in transfers:
+        staged[from_addr] = read(from_addr) - int(amount)
+        staged[to_addr] = read(to_addr) + int(amount)
+    ctx = payments.StepContext(
+        evaluator=payments.part_evaluator("admission"),
+        read_bal=read, write_bal=staged.__setitem__, now=now, height=height,
+        budget=payments.BlockBudget(),
+        valid_key=lambda key: validate_bls_pubkey(key, "recipient") is None,
+    )
+    for to_addr in targets:
+        try:
+            book.step_arrival(ctx, to_addr, sender_pubkey, arrived[to_addr], event="admission")
+        except payments.PaymentRefused as refusal:
+            if refusal.code in payments.BUDGET_CODES:
+                continue        # a fact about one block, not about this transaction
+            return _qt_err(
+                "TX_REJECTED",
+                f"Transaction rejected: the arrival rule of {to_addr[:16]}... refuses "
+                f"this transfer ({refusal}).",
+                payment_refusal=refusal.code,
+            )
+    return None
+
+
 def _check_tx_envelope(payload: dict) -> dict | None:
     """Shape, wall-clock expiry and BLS signature checks, in the order sendtx
     reports them. The `_qt_err` verdict, or None when the envelope is sound."""
@@ -991,6 +1054,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         or idx in tau_defs.reserved_operation_keys(
                             tip_view.eligibility_mode,
                             approval_slots_active=approval_slots_active(tip_view),
+                            payment_rules_active=getattr(
+                                tip_view, "payment_rules_active", False) is True,
                         ):
                     return _qt_err(
                         "TX_INVALID",
@@ -1384,6 +1449,16 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                             )
                     logger.info("All Tau transfer validations successful.")
                     facts.fee_estimated = tx_type in FEE_BEARING_TX_TYPES
+                    # Payment rules: a final transfer to an account with an
+                    # arrival order steps that order. A park is refused before
+                    # this point (consensus.admission), so only user_tx arrives.
+                    if tx_type == "user_tx":
+                        refusal = _payment_arrival_refusal(
+                            sender_pubkey, all_validated_transfers, admission_ts,
+                            tip_view.next_block_height,
+                        )
+                        if refusal is not None:
+                            return refusal
 
         # Step 3b: Fee estimate for any fee-bearing tx with no transfers, for
         # every type, as apply charges it. An approval_request is priced on its
@@ -1421,6 +1496,12 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     fee_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
                     context="queue fee-query",
                 )
+                if tx_type == TX_TYPE_PAYMENT_ORDER_SET:
+                    # As apply charges it: the fee once more for each started
+                    # KiB of text the book does not hold.
+                    estimated_fee_total *= 1 + int(
+                        (admission_eval.data or {}).get("payment_fee_units", 0)
+                    )
                 if tx_type == TX_TYPE_APPROVAL_REQUEST:
                     from commands.getapprovalpreview import _o5_allows
 

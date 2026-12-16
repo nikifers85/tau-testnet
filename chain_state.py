@@ -528,6 +528,7 @@ _genesis_eligibility_mode: str = ""
 _genesis_fee_beneficiary: str = ""
 _genesis_faucet_amount: int = 0
 _genesis_approval_slots_active: bool = False
+_genesis_payment_rules_active: bool = False
 # Genesis rule text, re-seeded on full rebuild so the replayed state hash
 # matches the mined chain (the reorg path replays only the new suffix, not
 # the genesis block, so its rules would otherwise be lost).
@@ -580,6 +581,40 @@ def _retractable_state(lm) -> dict:
         "resolved_count": count,
         "resolved_acc": acc.hex(),
     }
+
+
+def _payments_state(lm) -> dict:
+    """The payment book and its one-way flag, as storage writes them."""
+    return {
+        "active": bool(getattr(lm, "payment_rules_active", False)),
+        "book": lm.payments.storage_state(),
+    }
+
+
+def _record_payment_records(block, next_snapshot) -> None:
+    """Best-effort history write, as for the retractable events: the heads in
+    the book are the state, the records are what a node serves to a reader."""
+    try:
+        records = (getattr(next_snapshot, "metadata", None) or {}).get("payment_records")
+        if records:
+            db.record_payment_records(
+                block.block_hash, block.header.block_number, list(records)
+            )
+    except Exception:
+        logger.exception("could not record payment records")
+
+
+def _restore_payments(lm) -> None:
+    """Rehydrate the payment book; a stored text that does not hash to its key
+    is corruption and refuses to load."""
+    from consensus.payments import PaymentBook
+
+    active, state = db.load_payment_state()
+    try:
+        lm.payments = PaymentBook.restore(state)
+    except ValueError as exc:
+        raise DatabaseError(f"corrupt payment book state: {exc}") from exc
+    lm.payment_rules_active = bool(active)
 
 
 def _record_retractable_events(block, next_snapshot) -> None:
@@ -677,6 +712,7 @@ def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
         rule_change_requests=lm.approval_requests.snapshot_rule_change_requests(),
         approval_slots_active=lm.approval_slots_active,
         retractable_transfers=_retractable_state(lm),
+        payments=_payments_state(lm),
         eligibility_mode=lm.eligibility_mode,
         fee_beneficiary=lm.fee_beneficiary,
         last_transfer_ts=merged_ts,
@@ -1205,6 +1241,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
+            _record_payment_records(block, next_snapshot)
 
             # Governance activation just changed the active consensus rule: rebuild
             # the live interpreter to that single revision (matching a restart)
@@ -1288,6 +1325,8 @@ def _replay_chain(start_block, path_hashes):
             _lifecycle_manager.faucet_amount = _genesis_faucet_amount
             if _genesis_approval_slots_active:
                 _lifecycle_manager.activate_approval_slots()
+            if _genesis_payment_rules_active:
+                _lifecycle_manager.activate_payment_rules()
             _lifecycle_manager.recompute_approval_threshold()
             _tau_engine_state_hash = ""
             _canonical_head_hash = ''
@@ -1500,6 +1539,7 @@ def _replay_chain(start_block, path_hashes):
                                       reason="state_hash invariant mismatch")
 
             _record_retractable_events(block, next_snapshot)
+            _record_payment_records(block, next_snapshot)
 
             if _enabled:
                 # The block's evaluator history becomes durable exactly as a live
@@ -1635,7 +1675,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     # regardless of whether the DB is fresh or already provisioned.
     global _genesis_accounts_state, _genesis_active_validators, _genesis_vote_quorum
     global _genesis_eligibility_mode, _genesis_fee_beneficiary, _genesis_faucet_amount
-    global _genesis_approval_slots_active
+    global _genesis_approval_slots_active, _genesis_payment_rules_active
     global _genesis_application_rules, _genesis_consensus_rules
     _genesis_accounts_state = {
         k: int(v) for k, v in genesis_data.get("accounts_state", {}).items()
@@ -1654,6 +1694,10 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     _genesis_faucet_amount = _faucet
     _genesis_approval_slots_active = (
         (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("approval_slots_active") is True
+    )
+    # Payment rules may be on from block 0 (scripts/gen_genesis.py --payment-rules).
+    _genesis_payment_rules_active = (
+        (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("payment_rules_active") is True
     )
     _genesis_application_rules = genesis_data.get("application_rules", "")
     _genesis_consensus_rules = genesis_data.get("consensus_rules", "")
@@ -1717,6 +1761,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                     logger.warning(
                         "could not persist approval_slots_active from genesis",
                         exc_info=True)
+            # The same for payment rules; commit_state_to_db below writes the flag.
+            if _genesis_payment_rules_active:
+                _lifecycle_manager.activate_payment_rules()
             _lifecycle_manager.recompute_approval_threshold()
 
         commit_state_to_db(genesis_block.block_hash, 0)
@@ -2574,6 +2621,9 @@ def load_state_from_db() -> bool:
         _restore_approvals(_lifecycle_manager)
         _restore_rule_change_requests(_lifecycle_manager)
         _restore_retractables(_lifecycle_manager)
+        _restore_payments(_lifecycle_manager)
+        if _genesis_payment_rules_active:
+            _lifecycle_manager.activate_payment_rules()
         # One-way activation flag: rehydrated BEFORE anything reads the reserved
         # stream set, so a restarted node does not briefly un-reserve i18..i25.
         persisted_slots = db.get_chain_state_value("approval_slots_active", _MISSING)
@@ -2643,6 +2693,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         )
         approval_slots_active_snapshot = _lifecycle_manager.approval_slots_active
         retractable_snapshot = _retractable_state(_lifecycle_manager)
+        payments_snapshot = _payments_state(_lifecycle_manager)
 
     db.save_canonical_state_atomically(
         block_hash, block_number,
@@ -2662,6 +2713,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         rule_change_requests=rule_change_requests_list,
         approval_slots_active=approval_slots_active_snapshot,
         retractable_transfers=retractable_snapshot,
+        payments=payments_snapshot,
     )
 
 def tick_governance(height: int):
@@ -3250,6 +3302,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> boo
                 ),
                 approval_slots_active=_lifecycle_manager.approval_slots_active,
                 retractable_transfers=_retractable_state(_lifecycle_manager),
+                payments=_payments_state(_lifecycle_manager),
             )
     except Exception as exc:
         logger.error(

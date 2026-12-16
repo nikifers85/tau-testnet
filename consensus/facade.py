@@ -195,6 +195,12 @@ class TipAdmissionView:
         return getattr(lm, "approval_slots_active", False) is True
 
     @property
+    def payment_rules_active(self) -> bool:
+        """Whether the payment band is reserved and payment rules run at the canonical tip."""
+        lm = chain_state.get_committed_lifecycle_manager()
+        return getattr(lm, "payment_rules_active", False) is True
+
+    @property
     def shared_rule_budget(self) -> Optional[tuple]:
         """(limits, accepted rule count, node total) at the canonical tip, or None before boot."""
         lm = chain_state.get_committed_lifecycle_manager()

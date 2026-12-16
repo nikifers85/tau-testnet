@@ -33,6 +33,11 @@ from consensus.approvals import (
     TX_TYPE_RULE_CHANGE_REQUEST,
     TX_TYPE_TRANSFER_VOTE,
 )
+from consensus.payments import (
+    TX_TYPE_PAYMENT_ORDER_CANCEL,
+    TX_TYPE_PAYMENT_ORDER_SET,
+    TX_TYPE_PAYMENT_REQUEST,
+)
 from consensus.retractable import (
     TX_TYPE_RETRACT_TRANSFER,
     TX_TYPE_RETRACTABLE_TRANSFER,
@@ -123,6 +128,26 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         signing_dict["release_at_time"] = payload.get("release_at_time")
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
         signing_dict["retractable_id"] = payload.get("retractable_id")
+    elif tx_type == TX_TYPE_PAYMENT_ORDER_SET:
+        # Everything an order starts with is signed: its steps run later, on
+        # triggers no signature of its owner covers.  `network` is the hash of
+        # block 0, so the same bytes mean nothing on another network.
+        signing_dict["network"] = payload.get("network")
+        signing_dict["slot"] = payload.get("slot")
+        signing_dict["text"] = payload.get("text")
+        signing_dict["under_texts"] = payload.get("under_texts", [])
+        signing_dict["registers"] = payload.get("registers", [])
+        signing_dict["wake"] = payload.get("wake", 0)
+        signing_dict["arrival"] = payload.get("arrival", False)
+        signing_dict["clock_fee_limit"] = payload.get("clock_fee_limit")
+    elif tx_type == TX_TYPE_PAYMENT_ORDER_CANCEL:
+        signing_dict["network"] = payload.get("network")
+        signing_dict["slot"] = payload.get("slot")
+    elif tx_type == TX_TYPE_PAYMENT_REQUEST:
+        signing_dict["network"] = payload.get("network")
+        signing_dict["instance"] = payload.get("instance")
+        signing_dict["amount"] = payload.get("amount", 0)
+        signing_dict["key"] = payload.get("key", "")
 
     return json.dumps(signing_dict, sort_keys=True, separators=(",", ":")).encode()
 

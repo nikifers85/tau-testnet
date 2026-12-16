@@ -485,6 +485,7 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
     reserved_ops = tau_defs.reserved_operation_keys(
         getattr(tip_view, "eligibility_mode", ""),
         approval_slots_active=slots_active,
+        payment_rules_active=getattr(tip_view, "payment_rules_active", False) is True,
     )
 
     for key, val in operations.items():
@@ -1352,6 +1353,12 @@ def validate_approval_request_payload(
     err = validate_bls_pubkey(request.recipient_pubkey, "recipient_pubkey")
     if err:
         return format_error(f"approval_request rejected: {err}")
+    if payee_has_arrival_order(request.recipient_pubkey):
+        return format_error(
+            "approval_request rejected: the recipient has an arrival order, "
+            "and only a final transfer is an arrival.",
+            code="RECIPIENT_HAS_ARRIVAL_ORDER",
+        )
     for approver in request.approvers.values():
         err = validate_bls_pubkey(approver, "approver")
         if err:
@@ -1606,6 +1613,95 @@ def validate_rule_change_cancel_payload(
     return success({"request_id": cancel.request_id_hex})
 
 
+# --- Payment rules (bounty 01 slice) ------------------------------------------
+
+def _tip_payment_book():
+    """The payment book at the canonical tip, or None while payment rules are off."""
+    import chain_state
+
+    lm = chain_state.get_committed_lifecycle_manager()
+    if lm is None or getattr(lm, "payment_rules_active", False) is not True:
+        return None
+    return lm.payments
+
+
+def payee_has_arrival_order(pubkey) -> bool:
+    """Whether a transfer to `pubkey` is an arrival at the tip: such an account
+    takes final transfers only, so a park for it is refused."""
+    book = _tip_payment_book()
+    return book is not None and book.arrival_order(pubkey) is not None
+
+
+def validate_payment_payload(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
+    """What block apply checks of a set, a cancel or a request, against the tip.
+
+    The same functions of the book as apply calls. The fee, the funds and, for
+    a request, the step itself run at apply; a set steps nothing.
+    """
+    from consensus import payments
+
+    tx_type = tx.get("tx_type")
+    book = _tip_payment_book()
+    if book is None:
+        return format_error(
+            "Payment rules are not active on this network.", code="PAYMENTS_INACTIVE"
+        )
+    if tx.get("network") != payments.network_id():
+        return format_error(
+            f"{tx_type} is signed for another network.", code="PAYMENT_WRONG_NETWORK"
+        )
+    data: Dict = {}
+    try:
+        if tx_type == payments.TX_TYPE_PAYMENT_ORDER_SET:
+            request = payments.parse_order_set(tx)
+            _, new_bytes = book.check_order_set(request, tip_view.next_block_timestamp)
+            data = {"payment_fee_units": (new_bytes + 1023) // 1024}
+        elif tx_type == payments.TX_TYPE_PAYMENT_ORDER_CANCEL:
+            book.check_order_cancel(payments.parse_order_cancel(tx))
+        else:
+            book.check_request(payments.parse_request(tx))
+    except payments.PaymentShapeError as exc:
+        return format_error(f"Malformed {tx_type}: {exc}.")
+    except payments.PaymentRefused as exc:
+        return format_error(f"{tx_type} refused: {exc}", code="PAYMENT_" + exc.code)
+    if tx_type != payments.TX_TYPE_PAYMENT_REQUEST:
+        # A rule change of the account: its rule-change guard judges it.
+        refusal = _payment_order_guard_refusal(
+            tip_view, tx.get("sender_pubkey"),
+            tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_SET
+            if tx_type == payments.TX_TYPE_PAYMENT_ORDER_SET
+            else tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_CANCEL,
+        )
+        if refusal is not None:
+            return refusal
+    return success(data)
+
+
+def _payment_order_guard_refusal(
+    tip_view: TipAdmissionView, sender: str, kind: int
+) -> Optional[AdmissionResult]:
+    """`_rule_change_refusal` for the two payment-order kinds."""
+    import tau_admission
+    from consensus import sender_policy
+    from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
+
+    try:
+        blocked, _detail = sender_policy.payment_order_change_blocked(
+            tip_view.clause_for, sender, kind, tip_view.next_block_timestamp,
+            pool="admission", timeout=tau_admission.default_budget(),
+        )
+    except WorkerTimeout as exc:
+        raise tau_admission.AdmissionTimeout(str(exc)) from exc
+    except (WorkerLost, SpeculationError) as exc:
+        raise tau_admission.AdmissionUnavailable(str(exc)) from exc
+    if not blocked:
+        return None
+    return format_error(
+        "Your rule-change guard blocks this change of a payment order.",
+        code="RULE_CHANGE_NEEDS_APPROVAL",
+    )
+
+
 # --- Retractable transfers ---------------------------------------------------
 
 def validate_retractable_transfer_payload(
@@ -1634,6 +1730,13 @@ def validate_retractable_transfer_payload(
     shape_error = validate_park_shape(park, tip_view.next_block_height, tip_view.next_block_timestamp)
     if shape_error:
         return format_error(f"retractable_transfer rejected: {shape_error}")
+
+    if payee_has_arrival_order(park.recipient_pubkey):
+        return format_error(
+            "retractable_transfer rejected: the recipient has an arrival order, "
+            "and only a final transfer is an arrival.",
+            code="RECIPIENT_HAS_ARRIVAL_ORDER",
+        )
 
     retractable_id = park.retractable_id
     if tip_view.get_retractable(retractable_id) is not None:
@@ -1822,6 +1925,9 @@ def validate_mempool_admission(
 
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
          return validate_retract_transfer_payload(payload, tip_view)
+
+    elif tx_type in ("payment_order_set", "payment_order_cancel", "payment_request"):
+         return validate_payment_payload(payload, tip_view)
 
     else:
          return format_error(f"Unknown or unsupported tx_type exclusively restricted natively: {tx_type}")

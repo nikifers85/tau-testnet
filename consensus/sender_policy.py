@@ -157,6 +157,22 @@ def rule_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,
     )
 
 
+def payment_order_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,
+                                 pool: str, timeout=_SESSION_DEFAULT) -> tuple[bool, str]:
+    """(blocked, detail) for the set or the cancel of a payment order.
+
+    A change of what the account's money does, as a change of its o5 policy
+    is: when the account has a rule-change guard, R1 judges it, with the kind
+    on i1 and the block time on i5 and no approval in any slot.
+    """
+    if authority_top(clause_for, sender) == 0:
+        return False, ""
+    return clause_blocks(
+        clause_for(sender, tau_defs.authority_index(1)),
+        change_inputs(kind, timestamp), pool=pool, timeout=timeout,
+    )
+
+
 def clause_blocks(body, values: dict, *, pool: str,
                   timeout=_SESSION_DEFAULT) -> tuple[bool, str]:
     """(blocked, detail) for `body` against one transfer's inputs.

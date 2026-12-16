@@ -43,6 +43,14 @@ from .retractable import (
     parse_retract_transfer,
     parse_retractable_transfer,
 )
+from . import payments as payment_rules
+from .payments import (
+    PAYMENT_TX_TYPES,
+    TX_TYPE_PAYMENT_ORDER_CANCEL,
+    TX_TYPE_PAYMENT_ORDER_SET,
+    PaymentRefused,
+    PaymentShapeError,
+)
 from .rule_offers import (
     RULE_OFFER_TX_TYPES,
     RuleOfferDecision,
@@ -74,6 +82,9 @@ FEE_BEARING_TX_TYPES = frozenset(
     {"user_tx", TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RETRACTABLE_TRANSFER,
      TX_TYPE_RULE_CHANGE_REQUEST}
     | set(RULE_OFFER_TX_TYPES)
+    # Payment rules: a set, a cancel and a request each pay what a transaction
+    # without transfers pays (the fee-query step below).
+    | set(PAYMENT_TX_TYPES)
 )
 
 
@@ -252,9 +263,18 @@ def _retractable_book(lm) -> Optional[RetractableBook]:
     return book if isinstance(book, RetractableBook) else None
 
 
+def _payment_book(lm) -> Optional[payment_rules.PaymentBook]:
+    book = getattr(lm, "payments", None)
+    return book if isinstance(book, payment_rules.PaymentBook) else None
+
+
 def _escrow_total(lm) -> int:
+    """Coins that are in no account: escrowed by a retractable transfer, or
+    held under a payment rule.  The supply check counts them."""
     book = _retractable_book(lm)
-    return book.escrow_total() if book is not None else 0
+    total = book.escrow_total() if book is not None else 0
+    held = _payment_book(lm)
+    return total + (held.held_total() if held is not None else 0)
 
 
 def _release_due_retractables(lm, balances, sequences, height, timestamp) -> List[str]:
@@ -892,6 +912,11 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         # 2. Pure Transaction Simulation (Internal Layer)
         # We pass target_balances and target_sequences to self.apply which mutates them internally.
         # This acts as our pure executor since t_bals/t_seqs are local copies.
+        # Payment rules: the step budgets of this block, and the parent hash
+        # that orders the wakes that tie.
+        payment_block = payment_rules.BlockRun(
+            parent_hash=getattr(block.header, "previous_hash", "")
+        )
         exec_result = self.apply(
             parent_snapshot,
             block.transactions,
@@ -902,6 +927,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             replay_mode=replay_mode,
             proposer_pubkey=block.header.proposer_pubkey,
             block_height=block.header.block_number,
+            payment_block=payment_block,
             # i2 (sender balance) is fed from the PARENT snapshot, so proposer
             # and verifier read the same map and agree exactly (issue #20).
             # metadata['balances'] is the pre-block state; t_bals above is the
@@ -930,6 +956,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "request_budget", None,
             ),
         )
+        # Payment rules: the wakes that are due, after the block's transactions
+        # and main's release sweeps. A block-level effect, as the sweeps are.
+        if payment_block.clock is not None:
+            payment_block.clock()
 
         minted = faucet.granted(
             metadata.get('balances'), metadata.get('sequence_numbers'),
@@ -1140,6 +1170,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "consensus_rules_state": next_cons_rules,
                 "active_consensus_id": next_active_consensus_id,
                 "retractable_events": retractable_events,
+                "payment_records": list(payment_block.records),
             }
         )
         
@@ -1153,6 +1184,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "activated_updates": [u.update_id_hex for u in newly_active],
                 "released_retractables": released_retractables,
                 "retractable_events": retractable_events,
+                "payment_records": list(payment_block.records),
             },
             mempool_hints={"safe_to_drop": accepted_ids + skipped_ids}
         )
@@ -1247,6 +1279,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         target_last_transfer_ts: Optional[Dict[str, int]] = None,
         session=None,
         proposal=None,
+        payment_block=None,
     ) -> TauExecutionResult:
         """Apply transactions; in proposal mode, behind the isolation guard.
 
@@ -1274,6 +1307,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             target_last_transfer_ts=target_last_transfer_ts,
             session=session,
             proposal=proposal,
+            payment_block=payment_block,
         )
         if proposal is None:
             _refuse_in_process_authority("apply")
@@ -1322,6 +1356,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         target_last_transfer_ts: Optional[Dict[str, int]] = None,
         session=None,
         proposal=None,
+        payment_block=None,
     ) -> TauExecutionResult:
         """
         Apply transactions to the current state.
@@ -1584,6 +1619,75 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
             return lifecycle_mgr
 
+        # --- Payment rules (bounty 01 slice) -----------------------------------
+        # Read from the lifecycle this apply starts from, which is the copy of
+        # the PARENT's: an activation recorded in block H governs H+1 onward.
+        payment_rules_on = getattr(lifecycle_mgr, "payment_rules_active", False) is True
+        if payment_block is None:
+            payment_block = payment_rules.BlockRun()
+        _payment_now = int(block_timestamp or 0)
+        _payment_height = int(block_height or 0)
+        _branch = None
+
+        def _payment_key_valid(pubkey_hex: str) -> bool:
+            try:
+                return bls.pubkey_valid(bytes.fromhex(pubkey_hex))
+            except ValueError:
+                return False
+
+        def _payment_policy(owner, recipient, amount) -> bool:
+            """Whether the owner's own wallet clause lets this payment through.
+
+            Asked as main asks it of a transfer of that amount to that
+            recipient, with the keys in the order of `_transfer_input_map`, no
+            custom input, and the approval slots empty.
+            """
+            body = lifecycle_mgr.rule_offers.clause_for(
+                owner, tau_defs.USER_POLICY_STREAM_INDEX)
+            if not body:
+                return True
+            values = {
+                1: str(amount),
+                2: _parent_bal(owner),
+                **({16: _since_last_transfer(owner)} if cooldown_active else {}),
+                3: "{ #x" + str(owner) + " }:bv[384]",
+                4: "{ #x" + str(recipient) + " }:bv[384]",
+            }
+            values[12] = "{ #x" + str(owner) + " }:bv[384]"
+            for slot, slot_val in (_approval_slot_values() or {}).items():
+                values[slot] = slot_val
+            values[5] = str(block_timestamp)
+            blocked, _ = sender_policy.clause_blocks(
+                body, values, pool="apply",
+                timeout=getattr(_session, "request_budget", None),
+            )
+            return not blocked
+
+        def _payment_clock_fee() -> int:
+            """What main's fee query gives at this block's time with no sender."""
+            if not _session.ready(timeout=5):
+                if replay_mode:
+                    logger.warning(
+                        "Replay without Tau: the fee of a payment clock step assumed 0."
+                    )
+                    return 0
+                raise FeeRuleError("Tau unavailable for the fee of a payment clock step")
+            inputs = {
+                1: "0", 2: "0", 3: "0", 4: "0",
+                **({16: str(tau_defs.COOLDOWN_NEVER_SENT)} if cooldown_active else {}),
+                5: str(block_timestamp),
+                12: "0",
+            }
+            with tau_manager.tau_comm_lock:
+                outputs = _step(inputs, multi=True, apply_rules_update=False)
+            return fees.parse_consensus_fee(
+                outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
+                context="payment clock",
+            ) + fees.parse_custom_fee(
+                outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
+                context="payment clock",
+            )
+
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
@@ -1717,12 +1821,51 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             parked_rule_change_id: Optional[bytes] = None
             pending_retractable_park = None
             pending_retract_id: Optional[bytes] = None
+            # Payment rules: what this transaction asks of the book, the records
+            # of the steps it started, and the owners a paying step stamps.
+            pending_payment = None
+            # What names this transaction's steps in their records and in the ids
+            # of the holdings they make. The sender and its sequence number, not
+            # the position in the block: a proposer drops the transactions its
+            # simulation rejected, and the block it seals must give every node
+            # the state the simulation gave.
+            _payment_event = "tx:%s:%s" % (sender, tx.get('sequence_number'))
+            payment_records: List[dict] = []
+            payment_stamps: List[str] = []
+            # A set pays the fee once more per started KiB of text the book lacks.
+            payment_fee_units = 0
+            payment_legacy_backup: Optional[Dict[str, Any]] = None
 
             def _read_bal(addr: str) -> int:
                 """Balance as seen through this tx's staged writes."""
                 if addr in staged_writes:
                     return staged_writes[addr]
                 return _balance_of(addr)
+
+            def _payment_ctx():
+                """One step's view of main: balances through this transaction's
+                staged writes, so a rejected transaction leaves nothing behind."""
+                return payment_rules.StepContext(
+                    evaluator=payment_rules.part_evaluator("apply"),
+                    read_bal=_read_bal, write_bal=staged_writes.__setitem__,
+                    now=_payment_now, height=_payment_height,
+                    budget=payment_block.budget, policy=_payment_policy,
+                    valid_key=_payment_key_valid, paid=payment_stamps.append,
+                )
+
+            def _payment_refusal(refusal, what):
+                """Reject this transaction for a payment refusal. One over the
+                block's budget waits in the pool; any other is a verdict."""
+                nonlocal accepted_in_block, hard_reject, execution_success
+                accepted_in_block = False
+                hard_reject = True
+                execution_success = False
+                tx_receipt["reason"] = (
+                    "payment_block_budget"
+                    if refusal.code in payment_rules.BUDGET_CODES else what
+                )
+                tx_receipt.pop("fee_charged", None)
+                tx_receipt["logs"].append(f"Payment rule: {refusal}")
 
             def _apply_o5_clause_routing(rule_text):
                 """Register or revoke the sender's o5 clause. True when handled.
@@ -2421,6 +2564,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             accepted_in_block = False
                         else:
                             ok, reason = approvals.can_admit_request(request, int(block_height or 0))
+                            # Payment rules: only a transfer that is final is an
+                            # arrival, so a park for an account with an arrival
+                            # order is refused, as a retractable one is.
+                            if (ok and payment_rules_on
+                                    and lifecycle_mgr.payments.arrival_order(
+                                        request.recipient_pubkey) is not None):
+                                ok, reason = False, "the recipient has an arrival order"
                             if not ok:
                                 tx_receipt["logs"].append(f"Approval request ignored ({reason})")
                                 accepted_in_block = False
@@ -2663,6 +2813,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 _, reason = lifecycle_mgr.retractable_transfers.can_admit_park(
                                     park, int(block_height or 0), int(block_timestamp or 0)
                                 )
+                                # Only a transfer that is final is an arrival: a
+                                # park for an account with an arrival order is refused.
+                                if (not reason and payment_rules_on
+                                        and lifecycle_mgr.payments.arrival_order(
+                                            park.recipient_pubkey) is not None):
+                                    reason = "the recipient has an arrival order"
                         if park is None or reason:
                             tx_receipt["logs"].append(f"Retractable transfer ignored: {reason}")
                             tx_receipt["reason"] = "retractable_not_parked"
@@ -2708,6 +2864,52 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Retractable transfer retracted: " + request.retractable_id.hex()
                             )
 
+            elif tx_type in PAYMENT_TX_TYPES:
+                # Only root fields are read: nothing nested is signed.
+                operations = {}
+                if accepted_in_block and not hard_reject:
+                    try:
+                        if not payment_rules_on:
+                            raise PaymentRefused("INACTIVE", "payment rules are not active")
+                        if target_balances is None:
+                            raise PaymentRefused("NO_OVERLAY", "no balance overlay")
+                        if tx.get("network") != payment_rules.network_id():
+                            raise PaymentRefused("NETWORK", "signed for another network")
+                        if tx_type == TX_TYPE_PAYMENT_ORDER_SET:
+                            pending_payment = payment_rules.parse_order_set(tx)
+                            _, _new_bytes = lifecycle_mgr.payments.check_order_set(
+                                pending_payment, _payment_now)
+                            payment_fee_units = (_new_bytes + 1023) // 1024
+                        elif tx_type == TX_TYPE_PAYMENT_ORDER_CANCEL:
+                            pending_payment = payment_rules.parse_order_cancel(tx)
+                            lifecycle_mgr.payments.check_order_cancel(pending_payment)
+                        if tx_type in (TX_TYPE_PAYMENT_ORDER_SET, TX_TYPE_PAYMENT_ORDER_CANCEL):
+                            # A rule change of the account: its rule-change
+                            # guard judges it, when it has one.
+                            _guarded, _why = sender_policy.payment_order_change_blocked(
+                                lifecycle_mgr.rule_offers.clause_for, sender,
+                                tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_SET
+                                if tx_type == TX_TYPE_PAYMENT_ORDER_SET
+                                else tau_defs.RULE_CHANGE_KIND_PAYMENT_ORDER_CANCEL,
+                                _payment_now, pool="apply",
+                                timeout=getattr(_session, "request_budget", None),
+                            )
+                            if _guarded:
+                                raise PaymentRefused(
+                                    "GUARD", f"the rule-change guard blocks it: {_why}")
+                        else:
+                            pending_payment = payment_rules.parse_request(tx)
+                            lifecycle_mgr.payments.check_request(pending_payment)
+                    except (PaymentRefused, PaymentShapeError) as refusal:
+                        pending_payment = None
+                        payment_fee_units = 0
+                        tx_receipt["logs"].append(f"Payment transaction ignored: {refusal}")
+                        tx_receipt["reason"] = (
+                            RULE_CHANGE_NEEDS_APPROVAL_REASON
+                            if getattr(refusal, "code", "") == "GUARD" else "payment_refused"
+                        )
+                        accepted_in_block = False
+
             elif tx_type == 'consensus_rule_vote':
                 vote = parse_consensus_rule_vote(tx)
                 if vote and sender:
@@ -2748,7 +2950,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     # sendtx/admission gate. Consensus change.
                     if idx in tau_defs.RESERVED_STREAMS or idx in tau_defs.reserved_operation_keys(
                             getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
-                            approval_slots_active=approval_slots_on):
+                            approval_slots_active=approval_slots_on,
+                            payment_rules_active=payment_rules_on):
                          reserved_error = f"Operation key '{k}' matches reserved stream {idx}."
                          reserved_reason = "reserved_operation_key"
                          break
@@ -2986,6 +3189,18 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             hard_reject = True
                             tx_receipt["reason"] = "rule_not_applied"
 
+                # Payment rules: the feeless legacy loop below writes balances
+                # as it goes. What it is about to touch is kept, so a transfer
+                # whose arrival step is refused leaves nothing behind there either.
+                if (payment_rules_on and not charge_fee and target_balances is not None
+                        and execution_success and isinstance(transfers_op_data, list)):
+                    payment_legacy_backup = {
+                        addr: target_balances.get(addr)
+                        for transfer in transfers_op_data
+                        if isinstance(transfer, (list, tuple)) and len(transfer) == 3
+                        for addr in (transfer[0], transfer[1])
+                    }
+
                 # --- Step 2 & 3: Unified Custom Inputs & Transfers ---
                 if execution_success and transfers_op_data is not None:
                     if isinstance(transfers_op_data, list) and charge_fee:
@@ -3079,6 +3294,45 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         # logical error in tx format (should be caught by verify usually)
                         pass
                 
+                # --- Payment rules: the arrival step ---
+                # A final transfer that credits an account with an arrival order
+                # steps that order: one step per transaction and recipient, on
+                # the sum. It runs on this transaction's staged balances, so the
+                # gross, the share and the net commit together or not at all.
+                if (payment_rules_on and execution_success and accepted_in_block
+                        and not hard_reject and target_balances is not None
+                        and isinstance(transfers_op_data, list)):
+                    _arrived: Dict[str, int] = {}
+                    for transfer in transfers_op_data:
+                        if isinstance(transfer, (list, tuple)) and len(transfer) == 3:
+                            _arrived[transfer[1]] = (
+                                _arrived.get(transfer[1], 0) + int(transfer[2])
+                            )
+                    try:
+                        if sum(1 for _to_addr in _arrived
+                               if lifecycle_mgr.payments.arrival_order(_to_addr) is not None
+                               ) > payment_rules.STEPS_PER_TX:
+                            raise PaymentRefused(
+                                "TX_STEPS", "a transaction starts at most %d steps"
+                                % payment_rules.STEPS_PER_TX)
+                        for _to_addr, _total in _arrived.items():
+                            if lifecycle_mgr.payments.arrival_order(_to_addr) is None:
+                                continue
+                            _record = _lifecycle_for_write().payments.step_arrival(
+                                _payment_ctx(), _to_addr, sender, _total,
+                                event=_payment_event,
+                            )
+                            if _record is not None:
+                                payment_records.append(_record)
+                    except PaymentRefused as refusal:
+                        _payment_refusal(refusal, "payment_step_refused")
+                        if payment_legacy_backup is not None:
+                            for _addr, _was in payment_legacy_backup.items():
+                                if _was is None:
+                                    target_balances.pop(_addr, None)
+                                else:
+                                    target_balances[_addr] = _was
+
                 # --- Step 4: Unified Custom Execution (if no transfers were present) ---
                 if execution_success and not transfers_op_data and (custom_tau_inputs or rule_op_data is not None):
                     try:
@@ -3156,6 +3410,11 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     execution_success = False
                     tx_receipt["logs"].append(f"Error (fee query): {e}")
 
+            if payment_fee_units and fee_components:
+                # Payment rules: a set that brings a text the book does not hold
+                # pays the fee once more for each started KiB of it.
+                fee_components.append(fee_components[-1] * payment_fee_units)
+
             if charge_fee and accepted_in_block and not hard_reject:
                 total_fee = sum(fee_components)
                 if total_fee == 0:
@@ -3215,6 +3474,37 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     tx_receipt["logs"].append(
                         "Rule-change request un-parked (its fee was not paid)"
                     )
+
+            # --- Payment rules: the effect of a set, a cancel or a request ---
+            # After the fee is settled: a request pays whatever its rule decides,
+            # and its step sees the balances the fee left.
+            if pending_payment is not None and accepted_in_block and not hard_reject:
+                try:
+                    _book = _lifecycle_for_write().payments
+                    if tx_type == TX_TYPE_PAYMENT_ORDER_SET:
+                        _book.order_set(pending_payment, _payment_now)
+                        tx_receipt["logs"].append(
+                            "Payment order set: " + payment_rules.order_key(
+                                pending_payment.owner, pending_payment.slot)
+                        )
+                    elif tx_type == TX_TYPE_PAYMENT_ORDER_CANCEL:
+                        _book.order_cancel(pending_payment)
+                        tx_receipt["logs"].append(
+                            "Payment order cancelled: " + payment_rules.order_key(
+                                pending_payment.owner, pending_payment.slot)
+                        )
+                    else:
+                        _record = _book.step_request(
+                            _payment_ctx(), pending_payment,
+                            event=_payment_event,
+                            fee=int(tx_receipt.get("fee_charged", 0) or 0),
+                        )
+                        payment_records.append(_record)
+                        tx_receipt["logs"].append(
+                            "Payment request stepped: " + str(_record["outcome"])
+                        )
+                except PaymentRefused as refusal:
+                    _payment_refusal(refusal, "payment_refused")
 
             stamp_retractable_park = False
             if accepted_in_block and not hard_reject:
@@ -3287,6 +3577,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         and target_last_transfer_ts is not None):
                     target_last_transfer_ts[sender] = int(block_timestamp or 0)
 
+                # Payment rules: an order that paid on a request counts once in
+                # the cooldown state of its owner; the records go with the block.
+                if payment_stamps and target_last_transfer_ts is not None:
+                    for _owner in payment_stamps:
+                        target_last_transfer_ts[_owner] = int(block_timestamp or 0)
+                payment_block.records.extend(payment_records)
+
                 if should_increment_seq and sender:
                     try:
                         # A record made by the nonce alone still gets the grant.
@@ -3333,6 +3630,57 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 receipts[tx_id] = rejected_receipt
                 logger.error("TX REJECTED during apply: %s", tx_receipt["logs"])
         _OPEN_TX.set(None)
+
+        # --- Payment rules: the clock ---
+        # The fee of a clock step is asked here, once, on this block's
+        # evaluator. The steps themselves run when apply_block calls
+        # `payment_block.clock`, after main's release sweeps.
+        lifecycle_mgr = _block_lifecycle
+        payment_block.clock = None
+        if payment_rules_on and target_balances is not None:
+            _clock_fee = 0
+            if fees_enabled and _block_lifecycle.payments.has_due(_payment_now):
+                if proposal is not None:
+                    # A step outside every transaction: its own branch, accepted.
+                    with proposal.transaction("payment-clock:%d" % _payment_height) as _branch:
+                        _session = proposal.session
+                        _clock_fee = _payment_clock_fee()
+                        _branch.accept()
+                else:
+                    _clock_fee = _payment_clock_fee()
+
+            def _payment_clock() -> List[dict]:
+                book = _block_lifecycle.payments
+                if not book.has_due(_payment_now):
+                    return []
+                beneficiary = fee_beneficiary or proposer_pubkey
+
+                def _write(addr, value):
+                    target_balances[addr] = value
+
+                def _pay_fee(amount):
+                    if amount and beneficiary:
+                        target_balances[beneficiary] = _balance_of(beneficiary) + amount
+
+                def _stamp(owner):
+                    if target_last_transfer_ts is not None:
+                        target_last_transfer_ts[owner] = _payment_now
+
+                ctx = payment_rules.StepContext(
+                    evaluator=payment_rules.part_evaluator("apply"),
+                    read_bal=_balance_of, write_bal=_write,
+                    now=_payment_now, height=_payment_height,
+                    budget=payment_block.budget, policy=_payment_policy,
+                    valid_key=_payment_key_valid, paid=_stamp,
+                )
+                records = book.clock(
+                    ctx, parent_hash=payment_block.parent_hash, fee=_clock_fee,
+                    pay_fee=_pay_fee,
+                )
+                payment_block.records.extend(records)
+                return records
+
+            payment_block.clock = _payment_clock
 
         # Create new snapshot
         new_snapshot = TauStateSnapshot(
