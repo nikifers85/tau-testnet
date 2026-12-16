@@ -87,6 +87,8 @@ class Node(base.Node):
         env = super().env()
         for name in IMAGE_ONLY_ENV:
             env.pop(name, None)
+        # Every root of the payment book is also summed over all of its rows.
+        env["TAU_PAYMENT_VERIFY_ROOT"] = "1"
         return env
 
 
@@ -258,7 +260,7 @@ def book_rows(node):
     """The payment book as it is on disk, read-only."""
     con = sqlite3.connect(f"file:{node.db_path}?mode=ro", uri=True, timeout=10)
     try:
-        return sorted(con.execute("SELECT kind, key, body, due FROM payment_book_v1").fetchall())
+        return sorted(con.execute("SELECT kind, key, body, due FROM payment_book_v2").fetchall())
     finally:
         con.close()
 

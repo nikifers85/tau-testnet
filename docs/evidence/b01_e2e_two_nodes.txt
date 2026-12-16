@@ -1,4 +1,4 @@
-scripts/e2e_payments.py run, two real node processes, tau-lang v0.8.6; 2026-12-16, commit 6717513 plus the script
+scripts/e2e_payments.py run: two real node processes, tau-lang v0.8.6, 2026-12-16, code of commit e3dd25f
 (the detail in brackets after each line is cut here; the script prints it in full)
 
 [node1] started
@@ -58,7 +58,7 @@ e. a second ask in the paid month pays its fee and nothing else
   PASS  e: its record says nothing
 restarting node1 with its own miner enabled
 [node1] started
-node2 bootstrap: [{'peer_id': '12D3KooWFFxJWWTqVjSxy1BenubA22MBGsgfNa8pA2ByKuTrskji', 'addrs': ['/ip4/127.0.0.1/tcp/64830']}]
+node2 bootstrap: [{'peer_id': '12D3KooWQ9oTWSoPwq4pa1fawGkcgaTNKHCpGGraVtzcf6LLdgDA', 'addrs': ['/ip4/127.0.0.1/tcp/64830']}]
 [node2] started
 f. node2 follows node1 from block 0 and agrees
   PASS  f: node2 applied payment steps with its own engine
@@ -79,7 +79,7 @@ g. an order sent to node2 reaches node1 over gossip and is mined there
   PASS  g: node2 sees it confirmed
   PASS  g/the set cost one fee: its text was already in the book: balance deltas by address
 h. node1's own miner seals a block for the due wake, and node2 follows
-   waiting 50s; no transaction, no createblock
+   waiting 52s; no transaction, no createblock
   PASS  h: the rent was paid by a block nobody asked for
   PASS  g/the rent and its fee: balance deltas by address
   PASS  h: node2 has paid it too

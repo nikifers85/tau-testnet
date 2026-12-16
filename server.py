@@ -71,6 +71,8 @@ _EXPENSIVE_COMMANDS = frozenset({
     "gettaustate",
     "getgovernance",
     "history",
+    # Walks the stored payment records of an address.
+    "getpayments",
 })
 
 # Global cap on heavy RPC currently inside handler.execute(). Per-connection

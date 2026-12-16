@@ -587,7 +587,7 @@ def _payments_state(lm) -> dict:
     """The payment book and its one-way flag, as storage writes them."""
     return {
         "active": bool(getattr(lm, "payment_rules_active", False)),
-        "book": lm.payments.storage_state(),
+        "plan": lm.payments.storage_plan(),
     }
 
 
@@ -614,6 +614,7 @@ def _restore_payments(lm) -> None:
         lm.payments = PaymentBook.restore(state)
     except ValueError as exc:
         raise DatabaseError(f"corrupt payment book state: {exc}") from exc
+    lm.payments.adopt_stored_token(db.load_payment_book_token())
     lm.payment_rules_active = bool(active)
 
 
