@@ -533,6 +533,45 @@ def test_at_the_deadline_the_clock_returns_what_is_held_with_every_party_offline
     assert T["TIMELOCK"] in chain.book.texts                        # the order still names it
 
 
+def test_an_escrow_settles_in_one_step_and_its_four_legs_sum_to_what_is_held():
+    """#63 on the node.  Poster Carol locks 1,000 for worker Bob.  Two reviewers
+    approve over two requests; the second pays both reviewers, moves the holdback
+    into a time lock and pays the worker the rest: four actions of one step,
+    which main commits together or not at all."""
+    chain = Chain({**START, CAROL: 20_000})
+    opens, hold_end, escrow_end = DEC1 + 30 * DAY, DEC1 + 60 * DAY, DEC1 + 20 * DAY
+    chain.block(DEC1, [order_tx(
+        CAROL, 0, 0, texts.OPEN, s=(50, 200, opens, hold_end, escrow_end, 0, escrow_end),
+        k=(DAVE, ERIN), h=(T["ESCROW"], T["TIMELOCK"]), under=(texts.ESCROW, texts.TIMELOCK))])
+    assert chain.invalid() == {}
+    chain.block(DEC1 + 60, [request_tx(CAROL, 1, payments.order_key(CAROL, 0), amount=1000, key=BOB)])
+    (escrow,) = chain.book.holdings.values()
+    assert (escrow.balance, escrow.source, escrow.beneficiary, escrow.wake) == (1000, CAROL, BOB, escrow_end)
+    chain.block(DEC1 + 120, [request_tx(BOB, 0, escrow.key)])            # the worker cannot settle
+    assert chain.outcomes() == ["nothing"]
+    chain.block(DEC1 + 180, [request_tx(DAVE, 0, escrow.key)])           # first approval: a register
+    assert chain.outcomes() == ["nothing"] and chain.book.holdings[escrow.key].registers[5] == 1
+    chain.block(DEC1 + 240, [request_tx(DAVE, 1, escrow.key)])           # the same reviewer twice
+    assert chain.outcomes() == ["nothing"] and chain.book.held_total() == 1000
+    before = dict(chain.bal)
+    chain.block(DEC1 + 300, [request_tx(ERIN, 0, escrow.key)])           # second approval settles
+    (record,) = chain.last.next_snapshot.metadata["payment_records"]
+    assert [a["amount"] for a in record["actions"]] == [50, 50, 200, 700]
+    assert [a["to"] for a in record["actions"]] == [DAVE, ERIN, BOB, BOB]
+    assert chain.balance(DAVE) - before[DAVE] == 50
+    assert chain.balance(ERIN) - before[ERIN] == 50 - 10                 # and the fee of the ask
+    assert chain.balance(BOB) - before[BOB] == 700
+    (lock,) = chain.book.holdings.values()                               # the holdback travels on
+    assert (lock.balance, lock.beneficiary, lock.source) == (200, BOB, CAROL)
+    assert lock.registers[:2] == [opens, hold_end] and lock.text_hash == T["TIMELOCK"]
+    assert chain.supply() == sum(START.values()) - START[CAROL] + 20_000
+    chain.block(opens - 1, [request_tx(BOB, 1, lock.key)])
+    assert chain.outcomes() == ["nothing"]
+    chain.block(opens, [request_tx(BOB, 2, lock.key)])
+    assert chain.outcomes() == ["paid"] and chain.book.holdings == {}
+    assert chain.supply() == sum(START.values()) - START[CAROL] + 20_000
+
+
 # --- the budgets of a block ----------------------------------------------------------
 
 

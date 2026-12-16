@@ -27,6 +27,7 @@ from network.protocols import (
     TAU_MAX_GOVERNANCE_VOTE_BYTES,
     TAU_MAX_GOVERNANCE_UPDATE_BYTES,
     TAU_GOSSIP_TOPIC_APPROVALS,
+    TAU_GOSSIP_TOPIC_PAYMENTS,
     TAU_GOSSIP_TOPIC_RETRACTABLE,
     TAU_GOSSIP_TOPIC_RULES,
     TAU_GOSSIP_TOPIC_TRANSACTIONS,
@@ -285,6 +286,11 @@ def _offer_text(fill="a"):
     return _filled(CLAUSE, MAX_OFFER_RULE_BYTES, fill)
 
 
+from payments_ref.form import MAX_TEXT_BYTES as MAX_PAYMENT_TEXT_BYTES
+
+PAYMENT_SET_BYTES, PAYMENT_CANCEL_BYTES, PAYMENT_REQUEST_BYTES = 25796, 594, 844
+
+
 def _largest():
     offer_exp = NEXT_H + MAX_OFFER_WINDOW_BLOCKS
     request_exp = NEXT_H + MAX_APPROVAL_WINDOW_BLOCKS
@@ -320,6 +326,19 @@ def _largest():
             "retractable_transfer", recipient_pubkey=BOB, amount=tau_defs.MAX_TRANSFER_VALUE,
             release_at_height=NEXT_H + MAX_RELEASE_WINDOW_BLOCKS)),
         "retract_transfer": (587, lambda: _signed("retract_transfer", retractable_id="ab" * 32)),
+        # Payment rules: a set with its text and two texts it holds under, each
+        # at the screen's limit of bytes, and every register at its widest.
+        "payment_order_set": (PAYMENT_SET_BYTES, lambda: _signed(
+            "payment_order_set", network="ab" * 32, slot=15,
+            text="a" * MAX_PAYMENT_TEXT_BYTES,
+            under_texts=["b" * MAX_PAYMENT_TEXT_BYTES, "c" * MAX_PAYMENT_TEXT_BYTES],
+            registers=[U64] * 8 + [BOB, BOB] + ["ab" * 32] * 2,
+            wake=U64, arrival=False, clock_fee_limit=U64)),
+        "payment_order_cancel": (PAYMENT_CANCEL_BYTES, lambda: _signed(
+            "payment_order_cancel", network="ab" * 32, slot=15)),
+        "payment_request": (PAYMENT_REQUEST_BYTES, lambda: _signed(
+            "payment_request", network="ab" * 32, instance="a" * 128,
+            amount=tau_defs.MAX_TRANSFER_VALUE, key=BOB)),
     }
 
 
@@ -330,6 +349,7 @@ async def _gossiped(service, tx):
         TAU_GOSSIP_TOPIC_RULES: service._on_rule_gossip,
         TAU_GOSSIP_TOPIC_APPROVALS: service._on_approval_gossip,
         TAU_GOSSIP_TOPIC_RETRACTABLE: service._on_retractable_gossip,
+        TAU_GOSSIP_TOPIC_PAYMENTS: service._on_payment_gossip,
     }
     service._queue_tx.reset_mock()
     handler = handlers[NetworkService.topic_for_tx_type(tx["tx_type"])]

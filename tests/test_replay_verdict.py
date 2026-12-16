@@ -233,6 +233,8 @@ NO_EVALUATOR_BRANCHES = {
     ("_execute_fee_era_transfer", "Tau unavailable during fee-era transfer execution"),
     ("_apply", "Tau unavailable during rule execution"),
     ("_apply", "Tau unavailable during fee-query step"),
+    # Payment rules: the fee of a clock step, asked once a block.
+    ("_payment_clock_fee", "Tau unavailable for the fee of a payment clock step"),
 }
 LOG_CALLS = {"debug", "info", "warning", "error", "exception", "critical"}
 VERDICT_RULE = "a replay gives the live verdict, so replay_mode must not change a verdict"
