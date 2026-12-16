@@ -487,6 +487,40 @@ def init_db():
                     PRIMARY KEY (retractable_id, block_hash, outcome)
                 );
             ''')
+            # Payment rules (bounty 01 slice): the book's rows, replaced whole in
+            # the block's commit transaction like the retractable rows; `due` is
+            # the time at which the clock next has something to do for the row.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_book_v1 (
+                    kind TEXT NOT NULL,
+                    key  TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    due  INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (kind, key)
+                );
+            ''')
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_book_due "
+                "ON payment_book_v1(due);"
+            )
+            # Node-local history, keyed per block so a reorg needs no cleanup;
+            # canonicality is resolved at query time like tx_index.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_records (
+                    block_hash   TEXT NOT NULL,
+                    block_number INTEGER NOT NULL,
+                    seq          INTEGER NOT NULL,
+                    instance     TEXT NOT NULL,
+                    owner        TEXT NOT NULL,
+                    payees       TEXT NOT NULL,
+                    body         TEXT NOT NULL,
+                    PRIMARY KEY (block_hash, seq)
+                );
+            ''')
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_records_instance "
+                "ON payment_records(instance);"
+            )
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS peers (
                     peer_id      TEXT PRIMARY KEY,
@@ -2456,7 +2490,7 @@ def set_chain_state_value(key: str, value: str) -> None:
             )
 
 
-def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None):
+def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None, payments: Dict | None = None):
     """
     Saves the chain state to the database atomically with Full Replace semantics for accounts, and new v2 update tracking.
 
@@ -2496,6 +2530,7 @@ def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dic
                 retractable_transfers=retractable_transfers,
                 rule_change_requests=rule_change_requests,
                 shared_rule_budget=shared_rule_budget,
+                payments=payments,
             )
         _confirm_rule_clauses({'rule_clauses': rule_clauses})
 
@@ -2560,7 +2595,7 @@ def _confirm_rule_clauses(canonical) -> None:
         plan.confirm()
 
 
-def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None):
+def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None, payments: Dict | None = None):
     """The row writes, WITHOUT a transaction of its own.
 
     Callers own the transaction. `save_canonical_state_atomically` gives it
@@ -2770,6 +2805,9 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
     if retractable_transfers is not None:
         _write_retractable_rows(retractable_transfers)
 
+    if payments is not None:
+        _write_payment_rows(payments)
+
     if max_rule_txs_per_block is not None:
         # Governance-activated value; persisted verbatim so a reload
         # reproduces the same per-block budget as a from-genesis replay.
@@ -2792,6 +2830,150 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
                 (key, value)
             )
+
+
+def _write_payment_rows(state: Dict) -> None:
+    """Full replace of the payment book and its one-way flag, in the caller's
+    transaction: the rows and the accounts become durable together or not at all."""
+    import json as _json
+
+    _db_conn.execute(
+        'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
+        ('payment_rules_active', '1' if state.get('active') else '0')
+    )
+    book = state.get('book') or {}
+    rows = []
+    for text_hash, text in (book.get('texts') or {}).items():
+        rows.append(('text', text_hash, text, 0))
+    for kind in ('order', 'holding'):
+        for row in book.get(kind + 's') or []:
+            rows.append((kind, row['key'],
+                         _json.dumps(row, sort_keys=True, separators=(',', ':')),
+                         int(row.get('due', 0) or 0)))
+    for owner, order in (book.get('arrival') or {}).items():
+        rows.append(('arrival', owner, order, 0))
+    for payee, head in (book.get('paid_in') or {}).items():
+        rows.append(('paid_in', payee, _json.dumps(list(head)), 0))
+    for index, text_hash in enumerate(book.get('hot') or []):
+        rows.append(('hot', '%08d' % index, text_hash, 0))
+    for text_hash in book.get('struck') or []:
+        rows.append(('struck', text_hash, '', 0))
+    _db_conn.execute('DELETE FROM payment_book_v1')
+    _db_conn.executemany(
+        'INSERT INTO payment_book_v1 (kind, key, body, due) VALUES (?, ?, ?, ?)', rows
+    )
+
+
+def load_payment_state() -> tuple[bool, Dict]:
+    """(the one-way flag, the book as PaymentBook.restore reads it)."""
+    import json as _json
+
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        flag = _db_conn.execute(
+            "SELECT value FROM chain_state WHERE key = 'payment_rules_active'"
+        ).fetchone()
+        rows = _db_conn.execute(
+            'SELECT kind, key, body FROM payment_book_v1 ORDER BY kind, key'
+        ).fetchall()
+    book: dict = {'texts': {}, 'orders': [], 'holdings': [], 'arrival': {},
+                  'paid_in': {}, 'hot': [], 'struck': []}
+    for kind, key, body in rows:
+        if kind == 'text':
+            book['texts'][key] = body
+        elif kind in ('order', 'holding'):
+            row = _json.loads(body)
+            row.pop('due', None)
+            book[kind + 's'].append(row)
+        elif kind == 'arrival':
+            book['arrival'][key] = body
+        elif kind == 'paid_in':
+            book['paid_in'][key] = _json.loads(body)
+        elif kind == 'hot':
+            book['hot'].append(body)        # ORDER BY key keeps the list's order
+        elif kind == 'struck':
+            book['struck'].append(key)
+    return bool(flag and flag[0] == '1'), book
+
+
+def has_due_payments(now: int) -> bool:
+    """True if a payment wake, or the end of a holding's life, is reached.
+
+    A hint for the miner thread, as has_due_retractables is: it reads persisted
+    rows only, and the block builder checks again under the chain lock.
+    """
+    if _db_conn is None:
+        init_db()
+    try:
+        with _db_lock:
+            row = _db_conn.execute(
+                "SELECT 1 FROM payment_book_v1 WHERE kind IN ('order', 'holding') "
+                "AND due > 0 AND due <= ? LIMIT 1", (int(now),),
+            ).fetchone()
+    except Exception:
+        return False
+    return row is not None
+
+
+def record_payment_records(block_hash: str, block_number: int, records) -> None:
+    """Node-local history of the payment steps of a block, in their order.
+
+    Not state: the heads in the book are. A failure is logged and never
+    reaches block commit.
+    """
+    if not records:
+        return
+    import json as _json
+    try:
+        if _db_conn is None:
+            init_db()
+        with _db_lock:
+            with _db_conn:
+                _db_conn.executemany(
+                    'INSERT OR IGNORE INTO payment_records '
+                    '(block_hash, block_number, seq, instance, owner, payees, body) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    [(block_hash, int(block_number), seq, record['instance'], record['owner'],
+                      ' '.join(action['to'] for action in record['actions']),
+                      _json.dumps(record, sort_keys=True, separators=(',', ':')))
+                     for seq, record in enumerate(records)],
+                )
+    except Exception:
+        logger.exception("could not record payment records")
+
+
+def get_canonical_payment_records(*, instance: str | None = None, owner: str | None = None,
+                                  payee: str | None = None) -> List[Dict]:
+    """Payment records of blocks on the canonical chain, oldest first, for one
+    instance, one owner or one payee."""
+    import json as _json
+
+    if _db_conn is None:
+        init_db()
+    where, args = [], []
+    if instance is not None:
+        where.append('instance = ?')
+        args.append(instance)
+    if owner is not None:
+        where.append('owner = ?')
+        args.append(owner)
+    if payee is not None:
+        where.append("(' ' || payees || ' ') LIKE ?")
+        args.append('% ' + payee + ' %')
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT block_hash, block_number, body FROM payment_records'
+            + (' WHERE ' + ' AND '.join(where) if where else '')
+            + ' ORDER BY block_number ASC, seq ASC', args,
+        ).fetchall()
+    out, canonical_of = [], {}
+    for block_hash, block_number, body in rows:
+        if block_hash not in canonical_of:
+            canonical_of[block_hash], _ = get_canonical_confirmation(block_hash, int(block_number))
+        if canonical_of[block_hash]:
+            out.append(_json.loads(body))
+    return out
 
 
 def _write_retractable_rows(state: Dict) -> None:

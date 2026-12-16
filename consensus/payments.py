@@ -321,6 +321,24 @@ class PaymentBook:
             "struck": sorted(self.struck),
         }
 
+    def due_at(self, inst: Instance) -> int:
+        """The block time from which the clock has something to do for this row; 0 = never."""
+        if inst.kind == "holding":
+            if inst.text_hash in self.struck:
+                return 1
+            end = inst.created + HOLDING_LIFE
+            return min(inst.wake, end) if inst.wake else end
+        return inst.wake
+
+    def storage_state(self) -> Dict[str, Any]:
+        """snapshot_state, and beside each order and holding the time the miner's
+        wake reads from storage (db.has_due_payments)."""
+        state = self.snapshot_state()
+        for kind, rows in (("orders", self.orders), ("holdings", self.holdings)):
+            for row in state[kind]:
+                row["due"] = self.due_at(rows[row["key"]])
+        return state
+
     @classmethod
     def restore(cls, state: Optional[Dict[str, Any]]) -> "PaymentBook":
         book = cls()
