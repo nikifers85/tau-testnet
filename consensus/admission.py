@@ -81,6 +81,10 @@ from consensus.governance import (
     validate_approval_slots_active,
     validate_shared_rule_limits,
     SharedRuleLimits,
+    PAYMENT_LIMIT_PATCH_KEYS,
+    validate_payment_limit,
+    validate_payment_rules_active,
+    validate_payment_strike,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +149,22 @@ def _streams_referenced(rule_text: str, tokens) -> List[str]:
 # writing one displaces the builtin for every sender. o8 stays open: it is the
 # user custom-fee lane.
 CONSENSUS_OWNED_OUTPUT_STREAMS = ("o0", "o1", "o2", "o3", "o4", "o6", "o7", "o9")
+
+
+PAYMENT_BAND_REASON = "payment_band"
+
+
+def payment_band_error(text: str) -> Optional[str]:
+    """Why a text is refused for naming a stream of the payment band."""
+    from consensus.payments import band_error
+    return band_error(text)
+
+
+def _tip_band_error(text: str, tip_view) -> Optional[str]:
+    """payment_band_error once the flag is set at the tip, else None."""
+    if getattr(tip_view, "payment_rules_active", False) is not True:
+        return None
+    return payment_band_error(text)
 
 
 def screen_reserved_rule_outputs(rule_text: str) -> Optional[str]:
@@ -294,7 +314,8 @@ def _sender_key_value(sender_pubkey: Optional[str]) -> Optional[int]:
 
 
 def screen_user_rule_text(
-    rule_text: str, eligibility_mode: str, slots_active: bool, sender_pubkey: Optional[str]
+    rule_text: str, eligibility_mode: str, slots_active: bool, sender_pubkey: Optional[str],
+    payment_rules_active: bool = False,
 ) -> Optional[UserRuleRejection]:
     """Screens for an accumulated op-0 rule, run by admission and by block apply.
 
@@ -316,6 +337,14 @@ def screen_user_rule_text(
     reserved_error = screen_reserved_rule_outputs(rule_text)
     if reserved_error:
         return UserRuleRejection(reserved_error, "reserved_output_stream", "TX_REJECTED")
+
+    # Once payment rules are active only the node names a stream of the band.
+    if payment_rules_active:
+        band_error = payment_band_error(rule_text)
+        if band_error:
+            return UserRuleRejection(
+                "user_tx " + band_error, PAYMENT_BAND_REASON, "TX_REJECTED"
+            )
 
     # A balance-reading fee rule is quoted against the current head but charged
     # against the parent block, so the sender pays a different fee than quoted.
@@ -523,7 +552,8 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
             return routing
 
         rejection = screen_user_rule_text(
-            rule_text, tip_view.eligibility_mode, slots_active, tx.get("sender_pubkey")
+            rule_text, tip_view.eligibility_mode, slots_active, tx.get("sender_pubkey"),
+            payment_rules_active=getattr(tip_view, "payment_rules_active", False) is True,
         )
         if rejection:
             return format_error(
@@ -713,6 +743,35 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
         err = validate_shared_rule_limits(patch["shared_rule_limits"])
         if err:
             return f"Unsupported shared_rule_limits inside host_contract_patch: {err}"
+    # Payment rules: the flag is one-way and refused here, loudly, when a text
+    # in force names the band (the activation height can only decline).  A
+    # strike and the three counts act on a book that exists.
+    if "payment_rules_active" in patch:
+        err = validate_payment_rules_active(patch["payment_rules_active"])
+        if err:
+            return f"payment_rules_active: {err}"
+        from consensus.payments import audit_payment_band
+        findings = audit_payment_band(_tip_effective_spec_texts())
+        if findings:
+            return (
+                "payment_rules_active cannot be activated on this chain: "
+                + "; ".join(findings)
+            )
+    payment_keys = [k for k in ("payment_strike", *PAYMENT_LIMIT_PATCH_KEYS) if k in patch]
+    if "payment_strike" in patch:
+        err = validate_payment_strike(patch["payment_strike"])
+        if err:
+            return f"payment_strike: {err}"
+    for patch_key, limit_name in PAYMENT_LIMIT_PATCH_KEYS.items():
+        if patch_key in patch:
+            err = validate_payment_limit(limit_name, patch[patch_key])
+            if err:
+                return f"{patch_key}: {err}"
+    if payment_keys and "payment_rules_active" not in patch and _tip_payment_book() is None:
+        return (
+            f"{payment_keys[0]}: payment rules are not active on this chain "
+            "(payment_rules_active)."
+        )
     return None
 
 
@@ -1012,7 +1071,7 @@ def validate_rule_offer_payload(tx: Dict, tip_view: TipAdmissionView) -> Admissi
     except RuleOfferShapeError as exc:
         return format_error(f"Offered rule has an unsupported shape: {exc}")
 
-    domain_error = _screen_clause_domains(body)
+    domain_error = _screen_clause_domains(body) or _tip_band_error(body, tip_view)
     if domain_error:
         return _admission_from_domain_error(domain_error)
 
@@ -1206,7 +1265,7 @@ def validate_rule_offer_decision_payload(
     except RuleOfferShapeError as exc:
         return format_error(f"Accepted rule has an unsupported shape: {exc}")
 
-    domain_error = _screen_clause_domains(body)
+    domain_error = _screen_clause_domains(body) or _tip_band_error(body, tip_view)
     if domain_error:
         return _admission_from_domain_error(domain_error)
 
@@ -1281,7 +1340,7 @@ def validate_o5_clause_routing(
             code="CLAUSE_SHAPE",
         )
 
-    domain_error = _screen_clause_domains(body)
+    domain_error = _screen_clause_domains(body) or _tip_band_error(body, tip_view)
     if domain_error:
         return _admission_from_domain_error(
             domain_error, prefix="o5 policy rule rejected: "
@@ -1532,11 +1591,14 @@ def validate_rule_change_request_payload(
         return _invalid_rule_change(shape_error)
 
     if request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-        domain_error = _screen_clause_domains(request.body)
+        domain_error = (_screen_clause_domains(request.body)
+                        or _tip_band_error(request.body, tip_view))
     elif tau_defs.is_authority_set_kind(request.kind):
-        domain_error = _screen_guard_domains(request.body)
+        domain_error = (_screen_guard_domains(request.body)
+                        or _tip_band_error(request.body, tip_view))
     elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
-        domain_error = _screen_clause_domains(clause_body_v1(request.rule_text))
+        domain_error = (_screen_clause_domains(clause_body_v1(request.rule_text))
+                        or _tip_band_error(request.rule_text, tip_view))
     else:
         domain_error = None
     if domain_error:

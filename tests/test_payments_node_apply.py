@@ -10,6 +10,7 @@ the files that run it for real are tests/test_payments_node_native.py.
 Skipped when the native tau module is not built.
 """
 import itertools
+import json
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -718,3 +719,153 @@ def test_the_book_survives_being_written_down_and_read_back():
     # a reader recomputes the head of what an address was paid from the records alone
     for payee, (count, head) in chain.book.paid_in.items():
         assert payments.payee_head(chain.records, payee) == (count, head)
+
+
+# --- what a vote does: a struck text, the counts of a block ------------------------
+def _strike(chain, *names):
+    chain.lm.apply_host_contract_patch({"payment_strike": [T[name] for name in names]})
+
+
+def test_a_vote_strikes_a_text_and_from_the_next_block_it_is_not_stepped():
+    chain = Chain(START)
+    chain.block(DEC1, [route_order(BOB, 0, CAROL), rent_order(ALICE, 0, DAVE),
+                       open_order(ALICE, 1, deadline=FEB1)])
+    chain.block(DEC1 + 60, [request_tx(ALICE, 2, payments.order_key(ALICE, 2), amount=3000, key=ERIN)])
+    assert chain.invalid() == {} and chain.book.held_total() == 3000
+    before = chain.lm.consensus_meta_hash()
+    _strike(chain, "ROUTE", "RENT", "TIMELOCK")
+    assert chain.lm.consensus_meta_hash() != before                 # a strike is state
+    _strike(chain, "ROUTE")                                         # and striking twice is striking once
+    assert sorted(chain.book.struck) == sorted(T[n] for n in ("ROUTE", "RENT", "TIMELOCK"))
+
+    # A set of a struck text, a request to it and a transfer to an account whose
+    # arrival order is under it have no effect.
+    set_tx = order_tx(CAROL, 0, 0, texts.ROUTE, s=(2000, 1, 0, FAR), k=(DAVE,), arrival=True)
+    ask_tx = request_tx(DAVE, 0, payments.order_key(ALICE, 1))
+    pay = pay_tx(ERIN, 0, (BOB, 100))
+    alice = chain.balance(ALICE)
+    chain.block(DEC1 + 120, [set_tx, ask_tx, pay])
+    assert chain.invalid() == {set_tx["tx_id"]: "payment_refused",
+                               ask_tx["tx_id"]: "payment_refused",
+                               pay["tx_id"]: "payment_step_refused"}
+    # What a holding under a struck text holds goes back to its source, on the
+    # clock of the same block, as at the end of a holding's life.
+    assert chain.outcomes() == ["struck"] and chain.book.holdings == {}
+    assert chain.balance(ALICE) == alice + 3000
+    assert chain.supply() == sum(START.values())
+
+    # A wake of a struck text is dropped when it comes: nothing is paid.
+    dave = chain.balance(DAVE)
+    chain.block(JAN1)
+    assert chain.outcomes() == ["struck"] and chain.balance(DAVE) == dave
+    assert chain.book.orders[payments.order_key(ALICE, 1)].wake == 0
+    chain.block(FEB1)
+    assert chain.outcomes() == []
+
+    # The owner of an order under a struck text cancels it and is paid again.
+    chain.block(FEB1 + 60, [cancel_tx(BOB, 1, 0), pay_tx(ERIN, 0, (BOB, 100))])
+    assert chain.invalid() == {} and chain.records[-1]["outcome"] == "struck"
+    assert chain.book.arrival_order(BOB) is None
+
+
+def test_a_strike_and_the_counts_are_screened_at_admission_and_decline_before_the_flag():
+    from consensus import admission
+    lm = ConsensusLifecycleManager(active_validators=[bytes.fromhex(PROPOSER)])
+    lm.apply_host_contract_patch({"payment_strike": [T["RENT"]], "payment_hot_parts": 64})
+    assert lm.payments.is_empty() and lm.payment_rules_active is False
+    for bad in ({"payment_strike": []}, {"payment_strike": ["zz"]}, {"payment_strike": T["RENT"]},
+                {"payment_strike": [T["RENT"], T["RENT"]]}, {"payment_steps_per_block": 0},
+                {"payment_steps_per_block": True}, {"payment_cold_steps_per_block": "1"},
+                {"payment_hot_parts": 16}, {"payment_rules_active": False}):
+        with pytest.raises(ValueError):
+            lm.apply_host_contract_patch(dict(bad))
+        with patch("consensus.admission._tip_payment_book", return_value=payments.PaymentBook()), \
+             patch("consensus.admission._tip_effective_spec_texts", return_value=[]):
+            assert admission._check_host_contract_patch(dict(bad), [bytes.fromhex(PROPOSER)])
+    good = {"payment_strike": [T["RENT"]], "payment_steps_per_block": 8}
+    with patch("consensus.admission._tip_payment_book", return_value=None):
+        assert "not active" in admission._check_host_contract_patch(dict(good), [bytes.fromhex(PROPOSER)])
+    with patch("consensus.admission._tip_payment_book", return_value=payments.PaymentBook()):
+        assert admission._check_host_contract_patch(dict(good), [bytes.fromhex(PROPOSER)]) is None
+    with patch("consensus.admission._tip_effective_spec_texts",
+               return_value=[("application_rules", "always (o1[t] = i401[t]).")]):
+        refusal = admission._check_host_contract_patch({"payment_rules_active": True},
+                                                       [bytes.fromhex(PROPOSER)])
+    assert "i401" in refusal
+
+
+def test_a_vote_changes_the_counts_of_a_block_and_they_are_state():
+    chain = Chain(START)
+    chain.block(DEC1, [rent_order(ALICE, 0, DAVE)])
+    key = payments.order_key(ALICE, 1)
+    before = chain.lm.consensus_meta_hash()
+    chain.lm.apply_host_contract_patch({"payment_steps_per_block": 2, "payment_hot_parts": 64})
+    assert chain.book.limit("steps_per_block") == 2 and chain.book.limit("hot_parts") == 64
+    assert chain.lm.consensus_meta_hash() != before
+    asks = [request_tx(who, 0, key) for who in (BOB, CAROL, DAVE)]
+    chain.block(DEC1 + 60, asks)
+    assert chain.invalid() == {asks[2]["tx_id"]: "payment_block_budget"}
+    again = payments.PaymentBook.restore(json.loads(json.dumps(chain.book.snapshot_state())))
+    assert again.limits == {"steps_per_block": 2, "hot_parts": 64} and again.root() == chain.book.root()
+    chain.lm.apply_host_contract_patch({"payment_steps_per_block": 16, "payment_hot_parts": 512})
+    assert chain.book.limits == {}                                  # the default is not a row
+    chain.block(DEC1 + 120, [request_tx(DAVE, 0, key)])
+    assert chain.invalid() == {}
+
+
+def test_a_holding_ends_after_366_days_and_what_it_holds_goes_back_to_its_source():
+    chain = Chain(START)
+    late = DEC1 + 800 * DAY                                         # its own deadline is later than its life
+    chain.block(DEC1, [open_order(ALICE, 0, deadline=late)])
+    chain.block(DEC1 + 60, [request_tx(ALICE, 1, payments.order_key(ALICE, 2), amount=3000, key=BOB)])
+    (holding,) = chain.book.holdings.values()
+    end = holding.created + payments.HOLDING_LIFE
+    assert holding.wake == late and chain.book.due_at(holding) == end
+    alice = chain.balance(ALICE)
+    chain.block(end - 1)
+    assert chain.outcomes() == [] and chain.book.held_total() == 3000
+    chain.block(end)                                                # an empty block, 366 days on
+    assert chain.outcomes() == ["expired"] and chain.book.holdings == {}
+    assert chain.balance(ALICE) == alice + 3000                     # whole: the end takes no fee
+    assert chain.records[-1]["actions"] == [
+        {"amount": 3000, "to": ALICE, "under": "", "holding": ""}]
+    assert chain.supply() == sum(START.values())
+
+
+# --- the band in main's own rule texts -----------------------------------------------
+def test_once_the_flag_is_set_no_rule_text_clause_or_guard_names_the_band():
+    from consensus import admission
+    from consensus.engine import _clause_domain_rejection
+
+    assert payments.band_names("o1[t] = i401[t] && o452[t] = i40[t] + i399[t] + o500[t]") == ["i401", "o452"]
+    rule = "always ( o420[t]:bv[24] = i1[t]:bv[24] )."
+    plain = admission.screen_user_rule_text(rule, "", False, ALICE)
+    assert plain is None or plain.reason != "payment_band"
+    refused = admission.screen_user_rule_text(rule, "", False, ALICE, payment_rules_active=True)
+    assert refused.reason == "payment_band" and "o420" in refused.error
+    kept = admission.screen_user_rule_text(
+        "always ( o20[t]:bv[24] = i1[t]:bv[24] ).", "", False, ALICE, payment_rules_active=True)
+    assert kept is None or kept.reason != "payment_band"
+
+    clause = "o5[t]:bv[24] = i418[t]:bv[24]"
+    off = _clause_domain_rejection(clause)
+    assert off is None or off[1] != "payment_band"
+    assert _clause_domain_rejection(clause, payment_rules_active=True)[1] == "payment_band"
+    assert _clause_domain_rejection(clause, guard=True, payment_rules_active=True)[1] == "payment_band"
+    assert _clause_domain_rejection("o5[t]:bv[24] = i1[t]:bv[24]", payment_rules_active=True) is None
+
+    class Tip:
+        payment_rules_active = True
+    assert "i418" in admission._tip_band_error(clause, Tip())
+    Tip.payment_rules_active = False
+    assert admission._tip_band_error(clause, Tip()) is None
+
+    # and in a block: a rule transaction that names the band has no effect
+    def rule_tx(seq):
+        tx = _base(ALICE, seq, "user_tx", 1000)
+        tx["operations"] = {"0": rule}
+        return bls_keys.sign_payload(tx, SK["alice"])
+    on = Chain(START)
+    tx = rule_tx(0)
+    on.block(DEC1, [tx])
+    assert on.invalid() == {tx["tx_id"]: "payment_band"} and on.bal == START

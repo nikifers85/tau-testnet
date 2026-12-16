@@ -296,8 +296,14 @@ RULE_FRAGMENT_REASON = "rule_fragment"
 RULE_CHANGE_NEEDS_APPROVAL_REASON = "rule_change_needs_approval"
 
 
-def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tuple[str, str]]:
+def _clause_domain_rejection(body: str, *, guard: bool = False,
+                             payment_rules_active: bool = False) -> Optional[Tuple[str, str]]:
     """(error, receipt reason) when admission would refuse this clause body."""
+    if payment_rules_active:
+        # Once the flag is set only the node names a stream of the payment band.
+        band_error = payment_rules.band_error(body)
+        if band_error:
+            return band_error, "payment_band"
     # Lazy: consensus.admission imports chain_state, which imports this module.
     from consensus.admission import (
         _screen_clause_domains,
@@ -370,7 +376,9 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
     key = (sender, stream)
 
     def _screen_and_build(body, *, guard=False):
-        rejection = _clause_domain_rejection(body, guard=guard)
+        rejection = _clause_domain_rejection(
+            body, guard=guard,
+            payment_rules_active=getattr(lm, "payment_rules_active", False) is True)
         if rejection:
             return rejection[0]
         builds, build_error = sender_policy.clause_builds(
@@ -1917,7 +1925,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 # Same screen admission runs, so the two paths reject the same
                 # clause bodies.
-                rejection = _clause_domain_rejection(body)
+                rejection = _clause_domain_rejection(
+                    body, payment_rules_active=payment_rules_on)
                 if rejection:
                     domain_error, reason = rejection
                     _did_not_land(f"o5 clause ignored ({domain_error})", reason=reason)
@@ -2335,7 +2344,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             next_height=block_height if block_height is not None else 0,
                         )
                         rejection = (
-                            _clause_domain_rejection(clause_body_v1(offer.rule_text))
+                            _clause_domain_rejection(
+                                clause_body_v1(offer.rule_text),
+                                payment_rules_active=payment_rules_on)
                             if ok else None
                         )
                         if not ok:
@@ -2371,7 +2382,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             clause_body_v1(decision.rule_text) if ok and accept else None
                         )
                         rejection = (
-                            _clause_domain_rejection(accepted_body)
+                            _clause_domain_rejection(
+                                accepted_body, payment_rules_active=payment_rules_on)
                             if accepted_body is not None else None
                         )
                         if accepted_body is not None and not rejection:
@@ -2461,16 +2473,20 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         if not ok:
                             problem = (reason, "rule_change_request_invalid")
                         elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-                            rejection = _clause_domain_rejection(request.body)
+                            rejection = _clause_domain_rejection(
+                                request.body, payment_rules_active=payment_rules_on)
                             if rejection:
                                 problem = rejection
                         elif tau_defs.is_authority_set_kind(request.kind):
-                            rejection = _clause_domain_rejection(request.body, guard=True)
+                            rejection = _clause_domain_rejection(
+                                request.body, guard=True,
+                                payment_rules_active=payment_rules_on)
                             if rejection:
                                 problem = rejection
                         elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             rejection = _clause_domain_rejection(
-                                clause_body_v1(request.rule_text))
+                                clause_body_v1(request.rule_text),
+                                payment_rules_active=payment_rules_on)
                             if rejection:
                                 problem = rejection
                     if request is not None and problem is None:
@@ -3038,6 +3054,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
                             approval_slots_on,
                             sender,
+                            payment_rules_active=payment_rules_on,
                         )
                         if rejection and not hard_reject:
                             accepted_in_block = False

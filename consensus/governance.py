@@ -9,6 +9,8 @@ from consensus.serialization import compute_update_id
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
 from consensus.payments import PaymentBook, audit_payment_band
+from consensus.payments import validate_limit as validate_payment_limit
+from consensus.payments import validate_strike as validate_payment_strike
 
 logger = logging.getLogger(__name__)
 from consensus.approvals import (
@@ -97,7 +99,18 @@ HOST_CONTRACT_PATCH_KEYS = frozenset({
     "shared_rule_limits",
     "approval_slots_active",
     "payment_rules_active",
+    "payment_strike",
+    "payment_steps_per_block",
+    "payment_cold_steps_per_block",
+    "payment_hot_parts",
 })
+
+# host_contract_patch key -> the count of the payment book it sets.
+PAYMENT_LIMIT_PATCH_KEYS = {
+    "payment_steps_per_block": "steps_per_block",
+    "payment_cold_steps_per_block": "cold_steps_per_block",
+    "payment_hot_parts": "hot_parts",
+}
 
 
 def validate_payment_rules_active(value: Any) -> Optional[str]:
@@ -778,6 +791,32 @@ class ConsensusLifecycleManager:
                 )
             else:
                 self.activate_payment_rules()
+        if "payment_strike" in patch:
+            # The remedy when a text turns out dear to build or to step: from
+            # the next block it is not stepped.  Malformed is invalid, as for
+            # the other keys; before the flag is set there is nothing to
+            # strike, and the patch declines instead of stopping the chain.
+            err = validate_payment_strike(patch["payment_strike"])
+            if err:
+                raise ValueError(f"payment_strike: {err}")
+            if self.payment_rules_active:
+                for text_hash in patch["payment_strike"]:
+                    self.payments.strike(text_hash)
+            else:
+                logger.error("payment_strike ignored: payment rules are not active")
+        for patch_key, limit_name in (
+            ("payment_steps_per_block", "steps_per_block"),
+            ("payment_cold_steps_per_block", "cold_steps_per_block"),
+            ("payment_hot_parts", "hot_parts"),
+        ):
+            if patch_key in patch:
+                err = validate_payment_limit(limit_name, patch[patch_key])
+                if err:
+                    raise ValueError(f"{patch_key}: {err}")
+                if self.payment_rules_active:
+                    self.payments.set_limit(limit_name, patch[patch_key])
+                else:
+                    logger.error("%s ignored: payment rules are not active", patch_key)
         self.recompute_approval_threshold()
 
     def activate_payment_rules(self) -> None:
