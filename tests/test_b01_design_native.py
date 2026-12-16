@@ -40,6 +40,7 @@ PROPOSER = 0xFEE
 DEC1, JAN1, WEEK, DAY = ts(2026, 12, 1), ts(2027, 1, 1), 7 * 86400, 86400
 FOREVER = 1 << 62
 T = {name: form.text_id(text) for name, text in texts.ALL.items()}
+T_HASH = {name: form.screen(text).text_hash for name, text in texts.ALL.items()}
 
 
 @pytest.fixture(scope="module")
@@ -736,6 +737,26 @@ def test_the_hot_list_is_state_and_keeps_the_texts_stepped_last(ev, monkeypatch)
     # Cold and hot are read from the book, not from what a node happens to have
     # built: a second node, whose worker has every part built, counts the same.
     assert run() == (seen, root, outcomes)
+
+
+@native
+def test_a_struck_text_is_not_stepped_and_what_it_holds_goes_back(ev):
+    """The remedy if a part is ever found dearer than the search: a vote strikes
+    the text.  Nothing of it is stepped again and nothing stays held under it."""
+    m = machine(ev, {ALICE: 100, BOB: 10, CAROL: 2000, DAVE: 100})
+    _alice_splits(m)
+    m.apply_block(DEC1 + 5, [pay(CAROL, ALICE, 1000)])            # 300 held for Bob under ALLOWANCE
+    (hid,) = m.holdings
+    m.strike(T_HASH["ALLOWANCE"])
+    carol, steps = m.balances[CAROL], ev.calls
+    (rec,) = m.apply_block(DEC1 + 6, [ask(BOB, hid, 50)])
+    assert m.outcomes == [("refused", "STRUCK")] and m.balances[BOB] == 10       # no step, no fee
+    assert rec["outcome"] == "struck" and not m.holdings and m.balances[CAROL] == carol + 300
+    m.apply_block(DEC1 + 7, [order(DAVE, 0, texts.ALLOWANCE)])
+    assert m.outcomes == [("refused", "STRUCK")]
+    m.strike(T_HASH["SPLIT"])                                      # an arrival order under a struck text: closed, not open
+    m.apply_block(DEC1 + 8, [pay(CAROL, ALICE, 100)])
+    assert m.outcomes == [("refused", "STRUCK")] and ev.calls == steps and m.supply() == 2210
 
 
 @native
