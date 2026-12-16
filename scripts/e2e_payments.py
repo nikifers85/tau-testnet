@@ -71,8 +71,23 @@ BASE_FEE = 10
 FUNDS = 1_000_000
 ACTORS = ("miner", "owner", "payee", "third", "ward", "tenant", "landlord",
           "tenant2", "landlord2")
-SKIP_IN_TREE = {".git", "data", "data_local", "logs", ".local", "__pycache__", ".venv",
-                "node_modules", ".pytest_cache", "build", "dist"}
+# Top-level names a node tree does not take from this one.
+SKIP_IN_TREE = {".git", "data", "data_local", "logs", ".local", "__pycache__", ".venv", "venv",
+                "node_modules", ".pytest_cache"}
+
+
+# What main's standalone image sets for its one node; a harness node takes
+# none of it, so two nodes never share a data directory or a key file.
+IMAGE_ONLY_ENV = ("TAU_DATA_DIR", "TAU_PROGRAM_FILE", "TAU_MINER_PRIVKEY_PATH",
+                  "TAU_MINER_PUBKEY_PATH", "TAU_HOST")
+
+
+class Node(base.Node):
+    def env(self):
+        env = super().env()
+        for name in IMAGE_ONLY_ENV:
+            env.pop(name, None)
+        return env
 
 
 # --------------------------------------------------------------------------- #
@@ -127,7 +142,7 @@ def export_tree(tree, overlay):
         src, dst = os.path.join(REPO, name), os.path.join(tree, name)
         if os.path.isdir(src):
             shutil.copytree(src, dst, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns(*SKIP_IN_TREE))
+                            ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
         else:
             shutil.copy2(src, dst)
 
@@ -135,6 +150,12 @@ def export_tree(tree, overlay):
 def provision(root, overlay=False):
     root = os.path.abspath(root)
     os.makedirs(root, exist_ok=True)
+    # tau_native looks for the engine in a tau-lang checkout beside the tree.
+    # The node trees live under `root`, so the one beside this tree is linked there.
+    sibling = os.path.join(os.path.dirname(REPO), "tau-lang")
+    link = os.path.join(root, "tau-lang")
+    if os.path.isdir(sibling) and not os.path.lexists(link):
+        os.symlink(sibling, link)
     keys = make_keys()
     json.dump(keys, open(os.path.join(root, "keys.json"), "w"), indent=2)
     for node in ("node1", "node2"):
@@ -493,10 +514,10 @@ def run(root, log_dir, deadline_s):
     root = os.path.abspath(root)
     base.DEADLINE[0] = time.time() + deadline_s
     keys = json.load(open(os.path.join(root, "keys.json")))
-    node1 = base.Node("node1", root, keys, os.path.join(log_dir, "payments-e2e-node1.log"),
-                      mining=False)
-    node2 = base.Node("node2", root, keys, os.path.join(log_dir, "payments-e2e-node2.log"),
-                      mining=False)
+    node1 = Node("node1", root, keys, os.path.join(log_dir, "payments-e2e-node1.log"),
+                 mining=False)
+    node2 = Node("node2", root, keys, os.path.join(log_dir, "payments-e2e-node2.log"),
+                 mining=False)
     assert_isolated(root, node1.paths() + node2.paths())
     for node in (node1, node2):
         if os.path.exists(node.db_path):
