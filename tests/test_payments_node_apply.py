@@ -36,6 +36,9 @@ def _native_available():
 
 pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau module not built")
 
+# Every root a test reads is also summed over all rows of the book.
+payments.PaymentBook.VERIFY_ROOT = True
+
 NETWORK = "5e" * 32
 FAR = 9_999_999_999
 DAY = 86400

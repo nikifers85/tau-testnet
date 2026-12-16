@@ -55,6 +55,7 @@ import hashlib, json, logging, os, subprocess, sys, time
 os.environ["TAU_ENV"] = "test"
 os.environ["TAU_FORCE_TEST"] = "0"
 os.environ["TAU_HASH_TRACE"] = "1"
+os.environ["TAU_PAYMENT_VERIFY_ROOT"] = "1"    # every root is also summed over all rows
 
 _handler = logging.StreamHandler(sys.stdout)
 _handler.setFormatter(logging.Formatter("LOG %(name)s %(levelname)s %(message)s"))
@@ -193,7 +194,10 @@ def snap(label):
             "records": [[r["height"], r["instance"], r["trigger"], r["outcome"], r["fee"],
                          [[a["amount"], a["to"], a["holding"] != ""] for a in r["actions"]]]
                         for r in db.get_canonical_payment_records()],
-            "disk": payments.PaymentBook.restore(db.load_payment_state()[1]).root().hex()}
+            "disk": payments.PaymentBook.restore(db.load_payment_state()[1]).root().hex(),
+            "writes": dict(db.payment_write_stats), "rows": len(b.rows()),
+            "table_is_the_book": sorted(db._db_conn.execute(
+                "SELECT kind, key, body, due FROM payment_book_v2").fetchall()) == sorted(b.rows())}
 
 # Genesis carries no consensus proof and the in-process rebuild verifies it
 # anyway; everything after block 0 keeps its real header verification.
@@ -433,6 +437,20 @@ def test_a_block_takes_sixteen_asks_and_the_pool_keeps_the_seventeenth(run):
 def test_the_book_on_disk_is_the_book_in_memory_after_every_block(run):
     for snapshot in run["snaps"]:
         assert snapshot["disk"] == snapshot["root"], snapshot["label"]
+
+
+def test_a_commit_writes_the_rows_its_block_changed(run):
+    """The node mined these blocks itself: each was applied on the book in
+    memory, so after the first write of the table every commit wrote only the
+    rows its block changed, under the token main's clause registry uses."""
+    snaps = run["snaps"]
+    assert all(snapshot["table_is_the_book"] for snapshot in snaps)
+    first, last = snaps[0]["writes"], snaps[-1]["writes"]
+    assert last["full"] == first["full"], (first, last)
+    commits = last["delta"] - first["delta"]
+    assert commits >= 8, (first, last)
+    # a block touched a few rows of a book that held more
+    assert (last["rows"] - first["rows"]) / commits < max(s["rows"] for s in snaps), (first, last)
 
 
 def test_replay_reproduces_every_block(run):

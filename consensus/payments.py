@@ -18,12 +18,22 @@ from __future__ import annotations
 import calendar
 import hashlib
 import json
+import os
 import re
+import secrets
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from consensus.serialization import (
+    CLAUSE_LANE_MASK,
+    CLAUSE_STATE_BYTES,
+    clause_root_from_state,
+    clause_state_add,
+    clause_state_remove,
+    encode_string,
+)
 from errors import TauCommunicationError
 from payments_ref import band, form
 
@@ -307,6 +317,55 @@ class Instance:
     total_paid: int = 0
 
 
+# --- the root and the stored rows: main's construction for its clause registry --------
+DOMAIN_PAYMENT_ROW_V1 = b"tau.payment.row.v1"
+ROW_KINDS = ("text", "order", "holding", "arrival", "paid_in", "hot", "struck", "limit")
+UNSAVED_CAP = 4096
+
+
+def row_vector(kind: str, key: str, body: str) -> int:
+    """A row of the book as main's multiset hash takes an entry: 1024 lanes of
+    16 bits (consensus.serialization, clause_entry_vector), under a domain of
+    its own."""
+    from blake3 import blake3
+    digest = blake3(
+        DOMAIN_PAYMENT_ROW_V1 + encode_string(kind) + encode_string(key) + encode_string(body)
+    ).digest(length=CLAUSE_STATE_BYTES)
+    return int.from_bytes(digest, "little") & CLAUSE_LANE_MASK
+
+
+def _row_json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+class BookPlan:
+    """What a block commit writes for the payment book, after main's ClausePlan:
+    the rows that changed since the table was last written, when the table
+    still holds what this book descends from (the token says so); else every row."""
+
+    def __init__(self, book: "PaymentBook") -> None:
+        book._settle()
+        self.token: Optional[str] = book._token
+        self.new_token: str = secrets.token_hex(8)
+        self.changes: Optional[List[tuple]] = None
+        if book._token is not None and book._unsaved is not None:
+            self.changes = [(kind, key, book._summed.get((kind, key)), book._due_of(kind, key))
+                            for kind, key in sorted(book._unsaved)]
+        self._origin = book
+        self._version = book._version
+
+    def full_rows(self) -> List[tuple]:
+        book = self._origin
+        if book._version != self._version:
+            raise RuntimeError("the payment book moved before its rows were written")
+        return [(kind, key, body, book._due_of(kind, key))
+                for (kind, key), body in sorted(book._summed.items())]
+
+    def confirm(self) -> None:
+        """Call once the transaction carrying this plan has committed."""
+        self._origin._confirm(self)
+
+
 class BlockBudget:
     """The step counters of one block.  They are not state: a step that ran and
     was refused stays counted, so they live outside the per-transaction fork."""
@@ -352,7 +411,22 @@ class StepContext:
 
 
 class PaymentBook:
+    # Tests and the end-to-end harness set this: every root is then also summed
+    # over all rows, so a row changed without being marked cannot pass.
+    VERIFY_ROOT = os.environ.get("TAU_PAYMENT_VERIFY_ROOT") == "1"
+
     def __init__(self):
+        # The root is a count and a lane sum of row vectors.  `_summed` is each
+        # row as the sum holds it; `_dirty` the rows touched since; `_unsaved`
+        # the rows touched since the table was written under `_token` (None:
+        # not known, write every row).
+        self._summed: Dict[Tuple[str, str], str] = {}
+        self._lanes = 0
+        self._dirty: set = set()
+        self._unsaved: Optional[set] = None
+        self._token: Optional[str] = None
+        self._version = 0
+        self.heat: Dict[str, int] = {}                     # hot text -> the stamp of its last step
         self.texts: Dict[str, str] = {}
         self.orders: Dict[str, Instance] = {}
         self.holdings: Dict[str, Instance] = {}
@@ -380,6 +454,7 @@ class PaymentBook:
             self.limits.pop(name, None)
         else:
             self.limits[name] = int(value)
+        self._touch("limit", name)
 
     def snapshot_state(self) -> Dict[str, Any]:
         state = {
@@ -388,7 +463,7 @@ class PaymentBook:
             "holdings": [asdict(self.holdings[k]) for k in sorted(self.holdings)],
             "arrival": dict(sorted(self.arrival.items())),
             "paid_in": {k: list(v) for k, v in sorted(self.paid_in.items())},
-            "hot": list(self.hot),
+            "hot": [[text_hash, self.heat[text_hash]] for text_hash in self.hot],
             "struck": sorted(self.struck),
         }
         if self.limits:
@@ -404,14 +479,89 @@ class PaymentBook:
             return min(inst.wake, end) if inst.wake else end
         return inst.wake
 
-    def storage_state(self) -> Dict[str, Any]:
-        """snapshot_state, and beside each order and holding the time the miner's
-        wake reads from storage (db.has_due_payments)."""
-        state = self.snapshot_state()
-        for kind, rows in (("orders", self.orders), ("holdings", self.holdings)):
-            for row in state[kind]:
-                row["due"] = self.due_at(rows[row["key"]])
-        return state
+    # -- rows: what the root sums and the table stores ---------------------------------
+    def _touch(self, kind: str, key: str) -> None:
+        self._dirty.add((kind, key))
+        if self._unsaved is not None:
+            self._unsaved.add((kind, key))
+            if len(self._unsaved) > UNSAVED_CAP:
+                self._unsaved = None
+
+    def _row(self, kind: str, key: str) -> Optional[str]:
+        """The body of a row as the book has it now; None when there is none."""
+        if kind == "text":
+            return self.texts.get(key)
+        if kind == "order":
+            inst = self.orders.get(key)
+            return _row_json(asdict(inst)) if inst is not None else None
+        if kind == "holding":
+            inst = self.holdings.get(key)
+            return _row_json(asdict(inst)) if inst is not None else None
+        if kind == "arrival":
+            return self.arrival.get(key)
+        if kind == "paid_in":
+            value = self.paid_in.get(key)
+            return _row_json(list(value)) if value is not None else None
+        if kind == "hot":
+            return str(self.heat[key]) if key in self.heat else None
+        if kind == "struck":
+            return "" if key in self.struck else None
+        if kind == "limit":
+            return str(self.limits[key]) if key in self.limits else None
+        raise KeyError(kind)
+
+    def _row_keys(self):
+        for kind, keys in (("text", self.texts), ("order", self.orders),
+                           ("holding", self.holdings), ("arrival", self.arrival),
+                           ("paid_in", self.paid_in), ("hot", self.heat),
+                           ("struck", self.struck), ("limit", self.limits)):
+            for key in keys:
+                yield kind, key
+
+    def _due_of(self, kind: str, key: str) -> int:
+        """The storage column the miner's wake reads (db.has_due_payments)."""
+        if kind == "order" and key in self.orders:
+            return self.due_at(self.orders[key])
+        if kind == "holding" and key in self.holdings:
+            return self.due_at(self.holdings[key])
+        return 0
+
+    def _settle(self) -> None:
+        """Bring the lane sum up to the rows touched since it was last read."""
+        for kind, key in self._dirty:
+            body = self._row(kind, key)
+            old = self._summed.get((kind, key))
+            if old == body:
+                continue
+            if old is not None:
+                self._lanes = clause_state_remove(self._lanes, row_vector(kind, key, old))
+                del self._summed[(kind, key)]
+            if body is not None:
+                self._lanes = clause_state_add(self._lanes, row_vector(kind, key, body))
+                self._summed[(kind, key)] = body
+            self._version += 1
+        self._dirty.clear()
+
+    def rows(self) -> List[tuple]:
+        """Every row (kind, key, body, due), as a full write of the table stores them."""
+        self._settle()
+        return [(kind, key, body, self._due_of(kind, key))
+                for (kind, key), body in sorted(self._summed.items())]
+
+    def storage_plan(self) -> BookPlan:
+        return BookPlan(self)
+
+    def adopt_stored_token(self, token: Optional[str]) -> None:
+        """Pair a book rebuilt from the stored rows with the table's token."""
+        self._settle()
+        self._token = token
+        self._unsaved = set() if token is not None else None
+
+    def _confirm(self, plan: BookPlan) -> None:
+        if self._version != plan._version or self._token != plan.token:
+            return
+        self._token = plan.new_token
+        self._unsaved = set()
 
     @classmethod
     def restore(cls, state: Optional[Dict[str, Any]]) -> "PaymentBook":
@@ -431,7 +581,11 @@ class PaymentBook:
                 book.holdings[inst.key] = inst
             book.arrival = {str(k): str(v) for k, v in state.get("arrival", {}).items()}
             book.paid_in = {str(k): [int(v[0]), str(v[1])] for k, v in state.get("paid_in", {}).items()}
-            book.hot = [str(h) for h in state.get("hot", [])]
+            for text_hash, stamp in state.get("hot", []):
+                book.heat[str(text_hash)] = int(stamp)
+            book.hot = sorted(book.heat, key=lambda text_hash: -book.heat[text_hash])
+            if len(set(book.heat.values())) != len(book.heat) or not set(book.heat) <= set(book.texts):
+                raise ValueError("a hot text is unknown or two share a stamp")
             book.struck = [str(h) for h in state.get("struck", [])]
             for name, value in (state.get("limits") or {}).items():
                 if name not in DEFAULT_LIMITS:
@@ -439,16 +593,24 @@ class PaymentBook:
                 book.set_limit(name, int(value))
         except (TypeError, KeyError, IndexError, form.NotAPaymentRule) as exc:
             raise ValueError(f"corrupt payment book state: {exc}") from exc
+        book._dirty = set(book._row_keys())
+        book._settle()
         return book
 
     def root(self) -> bytes:
-        """One hash over the whole book.  (The design's root is a count and a
-        lane sum of row hashes; the slice hashes the rows it holds.)"""
-        from blake3 import blake3
-        return blake3(
-            b"tau:payment_book:slice:v1\x00"
-            + json.dumps(self.snapshot_state(), sort_keys=True, separators=(",", ":")).encode()
-        ).digest()
+        """The count of the rows and the lane sum of their vectors, bound by
+        main's clause_root_from_state.  A block changes the sum by the rows it
+        touched; the root does not pass over the others."""
+        self._settle()
+        root = clause_root_from_state(len(self._summed), self._lanes)
+        if PaymentBook.VERIFY_ROOT:
+            lanes, count = 0, 0
+            for kind, key in self._row_keys():
+                lanes = clause_state_add(lanes, row_vector(kind, key, self._row(kind, key)))
+                count += 1
+            if root != clause_root_from_state(count, lanes):
+                raise AssertionError("payment book: a changed row was not marked")
+        return root
 
     def held_total(self) -> int:
         return sum(h.balance for h in self.holdings.values())
@@ -474,6 +636,10 @@ class PaymentBook:
         host_contract_patch (payment_strike) and main's activation calls this."""
         if text_hash not in self.struck:
             self.struck.append(text_hash)
+            self._touch("struck", text_hash)
+            for inst in list(self.orders.values()) + list(self.holdings.values()):
+                if inst.text_hash == text_hash:
+                    self._touch(inst.kind, inst.key)     # its due time in storage changes
 
     def parts_of(self, text_hash: str) -> int:
         return len(form.screen(self.texts[text_hash]).parts)
@@ -510,12 +676,15 @@ class PaymentBook:
         rules, new_bytes = self.check_order_set(req, now)
         for rule in rules:
             self.texts[rule.text_hash] = rule.text
+            self._touch("text", rule.text_hash)
         key = order_key(req.owner, req.slot)
         self.orders[key] = Instance(
             "order", key, req.owner, rules[0].text_hash, list(req.registers), req.wake,
             int(now), arrival=req.arrival, fee_limit=req.clock_fee_limit)
+        self._touch("order", key)
         if req.arrival:
             self.arrival[req.owner] = key
+            self._touch("arrival", req.owner)
         return (new_bytes + 1023) // 1024
 
     def check_order_cancel(self, req: OrderCancel) -> None:
@@ -535,7 +704,9 @@ class PaymentBook:
             raise PaymentRefused("NO_ORDER")
         if self.arrival.get(req.owner) == key:
             del self.arrival[req.owner]
+            self._touch("arrival", req.owner)
         del self.orders[key]
+        self._touch("order", key)
         self._drop_unused_texts()
 
     def _drop_unused_texts(self) -> None:
@@ -547,6 +718,10 @@ class PaymentBook:
         for text_hash in list(self.texts):
             if text_hash not in used:
                 del self.texts[text_hash]
+                self._touch("text", text_hash)
+                if text_hash in self.heat:
+                    del self.heat[text_hash]
+                    self._touch("hot", text_hash)
         self.hot = [text_hash for text_hash in self.hot if text_hash in self.texts]
 
     # -- the steps a transaction starts --------------------------------------------------
@@ -664,6 +839,7 @@ class PaymentBook:
             [{"amount": amount, "to": inst.source, "under": "", "holding": ""}],
             outcome, fee=0, event=event)
         del self.holdings[inst.key]
+        self._touch("holding", inst.key)
         self._drop_unused_texts()
         return record
 
@@ -672,15 +848,21 @@ class PaymentBook:
     def _heat(self, ctx: StepContext, text_hash: str) -> None:
         """The text goes to the front of the hot list.  A text that was not on it
         is cold: the node builds every part of it now."""
+        stamp = self.heat[self.hot[0]] + 1 if self.hot else 1
         if text_hash in self.hot:
             self.hot.remove(text_hash)
         else:
             ctx.evaluator.build_text(self.texts[text_hash])
         self.hot.insert(0, text_hash)
+        self.heat[text_hash] = stamp               # one row moves; the others keep their stamps
+        self._touch("hot", text_hash)
         parts = 0
         for index, hot_hash in enumerate(self.hot):       # the oldest leave once the list is full
             parts += self.parts_of(hot_hash)
             if parts > self.limit("hot_parts"):
+                for gone in self.hot[index:]:
+                    del self.heat[gone]
+                    self._touch("hot", gone)
                 del self.hot[index:]
                 break
 
@@ -744,6 +926,7 @@ class PaymentBook:
                     [outs.get(440 + n, 0) for n in range(band.REGISTERS)],
                     outs.get(band.NEW_WAKE_OUT, 0), ctx.now,
                     source=source, beneficiary=a["to"], balance=a["amount"])
+                self._touch("holding", hid)
                 a["holding"] = hid
             else:
                 ctx.write_bal(a["to"], ctx.read_bal(a["to"]) + a["amount"])
@@ -761,6 +944,7 @@ class PaymentBook:
                               "paid" if actions else "nothing", fee=fee, event=event)
         if inst.kind == "holding" and inst.balance == 0:
             del self.holdings[inst.key]
+            self._touch("holding", inst.key)
             self._drop_unused_texts()
         return record
 
@@ -771,6 +955,7 @@ class PaymentBook:
                   "fee": fee, "outcome": outcome, "registers": list(inst.registers),
                   "wake": inst.wake, "time": ctx.now, "step": inst.steps}
         record["hash"] = _h(record)
+        self._touch(inst.kind, inst.key)           # every step leaves its instance row changed
         inst.steps += 1
         inst.head = _h(inst.head, record["hash"])
         if actions and outcome == "paid":
@@ -780,6 +965,7 @@ class PaymentBook:
         for index, a in enumerate(actions):
             count, head = self.paid_in.get(a["to"], [0, ZERO_HEAD])
             self.paid_in[a["to"]] = [count + 1, _h(head, record["hash"], index)]
+            self._touch("paid_in", a["to"])
         return record
 
 

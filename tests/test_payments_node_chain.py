@@ -39,6 +39,9 @@ def _native_available():
 
 pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau module not built")
 
+# Every root a test reads is also summed over all rows of the book.
+payments.PaymentBook.VERIFY_ROOT = True
+
 SK_OWNER, SK_PAYEE, SK_THIRD = 0x0E12, 0x9A7EE, 0x731D
 OWNER, PAYEE, THIRD = pubkey_hex(SK_OWNER), pubkey_hex(SK_PAYEE), pubkey_hex(SK_THIRD)
 ALICE = FUNDED_ACCOUNT
@@ -451,3 +454,84 @@ class TestWhatANodeAnswers(PaymentChainTestCase):
         # every hot text again: nothing is left to build
         self.assertEqual(payments.warm(book), len(hot))
         self.assertEqual(evaluator.stats(), built)
+
+
+class TestTheRowsABlockChanges(PaymentChainTestCase):
+    """The root is a count and a lane sum of the book's rows (design §9), and a
+    block's commit writes the rows it changed (§11), as main's clause registry does."""
+
+    def setUp(self):
+        super().setUp()
+        self.chain = TestTheBookOnDisk.story(self)
+        self.adopt(self.chain)
+
+    @staticmethod
+    def table():
+        with db._db_lock:
+            return sorted(db._db_conn.execute(
+                "SELECT kind, key, body, due FROM payment_book_v2").fetchall())
+
+    def commit(self, book):
+        """Write a book as a block's commit does, and return what was written:
+        the changed rows, or None for a rewrite of the whole table."""
+        plan = book.storage_plan()
+        before = dict(db.payment_write_stats)
+        with db._db_lock, db._db_conn:
+            db._write_payment_rows({"active": True, "plan": plan})
+        plan.confirm()
+        delta = db.payment_write_stats["delta"] == before["delta"] + 1
+        self.assertEqual(db.payment_write_stats["full"], before["full"] + (0 if delta else 1))
+        return sorted((kind, key) for kind, key, _, _ in plan.changes) if delta else None
+
+    def test_the_root_is_a_count_and_a_lane_sum_of_the_rows_by_mains_own_functions(self):
+        from consensus.serialization import clause_root_from_state, clause_state_add
+        book = chain_state._lifecycle_manager.payments
+        rows = book.rows()
+        lanes = 0
+        for kind, key, body, _ in rows:
+            lanes = clause_state_add(lanes, payments.row_vector(kind, key, body))
+        self.assertEqual(book.root(), clause_root_from_state(len(rows), lanes))
+        self.assertEqual({kind for kind, _, _, _ in rows},
+                         {"text", "order", "holding", "arrival", "paid_in", "hot"})
+        self.assertEqual(self.table(), sorted(rows))             # and the table holds exactly them
+        # the empty book is the empty sum, as an empty clause registry is
+        self.assertEqual(payments.PaymentBook().root(), clause_root_from_state(0, 0))
+
+    def test_a_commit_writes_the_rows_the_block_changed_and_the_table_is_the_book(self):
+        import copy
+        canonical = chain_state._lifecycle_manager.payments
+        self.assertEqual(self.table(), sorted(canonical.rows()))
+        route_key = payments.order_key(OWNER, 0)
+        # A block is applied on a copy of the book it extends, as main copies its
+        # lifecycle state; these are changes a block can make without the engine.
+        book = copy.deepcopy(canonical)
+        book.set_limit("hot_parts", 64)
+        book.strike(T["RENT"])
+        book.order_cancel(payments.OrderCancel(OWNER, 0))        # the route: its text leaves too
+        self.assertEqual(self.commit(book), sorted([
+            ("limit", "hot_parts"), ("struck", T["RENT"]), ("order", payments.order_key(OWNER, 1)),
+            ("order", route_key), ("arrival", OWNER), ("text", T["ROUTE"]), ("hot", T["ROUTE"])]))
+        self.assertEqual(self.table(), sorted(book.rows()))
+        self.assertEqual(self.disk(), (True, book.root()))
+        due = {(kind, key): d for kind, key, _, d in self.table()}
+        self.assertEqual(due[("order", payments.order_key(OWNER, 1))], DEC_14)
+        # the next block's book descends from it: one row
+        child = copy.deepcopy(book)
+        child.set_limit("steps_per_block", 8)
+        self.assertEqual(self.commit(child), [("limit", "steps_per_block")])
+        self.assertEqual(self.table(), sorted(child.rows()))
+        # a book that does not descend from what the table holds is written whole
+        self.assertEqual(self.commit(copy.deepcopy(canonical)), None)
+        self.assertEqual(self.table(), sorted(canonical.rows()))
+        # and so is any book once the table was written by another
+        self.assertEqual(self.commit(child), None)
+        self.assertEqual(self.table(), sorted(child.rows()))
+        self.assertEqual(self.disk(), (True, child.root()))
+
+    def test_a_restart_goes_on_writing_only_what_changes(self):
+        import copy
+        self.restart()
+        book = copy.deepcopy(chain_state._lifecycle_manager.payments)
+        book.set_limit("cold_steps_per_block", 2)
+        self.assertEqual(self.commit(book), [("limit", "cold_steps_per_block")])
+        self.assertEqual(self.table(), sorted(book.rows()))

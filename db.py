@@ -487,11 +487,12 @@ def init_db():
                     PRIMARY KEY (retractable_id, block_hash, outcome)
                 );
             ''')
-            # Payment rules (bounty 01 slice): the book's rows, replaced whole in
-            # the block's commit transaction like the retractable rows; `due` is
-            # the time at which the clock next has something to do for the row.
+            # Payment rules (bounty 01 slice): the book's rows, written in the
+            # block's commit transaction by the rows that changed, under a token,
+            # as the clause registry's are; `due` is the time at which the clock
+            # next has something to do for the row, and the index is the due list.
             conn.execute('''
-                CREATE TABLE IF NOT EXISTS payment_book_v1 (
+                CREATE TABLE IF NOT EXISTS payment_book_v2 (
                     kind TEXT NOT NULL,
                     key  TEXT NOT NULL,
                     body TEXT NOT NULL,
@@ -500,8 +501,8 @@ def init_db():
                 );
             ''')
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_payment_book_due "
-                "ON payment_book_v1(due);"
+                "CREATE INDEX IF NOT EXISTS idx_payment_book2_due "
+                "ON payment_book_v2(due);"
             )
             # Node-local history, keyed per block so a reorg needs no cleanup;
             # canonicality is resolved at query time like tx_index.
@@ -1087,6 +1088,7 @@ def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
             )
 
         _confirm_rule_clauses(canonical)
+        _confirm_payments(canonical)
 
     return {"committed": True, "execution_id": execution_id, "tip": tip,
             "journal_head": journal_head, "allocator_digest": allocator_digest}
@@ -1109,6 +1111,7 @@ def commit_block_and_canonical_state(block, canonical: dict) -> None:
             _write_block_rows(_db_conn.cursor(), block)
             _write_canonical_state_rows(**canonical)
         _confirm_rule_clauses(canonical)
+        _confirm_payments(canonical)
 
 
 def publish_shrink_ids(delta: dict, expected_epoch: str) -> None:
@@ -2533,6 +2536,7 @@ def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dic
                 payments=payments,
             )
         _confirm_rule_clauses({'rule_clauses': rule_clauses})
+        _confirm_payments({'payments': payments})
 
 
 _CLAUSE_TOKEN_KEY = 'rule_clauses_token'
@@ -2833,41 +2837,75 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
 
 
 def _write_payment_rows(state: Dict) -> None:
-    """Full replace of the payment book and its one-way flag, in the caller's
-    transaction: the rows and the accounts become durable together or not at all."""
-    import json as _json
+    """The payment book and its one-way flag, in the caller's transaction: the
+    rows and the accounts become durable together or not at all.
 
+    As _write_rule_clauses does for the clause registry: a plan whose token is
+    the one stored with the table writes only the rows it changed; anything
+    else rewrites the table. The token is part of the transaction.
+    """
     _db_conn.execute(
         'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
         ('payment_rules_active', '1' if state.get('active') else '0')
     )
-    book = state.get('book') or {}
-    rows = []
-    for text_hash, text in (book.get('texts') or {}).items():
-        rows.append(('text', text_hash, text, 0))
-    for kind in ('order', 'holding'):
-        for row in book.get(kind + 's') or []:
-            rows.append((kind, row['key'],
-                         _json.dumps(row, sort_keys=True, separators=(',', ':')),
-                         int(row.get('due', 0) or 0)))
-    for owner, order in (book.get('arrival') or {}).items():
-        rows.append(('arrival', owner, order, 0))
-    for payee, head in (book.get('paid_in') or {}).items():
-        rows.append(('paid_in', payee, _json.dumps(list(head)), 0))
-    for index, text_hash in enumerate(book.get('hot') or []):
-        rows.append(('hot', '%08d' % index, text_hash, 0))
-    for text_hash in book.get('struck') or []:
-        rows.append(('struck', text_hash, '', 0))
-    _db_conn.execute('DELETE FROM payment_book_v1')
-    _db_conn.executemany(
-        'INSERT INTO payment_book_v1 (kind, key, body, due) VALUES (?, ?, ?, ?)', rows
+    plan = state.get('plan')
+    if plan is None:
+        return
+    if plan.changes is not None and plan.token is not None \
+            and plan.token == _read_payment_book_token():
+        payment_write_stats["delta"] += 1
+        payment_write_stats["rows"] += len(plan.changes)
+        for kind, key, body, due in plan.changes:
+            if body is None:
+                _db_conn.execute(
+                    'DELETE FROM payment_book_v2 WHERE kind = ? AND key = ?', (kind, key))
+            else:
+                _db_conn.execute(
+                    'INSERT OR REPLACE INTO payment_book_v2 (kind, key, body, due) '
+                    'VALUES (?, ?, ?, ?)', (kind, key, body, int(due)))
+    else:
+        payment_write_stats["full"] += 1
+        _db_conn.execute('DELETE FROM payment_book_v2')
+        _db_conn.executemany(
+            'INSERT INTO payment_book_v2 (kind, key, body, due) VALUES (?, ?, ?, ?)',
+            [(kind, key, body, int(due)) for kind, key, body, due in plan.full_rows()],
+        )
+    _db_conn.execute(
+        'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
+        (_PAYMENT_BOOK_TOKEN_KEY, plan.new_token),
     )
+
+
+_PAYMENT_BOOK_TOKEN_KEY = 'payment_book_token'
+# Diagnostic counters of this process: commits that wrote the changed rows,
+# the rows they wrote, and commits that rewrote the table.
+payment_write_stats = {"delta": 0, "rows": 0, "full": 0}
+
+
+def _read_payment_book_token() -> str | None:
+    row = _db_conn.execute(
+        'SELECT value FROM chain_state WHERE key = ?', (_PAYMENT_BOOK_TOKEN_KEY,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def load_payment_book_token() -> str | None:
+    """The token the payment book's table was last written under."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        return _read_payment_book_token()
+
+
+def _confirm_payments(canonical) -> None:
+    plan = ((canonical or {}).get('payments') or {}).get('plan')
+    if plan is not None:
+        plan.confirm()
 
 
 def load_payment_state() -> tuple[bool, Dict]:
     """(the one-way flag, the book as PaymentBook.restore reads it)."""
     import json as _json
-
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -2875,25 +2913,25 @@ def load_payment_state() -> tuple[bool, Dict]:
             "SELECT value FROM chain_state WHERE key = 'payment_rules_active'"
         ).fetchone()
         rows = _db_conn.execute(
-            'SELECT kind, key, body FROM payment_book_v1 ORDER BY kind, key'
+            'SELECT kind, key, body FROM payment_book_v2 ORDER BY kind, key'
         ).fetchall()
     book: dict = {'texts': {}, 'orders': [], 'holdings': [], 'arrival': {},
-                  'paid_in': {}, 'hot': [], 'struck': []}
+                  'paid_in': {}, 'hot': [], 'struck': [], 'limits': {}}
     for kind, key, body in rows:
         if kind == 'text':
             book['texts'][key] = body
         elif kind in ('order', 'holding'):
-            row = _json.loads(body)
-            row.pop('due', None)
-            book[kind + 's'].append(row)
+            book[kind + 's'].append(_json.loads(body))
         elif kind == 'arrival':
             book['arrival'][key] = body
         elif kind == 'paid_in':
             book['paid_in'][key] = _json.loads(body)
         elif kind == 'hot':
-            book['hot'].append(body)        # ORDER BY key keeps the list's order
+            book['hot'].append([key, int(body)])     # a text and the stamp of its last step
         elif kind == 'struck':
             book['struck'].append(key)
+        elif kind == 'limit':
+            book['limits'][key] = int(body)
     return bool(flag and flag[0] == '1'), book
 
 
@@ -2908,7 +2946,7 @@ def has_due_payments(now: int) -> bool:
     try:
         with _db_lock:
             row = _db_conn.execute(
-                "SELECT 1 FROM payment_book_v1 WHERE kind IN ('order', 'holding') "
+                "SELECT 1 FROM payment_book_v2 WHERE kind IN ('order', 'holding') "
                 "AND due > 0 AND due <= ? LIMIT 1", (int(now),),
             ).fetchone()
     except Exception:
