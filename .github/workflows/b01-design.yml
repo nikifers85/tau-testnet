@@ -93,7 +93,7 @@ jobs:
           docker run --rm -w /app/tau-testnet tau-node:ci
           python -c "import tau_native; tau_native.load_tau_module()"
 
-      - name: "Node slice: payment steps inside main's apply_block; storage, restart, rebuild and reorganisation"
+      - name: "Node slice: payment steps inside main's apply_block; storage, restart, rebuild, reorganisation, the commands"
         run: >
           docker run --rm -w /app/tau-testnet tau-node:ci
           sh -c "
@@ -120,6 +120,19 @@ jobs:
           python -m pytest
           tests/test_payments_node_native.py
           -p no:asyncio -v
+          "
+
+      # Two real node processes on main's own e2e harness (scripts/e2e_retractable.py):
+      # RPC, a restart, a follower that applies every block with its own engine,
+      # an order gossiped from the follower to the miner, the miner's own wake.
+      - name: "Node slice: two node processes end to end; real Tau everywhere"
+        run: >
+          docker run --rm -w /app/tau-testnet tau-node:ci
+          sh -c "
+          python scripts/e2e_payments.py provision --dir /tmp/payments-e2e &&
+          { python scripts/e2e_payments.py run --dir /tmp/payments-e2e --log-dir /tmp/payments-e2e-logs
+          || { echo '--- node1 log, last lines'; tail -n 60 /tmp/payments-e2e-logs/payments-e2e-node1.log;
+          echo '--- node2 log, last lines'; tail -n 60 /tmp/payments-e2e-logs/payments-e2e-node2.log; exit 1; }; }
           "
 
       - name: Bounty 01 design tests, with main's policy tests
