@@ -96,6 +96,7 @@ class Machine:
         self.arrival: Dict[int, str] = {}                  # owner -> order key
         self.paid_in: Dict[int, Tuple[int, str]] = {}      # payee -> (count, running hash)
         self.hot: List[str] = []                           # text hashes, most recently stepped first
+        self.struck: set = set()                           # text hashes a governance update has struck
         self.height = 0
         self.parent = "0" * 64
         self.records: List[dict] = []                      # history; not state
@@ -111,7 +112,16 @@ class Machine:
             sorted(i.row() for i in self.orders.values()),
             sorted(i.row() for i in self.holdings.values()),
             sorted(self.arrival.items()), sorted(self.paid_in.items()), list(self.hot),
+            sorted(self.struck),
         )
+
+    def strike(self, text_hash: str) -> None:
+        """What a governance update does to a text whose part turned out dearer
+        than the bound: from the next block it is not stepped any more.  A set
+        of it, a request to it and a transfer to an account whose arrival order
+        is under it are refused; its wakes are dropped; what its holdings hold
+        goes back to its source on the clock, as at the end of a holding's life."""
+        self.struck.add(text_hash)
 
     def held(self) -> int:
         return sum(h.balance for h in self.holdings.values())
@@ -241,6 +251,8 @@ class Machine:
             raise Refused("TX_TYPE")
 
     def _tx_step(self, inst: Instance) -> None:
+        if inst.text_hash in self.struck:
+            raise Refused("STRUCK", "this text is not stepped any more")
         if self._tx_steps >= TX_STEPS_PER_BLOCK:
             raise Refused("BLOCK_STEPS", "the block's step budget is spent; the transaction waits")
         if inst.text_hash not in self.hot:
@@ -280,6 +292,8 @@ class Machine:
             raise Refused("SCREEN", str(exc))
         if len(rules) > 3:
             raise Refused("UNDER_TEXTS")
+        if any(rule.text_hash in self.struck for rule in rules):
+            raise Refused("STRUCK", "this text is not stepped any more")
         registers = (list(tx.get("registers", [])) + [0] * band.REGISTERS)[:band.REGISTERS]
         if any(not (isinstance(v, int) and 0 <= v < 1 << w)
                for v, w in zip(registers, band.REGISTER_WIDTHS)):
@@ -324,7 +338,8 @@ class Machine:
     def _clock(self) -> None:
         due = [i for i in list(self.orders.values()) + list(self.holdings.values())
                if (i.wake and i.wake <= self.now)
-               or (i.kind == "holding" and i.created + HOLDING_LIFE <= self.now)]
+               or (i.kind == "holding" and i.created + HOLDING_LIFE <= self.now)
+               or (i.kind == "holding" and i.text_hash in self.struck)]
         # Oldest wake first; a tie in an order nobody chooses: by the parent block's hash.
         due.sort(key=lambda i: (i.wake or i.created + HOLDING_LIFE, _h(self.parent, i.key)))
         served = 0
@@ -333,6 +348,14 @@ class Machine:
                 break
             inst = self.instance(key)               # the row as the steps before this one left it
             if inst is None:
+                continue
+            if inst.text_hash in self.struck:
+                if inst.kind == "holding":
+                    self._expire(inst, "struck")        # back to its source, without a step
+                else:
+                    inst.wake = 0
+                    self._record(inst, band.CLOCK, 0, 0, [], "struck", fee=0, event="clock:%d" % self.height)
+                served += 1
                 continue
             if inst.kind == "holding" and inst.created + HOLDING_LIFE <= self.now:
                 self._expire(inst)
@@ -376,13 +399,13 @@ class Machine:
                 self._record(inst, band.CLOCK, 0, 0, [], "refused:" + refusal.code, fee=self.fee,
                              event="clock:%d" % self.height)
 
-    def _expire(self, inst: Instance) -> None:
+    def _expire(self, inst: Instance, outcome: str = "expired") -> None:
         """A holding's life is over: what it holds goes back to its source.  No step."""
         amount = inst.balance
         self.balances[inst.source] = self.balances.get(inst.source, 0) + amount
         inst.balance = 0
         self._record(inst, band.CLOCK, 0, 0, [{"amount": amount, "to": inst.source, "under": "", "holding": ""}],
-                     "expired", fee=0, event="clock:%d" % self.height)
+                     outcome, fee=0, event="clock:%d" % self.height)
         del self.holdings[inst.key]
         self._drop_unused_texts()
 
