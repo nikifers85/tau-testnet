@@ -115,7 +115,12 @@ _SNAPSHOT_TX_TYPES = frozenset({
     "rule_change_cancel",
     "retractable_transfer",
     "retract_transfer",
+    "payment_order_set",
+    "payment_order_cancel",
+    "payment_request",
 })
+
+_PAYMENT_TX_TYPES = ("payment_order_set", "payment_order_cancel", "payment_request")
 
 # Threads for transactions that can wait for an admission slot, twice the
 # number of slots. Other work in threads does not wait for them.
@@ -614,6 +619,7 @@ class NetworkService:
             TAU_MEMPOOL_SNAPSHOT_MAX_RULE_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS,
+            TAU_MEMPOOL_SNAPSHOT_MAX_PAYMENT_TXS,
         )
         try:
             txs = db.get_mempool_txs()
@@ -625,6 +631,7 @@ class NetworkService:
             rule_txs_count = 0
             approval_txs_count = 0
             retractable_txs_count = 0
+            payment_txs_count = 0
 
             for tx in txs:
                 if total_count >= TAU_MEMPOOL_SNAPSHOT_MAX_TOTAL:
@@ -666,6 +673,10 @@ class NetworkService:
                     if retractable_txs_count >= TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS:
                         continue
                     retractable_txs_count += 1
+                elif tx_type in _PAYMENT_TX_TYPES:
+                    if payment_txs_count >= TAU_MEMPOOL_SNAPSHOT_MAX_PAYMENT_TXS:
+                        continue
+                    payment_txs_count += 1
                 topic = self.topic_for_tx_type(tx_type)
                 total_count += 1
 
@@ -687,6 +698,7 @@ class NetworkService:
             TAU_GOSSIP_TOPIC_RULES,
             TAU_GOSSIP_TOPIC_APPROVALS,
             TAU_GOSSIP_TOPIC_RETRACTABLE,
+            TAU_GOSSIP_TOPIC_PAYMENTS,
             TAU_GOSSIP_TOPIC_BLOCKS,
             TAU_GOSSIP_TOPIC_PEERS,
         )
@@ -696,6 +708,7 @@ class NetworkService:
         await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RULES, self._on_rule_gossip, validator=decode_tx_payload)
         await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_APPROVALS, self._on_approval_gossip, validator=decode_tx_payload)
         await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RETRACTABLE, self._on_retractable_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_PAYMENTS, self._on_payment_gossip, validator=decode_tx_payload)
         await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_BLOCKS, self._handle_block_gossip, validator=block_announce)
         await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_PEERS, self._on_peer_advertisement, validator=peer_advert)
 
@@ -917,6 +930,13 @@ class NetworkService:
             type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
+    async def _on_payment_gossip(self, envelope: Dict[str, Any]) -> None:
+        await self._process_gossip_payload(
+            envelope,
+            allowed_types=set(_PAYMENT_TX_TYPES),
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
+        )
+
     async def _process_gossip_payload(self, envelope: Dict[str, Any], allowed_types: set, type_limits: dict) -> None:
         decoded = decode_tx_gossip(envelope.get("payload"))
         if decoded is None:
@@ -998,6 +1018,20 @@ class NetworkService:
         elif tx_type == "retract_transfer":
             if "retractable_id" not in p_dict:
                 logger.debug("Gossip rejected: retract_transfer missing retractable_id")
+                return
+        elif tx_type == "payment_order_set":
+            # Signed, and what the order starts with: one missing and it can never apply.
+            missing = [f for f in ("network", "slot", "text", "registers") if f not in p_dict]
+            if missing:
+                logger.debug("Gossip rejected: payment_order_set missing %s", missing)
+                return
+        elif tx_type == "payment_order_cancel":
+            if "network" not in p_dict or "slot" not in p_dict:
+                logger.debug("Gossip rejected: payment_order_cancel missing required structural fields")
+                return
+        elif tx_type == "payment_request":
+            if "network" not in p_dict or "instance" not in p_dict:
+                logger.debug("Gossip rejected: payment_request missing required structural fields")
                 return
 
         try:
@@ -1621,6 +1655,7 @@ class NetworkService:
         from .protocols import (
             TAU_GOSSIP_TOPIC_APPROVALS,
             TAU_GOSSIP_TOPIC_GOVERNANCE,
+            TAU_GOSSIP_TOPIC_PAYMENTS,
             TAU_GOSSIP_TOPIC_RETRACTABLE,
             TAU_GOSSIP_TOPIC_RULES,
             TAU_GOSSIP_TOPIC_TRANSACTIONS,
@@ -1634,6 +1669,8 @@ class NetworkService:
             return TAU_GOSSIP_TOPIC_APPROVALS
         if tx_type in ("retractable_transfer", "retract_transfer"):
             return TAU_GOSSIP_TOPIC_RETRACTABLE
+        if tx_type in _PAYMENT_TX_TYPES:
+            return TAU_GOSSIP_TOPIC_PAYMENTS
         return TAU_GOSSIP_TOPIC_TRANSACTIONS
 
     def broadcast_transaction(self, payload: str, message_id: str) -> None:

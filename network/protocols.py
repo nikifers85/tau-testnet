@@ -22,6 +22,8 @@ TAU_GOSSIP_TOPIC_APPROVALS = "tau/approvals/1.0.0"
 # Retractable transfers get their own topic: parks are floods, while a retract
 # is deadline-sensitive and must not queue behind them.
 TAU_GOSSIP_TOPIC_RETRACTABLE = "tau/retractable/1.0.0"
+# Payment rules (bounty 01 slice): the set and the cancel of an order, and a request.
+TAU_GOSSIP_TOPIC_PAYMENTS = "tau/payments/1.0.0"
 TAU_GOSSIP_TOPIC_PEERS = "tau/peers/2.0.0"
 
 # Mempool & Edge Ingestion Limits
@@ -63,6 +65,7 @@ TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS = 32
 TAU_MAX_RETRACTABLE_TRANSFER_BYTES = 4096
 TAU_MAX_RETRACT_TRANSFER_BYTES = 4096
 TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS = 32
+TAU_MEMPOOL_SNAPSHOT_MAX_PAYMENT_TXS = 32
 
 TAU_MAX_PAYMENT_ORDER_SET_BYTES = 32768
 TAU_MAX_PAYMENT_ORDER_CANCEL_BYTES = 2048

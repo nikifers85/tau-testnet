@@ -96,6 +96,9 @@ def node(temp_database, mock_policy_evaluators, monkeypatch):
         patch.object(TipAdmissionView, "approval_slots_active",
                      new_callable=PropertyMock, return_value=True),
         patch.object(TipAdmissionView, "get_offer", return_value=_offer_row()),
+        # Payment rules: on at the tip, with one order of the sender in the book.
+        patch("consensus.admission._tip_payment_book", return_value=_payment_book()),
+        patch("consensus.payments.network_id", return_value=PAYMENT_NETWORK),
     ]
     with contextlib.ExitStack() as stack:
         mocks = [stack.enter_context(p) for p in patches]
@@ -103,6 +106,28 @@ def node(temp_database, mock_policy_evaluators, monkeypatch):
         monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
         monkeypatch.setitem(chain_state._balances, RECIPIENT, 1_000_000)
         yield script, standby
+
+
+PAYMENT_NETWORK = "5e" * 32
+
+
+def _payment_text():
+    from payments_ref import texts
+    return texts.ROUTE
+
+
+def _payment_registers():
+    return [1, 1, 0, FAR, 0, 0, 0, 0, RECIPIENT, "", "", ""]
+
+
+def _payment_book():
+    """A book that holds one order of the sender, and so its text."""
+    from consensus import payments
+    book = payments.PaymentBook()
+    book.order_set(payments.parse_order_set({
+        "sender_pubkey": SENDER, "slot": 1, "text": _payment_text(), "under_texts": [],
+        "registers": _payment_registers(), "wake": 0, "arrival": False}), TIP_TS)
+    return book
 
 
 def _offer():
@@ -147,6 +172,15 @@ def _payload(kind, fee_limit="0"):
     if kind == "rule_change_request":
         return _envelope(kind, SENDER, fee_limit, kind=1, rule_text=OFFER_RULE,
                          approvers={"18": APPROVER})
+    if kind == "payment_order_set":       # a second order under a text the book holds
+        return _envelope(kind, SENDER, fee_limit, network=PAYMENT_NETWORK, slot=2,
+                         text=_payment_text(), under_texts=[], registers=_payment_registers(),
+                         wake=0, arrival=False, clock_fee_limit=None)
+    if kind == "payment_order_cancel":
+        return _envelope(kind, SENDER, fee_limit, network=PAYMENT_NETWORK, slot=1)
+    if kind == "payment_request":
+        return _envelope(kind, RECIPIENT, fee_limit, network=PAYMENT_NETWORK,
+                         instance=f"{SENDER}/1", amount=0, key="")
     raise AssertionError(kind)
 
 
@@ -158,7 +192,8 @@ def _check(payload, *, estimate=True):
 
 FEE_BEARING = ["user_tx", "retractable_transfer", "rule_offer",
                "rule_offer_accept", "rule_offer_reject", "approval_request",
-               "rule_change_request"]
+               "rule_change_request",
+               "payment_order_set", "payment_order_cancel", "payment_request"]
 
 
 def test_the_cases_cover_every_fee_bearing_type():
