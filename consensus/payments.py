@@ -52,6 +52,22 @@ MIN_HOLD = 1
 # rules are active: i400-i432, o400-o452 and the node's own o498, o499.
 BAND_LOW, BAND_HIGH = 400, 499
 
+# The block budgets and the size of the hot list are counts in the book, so a
+# vote changes them as it changes max_rule_txs_per_block: host_contract_patch
+# keys payment_steps_per_block, payment_cold_steps_per_block, payment_hot_parts.
+DEFAULT_LIMITS = {
+    "steps_per_block": TX_STEPS_PER_BLOCK,            # among a block's transactions, and as many on the clock
+    "cold_steps_per_block": COLD_TX_STEPS_PER_BLOCK,  # of each of the two
+    "hot_parts": HOT_PARTS,
+}
+# A hot list holds at least one text of the largest form (8 guards, 9 leaves).
+LIMIT_BOUNDS = {
+    "steps_per_block": (1, 1024),
+    "cold_steps_per_block": (1, 1024),
+    "hot_parts": (17, 16384),
+}
+MAX_STRIKES_PER_PATCH = 16
+
 _HEX = frozenset("0123456789abcdef")
 _U64 = (1 << 64) - 1
 ZERO_HEAD = "0" * 64
@@ -93,6 +109,26 @@ def network_id() -> str:
 _BAND_NAME = re.compile(r"\b[io](\d+)\b")
 
 
+def band_names(text) -> List[str]:
+    """The streams of the payment band a text names.  Comments count: the
+    screen is the same wherever a text is read."""
+    if not isinstance(text, str):
+        return []
+    return sorted({m.group(0) for m in _BAND_NAME.finditer(text)
+                   if BAND_LOW <= int(m.group(1)) <= BAND_HIGH})
+
+
+def band_error(text) -> Optional[str]:
+    """Why a rule text, a clause or a guard is refused once payment rules are
+    active: from then on only the node names a stream of the band."""
+    named = band_names(text)
+    if named:
+        return ("rule text names %s of the payment band (i400-i499, o400-o499), "
+                "which only the node feeds and reads once payment rules are active"
+                % ", ".join(named))
+    return None
+
+
 def audit_payment_band(spec_texts) -> List[str]:
     """Texts in force that name a stream of the payment band.  Empty means the
     band is free and can be reserved."""
@@ -100,11 +136,30 @@ def audit_payment_band(spec_texts) -> List[str]:
     for label, text in spec_texts or ():
         if not isinstance(text, str) or not text.strip():
             continue
-        hit = sorted({m.group(0) for m in _BAND_NAME.finditer(text)
-                      if BAND_LOW <= int(m.group(1)) <= BAND_HIGH})
+        hit = band_names(text)
         if hit:
             findings.append("%s names %s" % (label, ", ".join(hit)))
     return findings
+
+
+def validate_strike(value) -> Optional[str]:
+    """A host_contract_patch value for payment_strike, or why it is not one."""
+    if not (isinstance(value, list) and 1 <= len(value) <= MAX_STRIKES_PER_PATCH):
+        return "must be a list of 1 to %d text hashes" % MAX_STRIKES_PER_PATCH
+    for item in value:
+        if not (isinstance(item, str) and len(item) == 64 and set(item) <= _HEX):
+            return "each text hash is 64 lowercase hex characters"
+    if len(set(value)) != len(value):
+        return "a text hash is named once"
+    return None
+
+
+def validate_limit(name: str, value) -> Optional[str]:
+    """A host_contract_patch value for one of the three counts, or why not."""
+    low, high = LIMIT_BOUNDS[name]
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        return "must be an integer between %d and %d" % (low, high)
+    return None
 
 
 def _h(*parts) -> str:
@@ -304,15 +359,30 @@ class PaymentBook:
         self.arrival: Dict[str, str] = {}                  # owner -> order key
         self.paid_in: Dict[str, List] = {}                 # payee -> [count, running hash]
         self.hot: List[str] = []                           # text hashes, most recently stepped first
-        self.struck: List[str] = []                        # text hashes a vote has struck (not wired)
+        self.struck: List[str] = []                        # text hashes a vote has struck
+        self.limits: Dict[str, int] = {}                   # the counts a vote has changed
 
     # -- queries -------------------------------------------------------------------
 
     def is_empty(self) -> bool:
-        return not (self.texts or self.orders or self.holdings or self.paid_in or self.hot)
+        return not (self.texts or self.orders or self.holdings or self.paid_in or self.hot
+                    or self.struck or self.limits)
+
+    def limit(self, name: str) -> int:
+        return int(self.limits.get(name, DEFAULT_LIMITS[name]))
+
+    def set_limit(self, name: str, value: int) -> None:
+        """A count a vote has set.  The default is not a row."""
+        error = validate_limit(name, value)
+        if error:
+            raise ValueError("%s %s" % (name, error))
+        if value == DEFAULT_LIMITS[name]:
+            self.limits.pop(name, None)
+        else:
+            self.limits[name] = int(value)
 
     def snapshot_state(self) -> Dict[str, Any]:
-        return {
+        state = {
             "texts": dict(sorted(self.texts.items())),
             "orders": [asdict(self.orders[k]) for k in sorted(self.orders)],
             "holdings": [asdict(self.holdings[k]) for k in sorted(self.holdings)],
@@ -321,6 +391,9 @@ class PaymentBook:
             "hot": list(self.hot),
             "struck": sorted(self.struck),
         }
+        if self.limits:
+            state["limits"] = dict(sorted(self.limits.items()))
+        return state
 
     def due_at(self, inst: Instance) -> int:
         """The block time from which the clock has something to do for this row; 0 = never."""
@@ -360,6 +433,10 @@ class PaymentBook:
             book.paid_in = {str(k): [int(v[0]), str(v[1])] for k, v in state.get("paid_in", {}).items()}
             book.hot = [str(h) for h in state.get("hot", [])]
             book.struck = [str(h) for h in state.get("struck", [])]
+            for name, value in (state.get("limits") or {}).items():
+                if name not in DEFAULT_LIMITS:
+                    raise ValueError("an unknown limit")
+                book.set_limit(name, int(value))
         except (TypeError, KeyError, IndexError, form.NotAPaymentRule) as exc:
             raise ValueError(f"corrupt payment book state: {exc}") from exc
         return book
@@ -393,8 +470,8 @@ class PaymentBook:
         return bool(self._due(int(now)))
 
     def strike(self, text_hash: str) -> None:
-        """A text that is not stepped any more.  The vote that calls this is not
-        wired in the slice; the book's side of it is."""
+        """A text that is not stepped any more: a vote names its hash in a
+        host_contract_patch (payment_strike) and main's activation calls this."""
         if text_hash not in self.struck:
             self.struck.append(text_hash)
 
@@ -477,10 +554,10 @@ class PaymentBook:
     def _tx_step(self, ctx: StepContext, inst: Instance) -> None:
         if inst.text_hash in self.struck:
             raise PaymentRefused("STRUCK", "this text is not stepped any more")
-        if ctx.budget.tx_steps >= TX_STEPS_PER_BLOCK:
+        if ctx.budget.tx_steps >= self.limit("steps_per_block"):
             raise PaymentRefused("BLOCK_STEPS", "the block's step budget is spent; the transaction waits")
         if inst.text_hash not in self.hot:
-            if ctx.budget.cold_tx >= COLD_TX_STEPS_PER_BLOCK:
+            if ctx.budget.cold_tx >= self.limit("cold_steps_per_block"):
                 raise PaymentRefused("BLOCK_COLD", "the block's cold step is spent; the transaction waits")
             ctx.budget.cold_tx += 1
         ctx.budget.tx_steps += 1
@@ -526,7 +603,7 @@ class PaymentBook:
         due.sort(key=lambda i: (i.wake or i.created + HOLDING_LIFE, _h(parent_hash, i.key)))
         records = []
         for key in [i.key for i in due]:
-            if ctx.budget.clock_steps >= CLOCK_STEPS_PER_BLOCK:
+            if ctx.budget.clock_steps >= self.limit("steps_per_block"):
                 break
             inst = self.instance(key)               # the row as the steps before this one left it
             if inst is None:
@@ -555,7 +632,7 @@ class PaymentBook:
                 ctx.budget.clock_steps += 1
                 continue
             if inst.text_hash not in self.hot:
-                if ctx.budget.cold_clock >= COLD_CLOCK_STEPS_PER_BLOCK:
+                if ctx.budget.cold_clock >= self.limit("cold_steps_per_block"):
                     continue                        # it stays due; the wakes after it are not held back
                 ctx.budget.cold_clock += 1
             ctx.budget.clock_steps += 1
@@ -603,7 +680,7 @@ class PaymentBook:
         parts = 0
         for index, hot_hash in enumerate(self.hot):       # the oldest leave once the list is full
             parts += self.parts_of(hot_hash)
-            if parts > HOT_PARTS:
+            if parts > self.limit("hot_parts"):
                 del self.hot[index:]
                 break
 
@@ -786,3 +863,100 @@ def close_part_evaluators() -> None:
         _evaluators.clear()
     for evaluator in evaluators:
         evaluator.close()
+
+
+# --- what a node answers: views for the read-only commands --------------------------------
+PREVIEW_FIELDS = ("instance", "owner", "trigger", "actor", "amount", "actions", "fee",
+                  "outcome", "wake")
+TRIGGER_NAMES = {band.ARRIVAL: "arrival", band.REQUEST: "request", band.CLOCK: "clock"}
+
+
+def preview_of(record: dict) -> dict:
+    """The part of a record a sender is shown before a transaction is sent."""
+    return {name: record[name] for name in PREVIEW_FIELDS if name in record}
+
+
+def registers_view(registers) -> dict:
+    """s0..s7 as numbers, k0 and k1 as keys, h0 and h1 as text hashes."""
+    regs = list(registers)
+    return {
+        "s": [int(v) for v in regs[:8]],
+        "k": [key_hex(v) for v in regs[8:10]],
+        "h": [("%064x" % v) if v else "" for v in regs[10:12]],
+    }
+
+
+def instance_view(book: "PaymentBook", inst: Instance) -> dict:
+    """One order or holding as getpaymentorders and getholdings return it."""
+    if inst.text_hash in book.struck:
+        status = "struck"
+    elif inst.kind == "order" and not inst.wake and not inst.arrival:
+        status = "waiting_for_a_request"
+    else:
+        status = "active"
+    view = {
+        "instance": inst.key, "kind": inst.kind, "owner": inst.owner,
+        "text_hash": inst.text_hash, "registers": registers_view(inst.registers),
+        "wake": inst.wake, "created": inst.created, "status": status,
+        "steps": inst.steps, "head": inst.head, "paying_steps": inst.paid_steps,
+        "last_paid": inst.last_paid, "total_paid": inst.total_paid,
+    }
+    if inst.kind == "order":
+        view.update(slot=int(inst.key.rsplit("/", 1)[1]), arrival=inst.arrival,
+                    clock_fee_limit=inst.fee_limit)
+    else:
+        view.update(source=inst.source, beneficiary=inst.beneficiary, balance=inst.balance,
+                    ends=inst.created + HOLDING_LIFE)
+    return view
+
+
+def describe_interface(book: Optional["PaymentBook"], active: bool, network: str) -> dict:
+    """What the node owns of a payment rule: nothing here is a rule's own."""
+    book = book if book is not None else PaymentBook()
+    return {
+        "version": 1,
+        "active": bool(active),
+        "network": network,
+        "transaction_types": sorted(PAYMENT_TX_TYPES),
+        "band": {
+            "low": BAND_LOW, "high": BAND_HIGH,
+            "inputs": {"i%d" % n: {"name": name, "width": width}
+                       for n, (name, width) in sorted(band.INPUTS.items())},
+            "outputs": {"o%d" % n: {"name": name, "width": width}
+                        for n, (name, width) in sorted(band.OUTPUTS.items())},
+            "node_only": ["o%d" % band.HIT, "o%d" % band.ECHO],
+            "triggers": {str(code): name for code, name in sorted(TRIGGER_NAMES.items())},
+        },
+        "form": {
+            "text_bytes": form.MAX_TEXT_BYTES, "cases": form.MAX_CASES,
+            "guard_comparisons": form.MAX_GUARD_COMPARISONS,
+            "leaf_assignments": form.MAX_LEAF_ASSIGNMENTS,
+            "assignment_operators": form.MAX_ASSIGN_OPS, "leaf_muldiv": form.MAX_LEAF_MULDIV,
+        },
+        "limits": {
+            "orders_per_account": ORDERS_PER_ACCOUNT, "holdings_per_owner": HOLDINGS_PER_OWNER,
+            "holding_life_seconds": HOLDING_LIFE, "actions_per_step": band.ACTIONS,
+            "under_texts_per_set": MAX_UNDER_TEXTS, "steps_per_transaction": STEPS_PER_TX,
+            "max_amount": band.MAX_AMOUNT,
+            "steps_per_block": book.limit("steps_per_block"),
+            "cold_steps_per_block": book.limit("cold_steps_per_block"),
+            "hot_parts": book.limit("hot_parts"),
+        },
+        "fees": {
+            "set": "main's fee, once more for each started KiB of text the book does not hold",
+            "cancel": "main's fee", "request": "main's fee, whatever the rule answers",
+            "arrival": "nothing beyond the payer's fee for the transfer",
+            "clock": "main's fee for a step with no sender, from the holding or the order's "
+                     "owner, never above the order's clock_fee_limit",
+        },
+        "arrivals": "a final signed transfer (user_tx): one step per transaction and "
+                    "recipient, on the sum; a payment made by a rule starts no arrival order",
+        "calendar": {
+            "i410": "months since January 1970 of the block time, UTC",
+            "i411": "day of the month, 1-31", "i412": "days in that month",
+            "i413": "block time at which the next month starts",
+            "i414": "days in the next month",
+        },
+        "struck": sorted(book.struck),
+        "hot_texts": len(book.hot),
+    }

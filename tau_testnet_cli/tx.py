@@ -838,3 +838,153 @@ def build_retract_transfer_tx(
         "fee_limit": str(fee_limit),
         "retractable_id": retractable_id.lower(),
     }
+
+
+# --- payment rules (bounty 01 slice): the three transaction types ----------------------
+PAYMENT_REGISTER_COUNT = 12       # s0..s7 numbers, k0 k1 keys, h0 h1 text hashes
+
+
+def payment_registers(s=(), k=(), h=()) -> list:
+    """The 12 registers of an order from up to 8 numbers, 2 keys and 2 text hashes."""
+    s, k, h = list(s), list(k), list(h)
+    if len(s) > 8 or len(k) > 2 or len(h) > 2:
+        raise ValueError("an order has 8 number registers, 2 key registers and 2 text registers")
+    for value in s:
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 1 << 64:
+            raise ValueError("a number register is an integer between 0 and 2**64 - 1")
+    for value in k:
+        if value != "" and (not isinstance(value, str) or len(value) != 96):
+            raise ValueError("a key register is a 96-character hex public key or empty")
+    for value in h:
+        if value != "" and (not isinstance(value, str) or len(value) != 64):
+            raise ValueError("a text register is a 64-character hex text hash or empty")
+    return (s + [0] * 8)[:8] + ([v.lower() for v in k] + [""] * 2)[:2] \
+        + ([v.lower() for v in h] + [""] * 2)[:2]
+
+
+def _payment_network(network: str) -> str:
+    if not isinstance(network, str) or len(network) != 64:
+        raise ValueError("network must be the 64-character hex hash of block 0 "
+                         "(getpaymentinterface reports it)")
+    return network.lower()
+
+
+def get_payment_network(*, host: str, port: int,
+                        timeout: float = rpc_mod.DEFAULT_TIMEOUT) -> str:
+    """The network a payment transaction signs: the hash of block 0, from the node."""
+    response = rpc_mod.send_command("getpaymentinterface", host, port, timeout=timeout)
+    data = _ok_answer_data("getpaymentinterface", response)
+    if data.get("active") is not True:
+        raise RuntimeError("payment rules are not active on this chain")
+    return _payment_network(data.get("network"))
+
+
+def build_payment_order_set_tx(
+    *,
+    sender_pubkey: str,
+    sequence_number: int,
+    expiration_time: int,
+    expire_at_height: int,
+    network: str,
+    slot: int,
+    text: str,
+    registers: list | None = None,
+    under_texts=(),
+    wake: int = 0,
+    arrival: bool = False,
+    clock_fee_limit: int | None = None,
+    fee_limit: str | int = "0",
+) -> dict:
+    """Construct a ``tx_type='payment_order_set'`` payload (without signature).
+
+    A standing order of the sender under a payment rule text. The terms of an
+    order never change in place: cancel the slot and set it again.
+    """
+    if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < 16:
+        raise ValueError("slot must be between 0 and 15")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text must be a payment rule text")
+    registers = payment_registers() if registers is None else list(registers)
+    if len(registers) != PAYMENT_REGISTER_COUNT:
+        raise ValueError(f"registers must hold {PAYMENT_REGISTER_COUNT} values")
+    under_texts = list(under_texts)
+    if len(under_texts) > 2 or not all(isinstance(t, str) and t.strip() for t in under_texts):
+        raise ValueError("under_texts holds at most two rule texts")
+    return {
+        "tx_type": "payment_order_set",
+        "sender_pubkey": sender_pubkey,
+        "sequence_number": sequence_number,
+        "expiration_time": expiration_time,
+        "expire_at_height": _check_expire_at_height(expire_at_height),
+        "fee_limit": str(fee_limit),
+        "network": _payment_network(network),
+        "slot": slot,
+        "text": text,
+        "under_texts": under_texts,
+        "registers": registers,
+        "wake": int(wake),
+        "arrival": bool(arrival),
+        "clock_fee_limit": None if clock_fee_limit is None else int(clock_fee_limit),
+    }
+
+
+def build_payment_order_cancel_tx(
+    *,
+    sender_pubkey: str,
+    sequence_number: int,
+    expiration_time: int,
+    expire_at_height: int,
+    network: str,
+    slot: int,
+    fee_limit: str | int = "0",
+) -> dict:
+    """Construct a ``tx_type='payment_order_cancel'`` payload (without signature)."""
+    if not isinstance(slot, int) or isinstance(slot, bool) or not 0 <= slot < 16:
+        raise ValueError("slot must be between 0 and 15")
+    return {
+        "tx_type": "payment_order_cancel",
+        "sender_pubkey": sender_pubkey,
+        "sequence_number": sequence_number,
+        "expiration_time": expiration_time,
+        "expire_at_height": _check_expire_at_height(expire_at_height),
+        "fee_limit": str(fee_limit),
+        "network": _payment_network(network),
+        "slot": slot,
+    }
+
+
+def build_payment_request_tx(
+    *,
+    sender_pubkey: str,
+    sequence_number: int,
+    expiration_time: int,
+    expire_at_height: int,
+    network: str,
+    instance: str,
+    amount: int = 0,
+    key: str = "",
+    fee_limit: str | int = "0",
+) -> dict:
+    """Construct a ``tx_type='payment_request'`` payload (without signature).
+
+    Asks an order or a holding to step. The rule decides; the request pays its
+    fee whatever the answer, and `checktx estimate` shows the answer first.
+    """
+    if not isinstance(instance, str) or not instance:
+        raise ValueError("instance must name an order (<owner>/<slot>) or a holding")
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+        raise ValueError("amount must be a non-negative integer")
+    if key != "" and (not isinstance(key, str) or len(key) != 96):
+        raise ValueError("key must be a 96-character hex public key or empty")
+    return {
+        "tx_type": "payment_request",
+        "sender_pubkey": sender_pubkey,
+        "sequence_number": sequence_number,
+        "expiration_time": expiration_time,
+        "expire_at_height": _check_expire_at_height(expire_at_height),
+        "fee_limit": str(fee_limit),
+        "network": _payment_network(network),
+        "instance": instance,
+        "amount": amount,
+        "key": key.lower(),
+    }

@@ -14,6 +14,7 @@ import chain_state
 import config
 import db
 import tau_manager
+from commands import getpayments, getpaymentorders, getholdings, getpaymentinterface
 from commands import checktx, createblock, getmempool, gettimestamp, sendtx, getbalance, getsequence, history, getblocks, getallaccounts, gettaustate, getgovernance, getupdateid, getaccountstate, gettxstatus
 from commands import getofferid, getruleoffers, getruleoffer, getruleconflict
 from commands import (
@@ -85,6 +86,11 @@ class ServiceContainer:
         "getrequestid": getrequestid,
         "getretractable": getretractable,
         "getretractables": getretractables,
+        # Payment rules: what an account, a payee or a wallet reads.
+        "getpayments": getpayments,
+        "getpaymentorders": getpaymentorders,
+        "getholdings": getholdings,
+        "getpaymentinterface": getpaymentinterface,
         "getretractableid": getretractableid,
         # Advisory, node-local, and engine-driving -- rate-limited accordingly
         # in server.py.

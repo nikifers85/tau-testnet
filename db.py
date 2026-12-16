@@ -2976,6 +2976,19 @@ def get_canonical_payment_records(*, instance: str | None = None, owner: str | N
     return out
 
 
+def get_block_payment_records(block_hash: str) -> List[Dict]:
+    """The payment records one block left, in their order."""
+    import json as _json
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT body FROM payment_records WHERE block_hash = ? ORDER BY seq ASC',
+            (block_hash,),
+        ).fetchall()
+    return [_json.loads(body) for (body,) in rows]
+
+
 def _write_retractable_rows(state: Dict) -> None:
     """Full replace of the open escrow rows plus the resolved commitment."""
     _db_conn.execute('DELETE FROM retractable_transfers_v1')

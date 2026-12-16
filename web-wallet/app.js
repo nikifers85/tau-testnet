@@ -2162,6 +2162,69 @@ function buildRuleChangeCancelBody(requestId) {
     return { tx_type: 'rule_change_cancel', request_id: id };
 }
 
+// Payment rules (bounty 01 slice): the bodies of the three transaction types, signed by signPolicyTx
+// as the policy bodies are. Every consensus-defaulted field is sent explicitly, so the signed bytes
+// are the ones the node rebuilds. `network` is the hash of block 0 (getpaymentinterface reports it).
+// A number register above 2^53 - 1 cannot be written exactly from here and is refused.
+function buildPaymentOrderSetBody(draft) {
+    const network = String(draft.network || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(network)) throw new Error("network must be the 64 hex digits of block 0's hash.");
+    const slot = Number(draft.slot);
+    if (!Number.isInteger(slot) || slot < 0 || slot > 15) throw new Error("slot must be 0 to 15.");
+    const text = draft.text || '';
+    if (!text.trim()) throw new Error("An order needs a rule text.");
+    const under = draft.under_texts || [];
+    if (!Array.isArray(under) || under.length > 2 || under.some((t) => typeof t !== 'string' || !t.trim())) {
+        throw new Error("under_texts holds at most two rule texts.");
+    }
+    const s = (draft.s || []).map(Number);
+    const k = draft.k || [];
+    const h = draft.h || [];
+    if (s.length > 8 || k.length > 2 || h.length > 2) throw new Error("An order has 8 number, 2 key and 2 text registers.");
+    if (s.some((v) => !Number.isSafeInteger(v) || v < 0)) throw new Error("A number register is an integer from 0 to 2^53 - 1 in this wallet.");
+    if (k.some((v) => v !== '' && !/^[0-9a-fA-F]{96}$/.test(v))) throw new Error("A key register is 96 hex digits or empty.");
+    if (h.some((v) => v !== '' && !/^[0-9a-fA-F]{64}$/.test(v))) throw new Error("A text register is 64 hex digits or empty.");
+    const registers = s.concat(Array(8 - s.length).fill(0))
+        .concat(k.map((v) => v.toLowerCase()), Array(2 - k.length).fill(''))
+        .concat(h.map((v) => v.toLowerCase()), Array(2 - h.length).fill(''));
+    const wake = Number(draft.wake || 0);
+    if (!Number.isSafeInteger(wake) || wake < 0) throw new Error("wake must be a unix time, or 0 for none.");
+    const noLimit = draft.clock_fee_limit === undefined || draft.clock_fee_limit === null || draft.clock_fee_limit === '';
+    const limit = noLimit ? null : Number(draft.clock_fee_limit);
+    if (limit !== null && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error("clock_fee_limit must be a non-negative integer.");
+    return {
+        tx_type: 'payment_order_set',
+        network: network,
+        slot: slot,
+        text: text,
+        under_texts: under,
+        registers: registers,
+        wake: wake,
+        arrival: Boolean(draft.arrival),
+        clock_fee_limit: limit
+    };
+}
+
+function buildPaymentOrderCancelBody(draft) {
+    const network = String(draft.network || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(network)) throw new Error("network must be the 64 hex digits of block 0's hash.");
+    const slot = Number(draft.slot);
+    if (!Number.isInteger(slot) || slot < 0 || slot > 15) throw new Error("slot must be 0 to 15.");
+    return { tx_type: 'payment_order_cancel', network: network, slot: slot };
+}
+
+function buildPaymentRequestBody(draft) {
+    const network = String(draft.network || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(network)) throw new Error("network must be the 64 hex digits of block 0's hash.");
+    const instance = String(draft.instance || '').trim();
+    if (!instance || instance.length > 128) throw new Error("instance must name an order (<owner>/<slot>) or a holding.");
+    const amount = Number(draft.amount || 0);
+    if (!Number.isSafeInteger(amount) || amount < 0) throw new Error("amount must be a non-negative integer.");
+    const key = String(draft.key || '').trim().toLowerCase();
+    if (key !== '' && !/^[0-9a-f]{96}$/.test(key)) throw new Error("key must be 96 hex digits or empty.");
+    return { tx_type: 'payment_request', network: network, instance: instance, amount: amount, key: key };
+}
+
 function signPolicyTx(txBody, senderPub, seq, expireAtHeight, feeLimit) {
     if (senderPub !== bytesToHex(currentKeyPair.pub)) throw new Error("sender_pubkey does not match connected wallet");
     const signingDict = {

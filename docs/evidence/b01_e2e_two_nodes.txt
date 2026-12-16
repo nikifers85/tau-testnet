@@ -1,0 +1,97 @@
+scripts/e2e_payments.py run, two real node processes, tau-lang v0.8.6; 2026-12-16, commit 6717513 plus the script
+(the detail in brackets after each line is cut here; the script prints it in full)
+
+[node1] started
+  PASS  payment rules are active from block 0 (genesis --payment-rules)
+a. an arrival is routed in the block of its transfer, with one fee (#35)
+  PASS  a: order admitted
+  PASS  a: order mined
+  PASS  a/after the set: balance deltas by address
+  PASS  a: getpaymentorders shows the arrival order
+  PASS  a: checktx shows the arrival step before the transfer is sent
+  PASS  a: transfer admitted
+  PASS  a: transfer mined
+  PASS  a/after the transfer: 20 routed, 81 kept, one fee: balance deltas by address
+  PASS  a: gettxstatus gives the transfer the record of its step
+  PASS  a: the payee's records recompute the committed count and head
+b. an amount is held for a third party under a rule (#63)
+  PASS  b: order admitted
+  PASS  b: order mined
+  PASS  b: request admitted
+  PASS  b: request mined
+  PASS  b-d/after the hold: balance deltas by address
+  PASS  b: getholdings shows it to its beneficiary
+  PASS  b: getholdings shows it to its source
+  PASS  b: getholdings shows it to its owner
+c. a rent is set for the clock (#34)
+  PASS  c: order admitted
+  PASS  c: order mined
+  PASS  b-d/after the set: nothing is paid before the wake: balance deltas by address
+  PASS  c: the order waits for its wake
+d. node1 restarts with both wakes pending; the first block after they are due serves them
+  PASS  d: the two texts stepped so far are the hot list
+[node1] started
+  PASS  d: node1 ready after restart
+  PASS  d: orders unchanged by the restart
+  PASS  d: holdings unchanged by the restart
+  PASS  d: payee unchanged by the restart
+  PASS  d: interface unchanged by the restart
+  PASS  d: head unchanged by the restart
+  PASS  d: rows unchanged by the restart
+  PASS  d: the hot texts were built before the node followed the tip
+   waiting 95s for the wakes; nobody sends anything
+  PASS  d: both wakes are reached
+  PASS  d: an empty block is sealed
+  PASS  b-d/the rent is paid with its fee; the holding's wake stays due (one cold step a block): balance deltas by address
+  PASS  d: the holding is still there after the first block
+  PASS  d: three texts are hot now
+  PASS  d: the next empty block is sealed
+  PASS  b-d/what was held is back with its source, less the fee of the step: balance deltas by address
+  PASS  d: no holding is left
+  PASS  d: the rent's next wake is in the next month
+  PASS  d: the landlord's records recompute the committed head
+e. a second ask in the paid month pays its fee and nothing else
+  PASS  e: checktx says the ask would pay nothing
+  PASS  e: ask admitted
+  PASS  e: ask mined
+  PASS  e/the asker paid its fee; the tenant paid nothing: balance deltas by address
+  PASS  e: its record says nothing
+restarting node1 with its own miner enabled
+[node1] started
+node2 bootstrap: [{'peer_id': '12D3KooWFFxJWWTqVjSxy1BenubA22MBGsgfNa8pA2ByKuTrskji', 'addrs': ['/ip4/127.0.0.1/tcp/64830']}]
+[node2] started
+f. node2 follows node1 from block 0 and agrees
+  PASS  f: node2 applied payment steps with its own engine
+  PASS  f: node2 reaches node1's head
+  PASS  f: head state hash agrees
+  PASS  f: all balances agree
+  PASS  f: all sequences agree
+  PASS  f: getpaymentorders agrees for every account
+  PASS  f: getholdings agrees for every account
+  PASS  f: getpayments agrees for every account
+  PASS  f: the interface agrees (limits, struck, hot list)
+  PASS  f: the rows of the book on disk are the same
+  PASS  f: node2 serves the payee the same records, and they reach the head
+g. an order sent to node2 reaches node1 over gossip and is mined there
+  PASS  g: node2 admits the order
+  PASS  g: node1 hears of it (payments gossip topic)
+  PASS  g: node1's miner seals it
+  PASS  g: node2 sees it confirmed
+  PASS  g/the set cost one fee: its text was already in the book: balance deltas by address
+h. node1's own miner seals a block for the due wake, and node2 follows
+   waiting 50s; no transaction, no createblock
+  PASS  h: the rent was paid by a block nobody asked for
+  PASS  g/the rent and its fee: balance deltas by address
+  PASS  h: node2 has paid it too
+  PASS  h: node2 reaches node1's head
+  PASS  h: head state hash agrees
+  PASS  h: all balances agree
+  PASS  h: all sequences agree
+  PASS  h: getpaymentorders agrees for every account
+  PASS  h: getholdings agrees for every account
+  PASS  h: getpayments agrees for every account
+  PASS  h: the interface agrees (limits, struck, hot list)
+  PASS  h: the rows of the book on disk are the same
+  PASS  main repository data/ and node.db untouched
+
+All checks passed.

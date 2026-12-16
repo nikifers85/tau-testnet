@@ -68,6 +68,10 @@ def execute(raw_command: str, container):
             data["note"] = "The fee check was skipped: no fee was evaluated."
         if result.get("update_id"):
             data["update_id"] = result["update_id"]
+        if result.get("payment_steps"):
+            # Advisory, as every admission step is: the steps this transaction
+            # would start at the tip, by the rules of the accounts it reaches.
+            data["payment_steps"] = result["payment_steps"]
         return api_response.success_response("checktx", data)
 
     # Rejection: forward sendtx's own code and details unchanged, and say which
