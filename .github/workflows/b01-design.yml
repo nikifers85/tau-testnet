@@ -7,6 +7,10 @@ on:
   push:
     branches: ["ci/payments-b01"]
 
+concurrency:
+  group: b01-design-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   b01-native:
     name: Bounty 01 design tests (real Tau, in docker image)
