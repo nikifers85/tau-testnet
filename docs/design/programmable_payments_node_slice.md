@@ -8,8 +8,10 @@ reviewed, and the order stays design, approval, code.
 The design branch (`design/payments-b01`) changes no file of main and runs the
 rule texts in a reference machine. The review of 2 Dec said of the earlier
 evidence that its native cases ran rule texts, not the node path. This branch
-runs the same texts on the node path: main `920e551` with 15 of its files
-changed (about 940 lines added, 9 removed) and one new module.
+runs the same texts on the node path: main `920e551` with 16 of its files
+changed (about 980 lines added, 9 removed), one new module, and four of main's
+test files that list every transaction type, gossip topic or use of
+`replay_mode`.
 
 ## What is wired into main
 
@@ -22,13 +24,14 @@ changed (about 940 lines added, 9 removed) and one new module.
 | `chain_state.py`, `db.py` | The book and the flag in the canonical state: written in the block's commit transaction, read back at start, rebuilt from stored blocks, replaced by the winner of a reorganisation. Records are node history keyed by block, served for canonical blocks only. A genesis may set the flag (`scripts/gen_genesis.py --payment-rules`). |
 | `consensus/admission.py`, `commands/sendtx.py` | Admission against the tip with the book's own checks, the guard, the fee estimate (with the set's multiple) and, for a transfer to an account with an arrival order, the arrival step itself on a copy of the tip's book in an admission pool of parts. |
 | `commands/createblock.py`, `miner/service.py` | A block is sealed for a due wake, pool empty or not. A transaction whose step found the block's budget spent goes back to pending instead of being dropped. |
-| `tau_defs.py`, `consensus/lanes.py`, `consensus/facade.py`, `consensus/sender_policy.py`, `network/protocols.py` | The band, two change kinds after main's, the types that need Tau, the tip's flag, the guard call, the size caps. |
+| `network/service.py`, `network/protocols.py` | A gossip topic for the three types with its handler, structural checks, size caps and a quota in the mempool snapshot. |
+| `tau_defs.py`, `consensus/lanes.py`, `consensus/facade.py`, `consensus/sender_policy.py` | The band, two change kinds after main's, the types that need Tau, the tip's flag, the guard call. |
 
 ## What the tests show
 
 Run with the native tau module on `PYTHONPATH`; each file is skipped without it.
 
-- `tests/test_payments_node_apply.py`, 25 tests. Every block goes through the
+- `tests/test_payments_node_apply.py`, 26 tests. Every block goes through the
   real `TauConsensusEngine.apply_block`; payment steps are the real engine;
   main's own Tau step is scripted, as in `tests/test_retractable_apply.py`,
   except in the two tests of the wallet clause and of the guard, which use
@@ -54,16 +57,18 @@ slice names a transaction's steps by its sender and sequence number.
 
 ## Not wired
 
-- Gossip of the three transaction types between nodes, and so no run on two
-  nodes. A second node still applies the blocks that carry them: that is the
-  path of the chain tests.
+- A run on two nodes. The three types have a gossip topic, and main's gossip
+  tests cover its handler and its caps; no two processes were run. A second
+  node applies the blocks that carry them on the path of the chain tests.
 - The read-only RPC of the design (`getpayments`, `getpaymentorders`,
-  `getholdings`, `getpaymentinterface`), `checktx` and `gettxstatus` for the new
-  types, the CLI, the web wallet and the Android wallet (which build their own
-  copy of the signing message).
+  `getholdings`, `getpaymentinterface`), `gettxstatus` for the new types, the
+  CLI, the web wallet and the Android wallet (which build their own copy of
+  the signing message). `checktx estimate` answers the three types.
 - A change the guard blocks cannot be made through `rule_change_request`.
 - The vote that strikes a text. The book's side of it is there and tested in
   the reference machine; nothing calls it on the node.
+- The end of a holding after 366 days is in the book and has no test on the
+  node.
 - The screen of main's rule texts, clauses and guards for names of the band.
   Only operation keys are refused, and the activation audit reads the texts in
   force.
