@@ -539,6 +539,12 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         book = getattr(lm, "retractable_transfers", None)
         has_due = getattr(book, "has_due", None)
         empty_ok = bool(has_due is not None and has_due(block_number, block_timestamp) is True)
+        # Payment rules: a wake that is reached at this candidate's own time is
+        # a reason for a block too, judged here under the lock.
+        if not empty_ok and getattr(lm, "payment_rules_active", False) is True:
+            payment_book = getattr(lm, "payments", None)
+            payment_due = getattr(payment_book, "has_due", None)
+            empty_ok = bool(payment_due is not None and payment_due(block_timestamp) is True)
 
     # A settled row in the batch is rejected at apply and can seal an empty
     # block.
@@ -840,10 +846,19 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         final_reserved_ids = []
         
         rejected_hashes = []
+        # Payment rules: a transaction whose step found the block's budget spent
+        # is not invalid, it is early. It stays out of this block and in the
+        # pool (it falls among the `leftover` rows below and goes back to pending).
+        waiting_ids = {
+            outcome.tx_id for outcome in (getattr(apply_result, "outcomes", None) or [])
+            if outcome.status == "invalid" and outcome.reason == "payment_block_budget"
+        }
         for i, tx in enumerate(execution_transactions):
              tx_id = tx.get('tx_id')
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids:
                  final_txs.append(transactions[i])
+             if tx_id in waiting_ids:
+                 continue
              # Whether applied, skipped, or structurally invalid, we dispose of them from mempool!
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids or tx_id in apply_result.invalid_tx_ids:
                  final_reserved_ids.append(filtered_reserved_ids[i])

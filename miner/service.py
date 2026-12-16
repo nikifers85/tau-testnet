@@ -38,12 +38,13 @@ class SoleMiner:
         self._wake_for_due = False
 
     def _due_wake_allowed(self) -> bool:
-        """Empty mempool, but a retractable release is due and the throttle is open."""
+        """A retractable release or a payment wake is due and the throttle is open."""
         if time.time() - self._last_due_attempt < _DUE_WAKE_INTERVAL:
             return False
         head = db.get_canonical_head_block()
         next_height = head['header']['block_number'] + 1 if head else 0
-        return db.has_due_retractables(next_height, int(time.time()))
+        now = int(time.time())
+        return db.has_due_retractables(next_height, now) or db.has_due_payments(now)
 
     def _should_mine(self) -> bool:
         # 1. Cheap local gates first to avoid driving the Tau engine on every tick.
@@ -59,7 +60,12 @@ class SoleMiner:
             threshold_met = pending >= self._threshold
             interval_met = (time.time() - self._last_mine_time) >= self._max_block_interval
             if not (threshold_met or interval_met):
-                return False
+                # A due payment wake seals a block with what the pool holds: a
+                # payment the network starts does not wait for the pool to fill.
+                if not (time.time() - self._last_due_attempt >= _DUE_WAKE_INTERVAL
+                        and db.has_due_payments(int(time.time()))):
+                    return False
+                self._wake_for_due = True
 
         # 2. Only now consult Tau for proposer eligibility. create_block_from_mempool
         #    re-checks this immediately before producing the block, so we don't lose

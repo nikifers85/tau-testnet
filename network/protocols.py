@@ -64,6 +64,10 @@ TAU_MAX_RETRACTABLE_TRANSFER_BYTES = 4096
 TAU_MAX_RETRACT_TRANSFER_BYTES = 4096
 TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS = 32
 
+TAU_MAX_PAYMENT_ORDER_SET_BYTES = 32768
+TAU_MAX_PAYMENT_ORDER_CANCEL_BYTES = 2048
+TAU_MAX_PAYMENT_REQUEST_BYTES = 2048
+
 # Gossip drops a payload over the cap of its type. Mempool admission refuses
 # it too, except a user_tx: admission does not check its size.
 TAU_MAX_TX_BYTES_BY_TYPE = {
@@ -79,4 +83,9 @@ TAU_MAX_TX_BYTES_BY_TYPE = {
     "rule_change_cancel": TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
     "retractable_transfer": TAU_MAX_RETRACTABLE_TRANSFER_BYTES,
     "retract_transfer": TAU_MAX_RETRACT_TRANSFER_BYTES,
+    # Payment rules (bounty 01 slice). A set carries its text and at most two
+    # texts it holds under, each of at most 8,192 bytes.
+    "payment_order_set": TAU_MAX_PAYMENT_ORDER_SET_BYTES,
+    "payment_order_cancel": TAU_MAX_PAYMENT_ORDER_CANCEL_BYTES,
+    "payment_request": TAU_MAX_PAYMENT_REQUEST_BYTES,
 }

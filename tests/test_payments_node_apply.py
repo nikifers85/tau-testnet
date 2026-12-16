@@ -473,6 +473,27 @@ def test_one_step_of_a_block_may_be_cold_and_a_refused_step_stays_counted():
     assert chain.invalid() == {} and chain.book.hot == [T["RENT"]]
 
 
+def test_a_rejected_transaction_leaves_nothing_behind_wherever_it_stood_in_the_block():
+    """A proposer simulates the pool, drops what was rejected and seals the rest
+    with the state hash of the simulation.  Every node must reach that hash from
+    the sealed block: no id, record or head may depend on a dropped transaction."""
+    def chain_with(extra):
+        chain = Chain(START)
+        chain.block(DEC1, [open_order(ALICE, 0, deadline=JAN1), rent_order(BOB, 0, CAROL)])
+        key = payments.order_key(ALICE, 2)
+        chain.block(DEC1 + 60, extra + [request_tx(ALICE, 1, key, amount=3000, key=BOB)])
+        return chain
+
+    gone = request_tx(DAVE, 0, payments.order_key(ERIN, 9))          # names no instance
+    stale = pay_tx(CAROL, 7, (DAVE, 5))                              # a sequence number from nowhere
+    simulated, sealed = chain_with([gone, stale]), chain_with([])
+    assert set(simulated.invalid()) == {gone["tx_id"], stale["tx_id"]}
+    assert simulated.history[-1][3] == sealed.history[-1][3]
+    assert simulated.book.root() == sealed.book.root() and simulated.bal == sealed.bal
+    assert list(simulated.book.holdings) == list(sealed.book.holdings)
+    assert [r["hash"] for r in simulated.records] == [r["hash"] for r in sealed.records]
+
+
 # --- what a transaction signs ---------------------------------------------------------
 
 

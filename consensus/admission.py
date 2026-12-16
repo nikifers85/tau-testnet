@@ -1606,6 +1606,59 @@ def validate_rule_change_cancel_payload(
     return success({"request_id": cancel.request_id_hex})
 
 
+# --- Payment rules (bounty 01 slice) ------------------------------------------
+
+def _tip_payment_book():
+    """The payment book at the canonical tip, or None while payment rules are off."""
+    import chain_state
+
+    lm = chain_state.get_committed_lifecycle_manager()
+    if lm is None or getattr(lm, "payment_rules_active", False) is not True:
+        return None
+    return lm.payments
+
+
+def payee_has_arrival_order(pubkey) -> bool:
+    """Whether a transfer to `pubkey` is an arrival at the tip: such an account
+    takes final transfers only, so a park for it is refused."""
+    book = _tip_payment_book()
+    return book is not None and book.arrival_order(pubkey) is not None
+
+
+def validate_payment_payload(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
+    """What block apply checks of a set, a cancel or a request, against the tip.
+
+    The same functions of the book as apply calls. The fee, the funds and, for
+    a request, the step itself run at apply; a set steps nothing.
+    """
+    from consensus import payments
+
+    tx_type = tx.get("tx_type")
+    book = _tip_payment_book()
+    if book is None:
+        return format_error(
+            "Payment rules are not active on this network.", code="PAYMENTS_INACTIVE"
+        )
+    if tx.get("network") != payments.network_id():
+        return format_error(
+            f"{tx_type} is signed for another network.", code="PAYMENT_WRONG_NETWORK"
+        )
+    try:
+        if tx_type == payments.TX_TYPE_PAYMENT_ORDER_SET:
+            request = payments.parse_order_set(tx)
+            _, new_bytes = book.check_order_set(request, tip_view.next_block_timestamp)
+            return success({"payment_fee_units": (new_bytes + 1023) // 1024})
+        if tx_type == payments.TX_TYPE_PAYMENT_ORDER_CANCEL:
+            book.check_order_cancel(payments.parse_order_cancel(tx))
+        else:
+            book.check_request(payments.parse_request(tx))
+    except payments.PaymentShapeError as exc:
+        return format_error(f"Malformed {tx_type}: {exc}.")
+    except payments.PaymentRefused as exc:
+        return format_error(f"{tx_type} refused: {exc}", code="PAYMENT_" + exc.code)
+    return success({})
+
+
 # --- Retractable transfers ---------------------------------------------------
 
 def validate_retractable_transfer_payload(
@@ -1634,6 +1687,13 @@ def validate_retractable_transfer_payload(
     shape_error = validate_park_shape(park, tip_view.next_block_height, tip_view.next_block_timestamp)
     if shape_error:
         return format_error(f"retractable_transfer rejected: {shape_error}")
+
+    if payee_has_arrival_order(park.recipient_pubkey):
+        return format_error(
+            "retractable_transfer rejected: the recipient has an arrival order, "
+            "and only a final transfer is an arrival.",
+            code="RECIPIENT_HAS_ARRIVAL_ORDER",
+        )
 
     retractable_id = park.retractable_id
     if tip_view.get_retractable(retractable_id) is not None:
@@ -1822,6 +1882,9 @@ def validate_mempool_admission(
 
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
          return validate_retract_transfer_payload(payload, tip_view)
+
+    elif tx_type in ("payment_order_set", "payment_order_cancel", "payment_request"):
+         return validate_payment_payload(payload, tip_view)
 
     else:
          return format_error(f"Unknown or unsupported tx_type exclusively restricted natively: {tx_type}")

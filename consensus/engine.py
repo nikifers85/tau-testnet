@@ -1824,6 +1824,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # Payment rules: what this transaction asks of the book, the records
             # of the steps it started, and the owners a paying step stamps.
             pending_payment = None
+            # What names this transaction's steps in their records and in the ids
+            # of the holdings they make. The sender and its sequence number, not
+            # the position in the block: a proposer drops the transactions its
+            # simulation rejected, and the block it seals must give every node
+            # the state the simulation gave.
+            _payment_event = "tx:%s:%s" % (sender, tx.get('sequence_number'))
             payment_records: List[dict] = []
             payment_stamps: List[str] = []
             # A set pays the fee once more per started KiB of text the book lacks.
@@ -3283,7 +3289,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 continue
                             _record = _lifecycle_for_write().payments.step_arrival(
                                 _payment_ctx(), _to_addr, sender, _total,
-                                event="tx:%d:%d" % (_payment_height, i),
+                                event=_payment_event,
                             )
                             if _record is not None:
                                 payment_records.append(_record)
@@ -3459,7 +3465,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     else:
                         _record = _book.step_request(
                             _payment_ctx(), pending_payment,
-                            event="tx:%d:%d" % (_payment_height, i),
+                            event=_payment_event,
                             fee=int(tx_receipt.get("fee_charged", 0) or 0),
                         )
                         payment_records.append(_record)

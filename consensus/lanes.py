@@ -66,6 +66,10 @@ TAU_EVALUATING_TX_TYPES = frozenset({
     "transfer_vote",
     "retractable_transfer",
     "rule_change_request",
+    # Payment rules: each pays the fee main's fee query gives.
+    "payment_order_set",
+    "payment_order_cancel",
+    "payment_request",
 })
 
 
