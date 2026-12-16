@@ -1,0 +1,297 @@
+## Bounty 01 (#34, #35, #63): the design as it stands, in one text
+
+This is the one text I ask you to review. It replaces my earlier designs on this issue, which stay in the thread as history; the earlier wording of this comment is in its edit history. Rewritten in place for the deadline of 18 Dec; what changed since 9 Dec is listed at the end. Design only: #128 is a draft of a superseded design and I will not build on it; nothing is pushed for review before approval.
+
+**What a reader can run, on main as it is.** [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) is main `920e551` plus added files only; no file of main is changed. On tau-lang v0.8.6 (`0cfd91ba`, main's pin), through main's own policy evaluator and worker: 54 tests of the seven rule texts and of every named case of the three issues, a search for the dearest admissible part, and the cost of every text (§12). Not built, and not claimed: the node path (§12, §13).
+
+**What is shared and what is mine.** A rule that writes whole actions, a holding that carries its own registers, a wake the rule writes: @jimb000o posted that architecture first and your review of 2 Dec named it as what the criteria ask for. The five calendar facts are his too. A rate as a parameter of one text was @benzaid32's; the `bv[24]` wrap of a share was measured by @marox-cyber; a count and a head per account for payment records was proposed by @jr11ikhsan, after @kioway-dev's root over a block's records and @or4cl3-ai-1's point that a path shows inclusion and not completeness; that no screen on a whole text bounds its build was shown by @or4cl3-ai-1 and @forkproven. I claim none of it. What this text adds is one idea and its consequences: **a payment text is a decision list, and the node never builds it whole. It builds and steps its parts.** Admission is then a parser, with no engine and no clock in it; the cost of any admitted text is a sum over small parts whose dearest members can be searched; and a block's engine work is bounded by counts the state fixes (§3, §7).
+
+### Your reviews, and where this text answers them
+
+| Asked (of this design on 2 Dec, or of another one since) | Here |
+|---|---|
+| Tau writes an amount per signed party; it does not choose a recipient | The rule writes each action whole: amount, recipient key, and the text it is held under (§2). There is no party list. |
+| The period and its counters are kept by the node | The node keeps no period, cap, window or deadline. An instance has 12 plain registers; the rule reads them and writes their next values, and its own next wake (§2, §5). |
+| One pool, one week and one deadline per program | Each held payment is its own holding with its own registers; two arrivals are two holdings (§1; test). |
+| A global cap that anyone can fill | No global cap. Limits are per account, and what fills them is the filler's own money (§9). |
+| A fresh engine per evaluation, no bound per block | Parts are built once and kept by hash in main's policy worker; a block has a budget of steps and of builds; the dearest step and build are bounded part by part (§7). |
+| What bounds a build and a step on its own path; the slowest admissible text, by search | §7: the search is over parts, at the limits of the screen, with a hill climb and a second pass. |
+| A validator whose build passes its ceiling; what keeps the network from splitting | §7: no verdict of the design depends on a clock. |
+| One result per step; an output the text leaves free | §3: impossible by the form, checked by the parser. |
+| The stream map with its widths; what keeps custom inputs off it | §2: one band, reserved from activation. |
+| The screen of a payment text | §3. A payment text never passes main's clause screen or registry, which take `o5` alone. |
+| Who pays for a clock step; who pays for a refusal; what ends a holding that cannot pay | §6. |
+| The queue when more are due than a block serves; the number of accounts it is meant for | §9. |
+| Each payment as a record under the block's hash, read by the payee's own address | §8. |
+| Arrival rules next to retractable transfers, approval requests and the hold cap of #76 | §4, "Parked payments". |
+| A payment made by a rule does not pass the recipient's route | §13, stated as a limit. |
+| A refused arrival: held without end, or failing open | §4: neither; the transfer is refused whole. |
+| Policy must be rule text: period, the 31st in February, caps, lock, refund | §5: all seven texts; the node has no such term. |
+| Memory a validator needs | §7. |
+| Decisions left to the maintainers | None is: §13 lists each choice and what it costs. |
+| The acceptance cases of #34, #35 and #63 | §5, one row each. |
+| What a reader can run | §12. |
+
+### 1. Objects, all in one book under the state hash
+
+- **Text.** A payment rule text (§3), stored once under the sha256 of its canonical form, kept while an order or a holding names it. A text belongs to nobody: two accounts that use the same text share its built parts.
+- **Order.** An account's standing instruction: a slot (0–15) of the account holds a text, 12 registers and a wake. It runs on the owner's own balance; nothing is reserved. One order of an account may carry the arrival flag. #34's authorization is an order; #35's route is an order with the arrival flag.
+- **Holding.** Money held for a beneficiary under a text: who made it (owner), who paid for it (source), the beneficiary, the balance, 12 registers, a wake, the time it was made. Nothing else. A holding is made by an action of a step, never provisioned ahead.
+- **Heads.** Per order and holding: the count and the running hash of its step records, the count of its paying steps, the time of the last and the total paid. Per account that a rule ever paid: the count and the running hash of the records that name it (§8).
+- **The hot list.** The texts stepped most recently, in order, as many as have 512 parts together (§7). It is the one thing in the book that is about cost and not about money.
+
+The node knows no payment type. Rent, routes, royalties, allowances, time locks, escrows and refunds are texts; schedule, period, window, cap, recipients and the refund are written in them.
+
+### 2. The stream map: one band, one meaning and one width per number
+
+Scalars (amounts, times, codes, registers) are `bv[64]`; keys are `bv[384]`, as main types a public key; the hash of a text is `bv[256]`.
+
+| Input | Fact |
+|---|---|
+| `i400` | trigger: 1 arrival, 2 request, 3 clock |
+| `i401` | available: what this step may spend (§4) |
+| `i402` | the event's amount: what arrived, or what a request names; 0 on the clock |
+| `i403`, `i404` | who paid or who asks; the key a request names (keys) |
+| `i405`, `i406`, `i407` | owner; source; beneficiary (keys; the last two are 0 for an order) |
+| `i408`, `i409` | block time; the time the instance was made |
+| `i410`–`i414` | months since January 1970; day of the month; days in this month; block time at which the next month starts; days in the next month (UTC) |
+| `i420`–`i427`, `i428`–`i429`, `i430`–`i431` | registers: eight scalars, two keys, two text hashes |
+| `i432` | the wake the instance has stored |
+
+| Output | Meaning |
+|---|---|
+| `o400`–`o403`, `o404`–`o407`, `o408`–`o411` | actions 0–3: amount; recipient key; the text it is held under (0: paid out) |
+| `o420`–`o431`, `o432` | the instance's next registers; its next wake (0: none) |
+| `o440`–`o451`, `o452` | the registers and the first wake a holding made by this step starts with |
+
+An action with amount 0 is no action. An output a text never names is not written: no action, the register kept, a new holding's register 0. Main's amounts are `bv[24]`; an amount above `2^24 - 1` is refused by the checks of §4. The scalars are wider than main's amounts on purpose: `amount * rate` cannot wrap at `bv[64]`, so a share is one line, exact for every amount main can hold, with the rate in a register (tested at 8,389 and at `2^24 - 1`, where the `bv[24]` product pays 0 or a wrong amount).
+
+**Reservation.** Nothing on main keeps a number above its reserved ones free: `i26` and up are custom inputs a sender fills. The band is reserved by the node from the block after a governance update sets `payment_rules_active`, the way main reserves the approval slots from `approval_slots_active` (`tau_defs.reserved_operation_keys`, read from consensus state): from then on a transaction that carries an operation key in the band is refused at admission and in a block, and a rule for the shared spec, an `o5` clause or a guard that names a stream of the band is refused (`rule_text_forbidden_input_streams` gains the band; the output side likewise). The activation is refused while a rule or clause in force names the band. So only the node feeds the band, and no number of it has a second width in any process: payment parts are built in a worker pool of their own and never reach main's shared interpreter. `o498` and `o499` are the node's own: a registered text may not name them (§3).
+
+### 3. A payment text is a decision list
+
+```
+(G1) ? (L1) : ( (G2) ? (L2) : ( ... : (Ln) ) )
+```
+
+in main's rule syntax, with these limits, all read from the text:
+
+- a **guard** reads inputs only: `||` of `&&` of comparisons (each may be negated), at most 8 comparisons, a comparison between two terms of at most one `+` or `-`;
+- a **leaf** is `&&` of `output = expression`, the expression reading inputs only, over `+ - * /`, at most 4 operators an assignment, 8 `*` or `/` and 16 outputs a leaf;
+- every leaf writes the same outputs, each once;
+- at most 8 guards, 8,192 bytes;
+- every stream is one of the band at its width, at step `[t]`; keys and hashes are compared with `=` and `!=` and copied, nothing else.
+
+No bitwise operator, shift, quantifier, implication, earlier step or nested conditional is admitted, because the tokens do not exist in the parser (`payments_ref/form.py`; 20 refusals are tests).
+
+**One result, by the form.** The first guard that holds selects its leaf; the last leaf is taken when none holds. A guard reads no output and every leaf fixes the same outputs, so for every input there is exactly one result: nothing for the engine to choose, no input without an answer, and "conflicting conditions" inside one text means the earlier case wins. My text of 9 Dec admitted overlapping cases and asked the engine whether two results exist; that question took up to a minute and is gone.
+
+**The node builds parts, never the text.** For each guard the node builds one small spec, `(G) ? (o498 = 1) : (o498 = 0)`; for each leaf, the leaf itself. A step asks the guards in order until one answers 1, then that case's leaf. Each part is `always ( part ).`, a pure function of the facts, built once and kept under the hash of its body in main's policy worker, exactly as main keeps an `o5` clause (`tau_policy_worker.py`; the design adds one request kind to it, "step this rule's parts"). Because the engine does not step a spec that reads no input, and reduces a guard that always holds to a constant, every part also copies the trigger to `o499`.
+
+- **The node adds no meaning.** The text is one Tau formula; handed to the engine whole it gives the same outputs as its parts (test: the seven texts, each on its written fact sets and on 40 random ones). Stepping by parts is a way to evaluate that formula, and what bounds its cost.
+- **A text is a rule of main's syntax.** Main's own parser (`consensus/rule_fragment.py`) takes five of the seven texts as they are. SPLIT and ROUTE multiply two inputs in a leaf, where main's fragment asks for a constant operand; that is the one widening, and §7 gives its cost.
+- **The screen is the parser.** It asks the engine nothing and reads no clock, so a text is admitted or refused the same on every node.
+
+This is narrower than "any rule of main's fragment": see §13, point 1.
+
+### 4. One step, the same at every trigger
+
+**Feed the facts, step the parts, decode, check, apply, record.** The checks are generic:
+
+- every amount is at most `2^24 - 1`, and the amounts sum to no more than `i401`;
+- a recipient passes main's key check (`validate_bls_pubkey`); an order does not pay its own account;
+- a text an action holds under is registered; a holding locks at least the fee of one clock step;
+- an action out of the owner's balance passes the owner's current `o5` clause (below);
+- the limits of §9.
+
+A step that fails a check moves nothing. Then: debit, credit or make the holding, write the registers and the wake the text named, append the record (§8). A holding whose balance reaches 0 is removed.
+
+- **Triggers.** *Arrival:* a signed transfer that credits an account with an arrival order; one step per transaction and recipient, on the sum; `i401` is what arrived. *Request:* a `payment_request` from anyone, naming an order or a holding, one amount and one key; the rule sees who asks; `i401` is the owner's balance, or what the holding holds. *Clock:* after a block's transactions and main's release sweeps, the instances whose wake is reached, oldest wake first; `i401` is what is left after the step's fee.
+- **A block exists for a due wake.** Main seals a block only when the pool has something to carry, and its miner already wakes on an empty pool when a retractable release is due, one attempt every 2 s (`miner/service.py`; `createblock` decides under the chain lock). A due wake is added to that test, pool empty or not. So the refund of §5 happens with every party offline and no transaction in the pool.
+- **Order.** Transactions in block order, then the clock. Each step sees the state the one before it left: two draws on one holding in a block are judged one after the other. Wakes that tie are served in the order of `hash(parent block hash, instance id)`, which nobody chooses by picking an id.
+- **A transaction is applied whole or not at all,** as on main. A transfer whose arrival step fails a check has no effect on the state and pays no fee: gross, share and net commit together or not at all, and nothing is held without an end. A request is applied whenever it names an instance, whatever the rule decides (§6).
+- **Termination.** A credit made by an action starts no rule; a hold makes a holding and steps nothing. One event is one step of one rule, at most 4 actions. A wake is one step: after a clock step a wake that is not in the future is stored as 0.
+- **Conflicts.** Inside a text: the first case that holds. Between rules: an event steps exactly one rule (an account has one arrival order, a request names one instance, a wake is one instance's); rules meet only in the balance, in the order of events. Between a rule and the wallet clause, the clause decides.
+- **Wallet clause.** An action out of the owner's balance (an order on a request or the clock, also one that makes a holding) is asked of the owner's current `o5` clause as a transfer of that amount to that recipient, with no approval and no custom input, once. A clause that asks for approvals therefore blocks it: such an account's standing order needs a clause that lets it through. A paying step counts once in main's cooldown state (`last_transfer_ts`); the `i16` stream is not active on main today (`COOLDOWN_STREAM_ACTIVE` is False) and the spend totals of #31 do not exist, and when they do a paying step counts in them once, at the same line. A share out of an arrival is not asked: #35 says the routed part never was the account's spend. Out of a holding the rule decides, and the clause is asked only for a recipient that is neither the beneficiary nor the source.
+- **Set and cancel** of an order are rule changes of the account, judged by its rule-change guard when it has one, as two new change kinds after main's (`RULE_CHANGE_KIND_MAX` is 11). An order is never changed in place: a slot in use refuses a set, and a cancel followed by a set makes a new order with fresh registers. Holdings already made keep their text and registers.
+- **Time** is the block's timestamp, which its proposer picks within main's bounds (not before the parent's, at most the local clock + 120 s). A deadline can be judged up to about two minutes early, as main's time releases are.
+
+**Parked payments: only a transfer that is final is an arrival.** A retractable transfer or an approval request that would pay an account with an arrival order is refused at the park, at admission and in a block; one parked before the order existed is released as a plain credit. Next to #76 this reads as a hold cap of 0 that the node sets while the order stands. An account therefore chooses: a route on every arrival, or payments parked for it. The other form, stepping the order at the release, needs an event and a budget inside main's release sweep; I have not examined that code and do not propose it.
+
+### 5. Seven texts, none with a number or a key of a payment in it
+
+| Text | What it is | Bytes | Guards | Parts |
+|---|---|---|---|---|
+| ROUTE | arrival order: `amount * s0 / 10000` to `k0`, with a least amount, a start and an end (#35; a royalty is the same text) | 365 | 1 | 3 |
+| SPLIT | arrival order: hold `amount * s0 / s1` for `k0` under the text in `h0`, with a least amount and the terms the holding starts with | 780 | 1 | 3 |
+| ALLOWANCE | holding: the beneficiary draws up to a cap per window between a start and a deadline; at the deadline the rest returns to the source | 1,259 | 3 | 7 |
+| TIMELOCK | holding: the beneficiary takes it after a time; after a deadline it returns | 403 | 2 | 5 |
+| RENT | order on the payer's balance: an amount to `k0` on a day of every month, or the last day of a month without that day; a window; daily retries inside it; a skipped month is not caught up; an end (#34) | 3,063 | 7 | 15 |
+| OPEN | order: on its owner's request, hold an amount for a named key under a text | 1,052 | 1 | 3 |
+| ESCROW | holding: two reviewers approve over two requests; the second pays both, moves a holdback into a TIMELOCK and pays the worker the rest, four actions that sum to what is held (#63) | 4,288 | 5 | 11 |
+
+The only constants in them are the trigger codes, 0, 1, a day in seconds and three bounds of a share (9,000 and 10,000 basis points, `2^32`). Alice's "30% to Bob, 100 a week, December" and another account's "25% to Carol, 50 a week" are SPLIT and ALLOWANCE with other registers; a node builds their 10 parts once.
+
+**The composition of the criteria, run** (`test_the_composition_of_the_criteria`). Alice signs one order, SPLIT with registers (3000, 10000, 1 Dec, 1 Jan, a week, 100, Bob, ALLOWANCE). Carol pays Alice 1,000: one transfer, one fee, one step, one action: 300 held for Bob, Alice keeps 700. On that holding: Bob before 1 Dec, nothing; Bob draws 80, paid, and the rule writes the window's start and 80; 30 more, nothing; Carol asks, nothing; 20 more, paid; 1 more, nothing; a week after the first draw 100, paid, the rule having opened a new window; 101, nothing. At the deadline nobody sends anything: the clock steps the holding, the holding pays its own step, and 99 goes back to Carol, who paid. Supply is conserved and every payee's records check against its head.
+
+**The acceptance cases of the three issues.**
+
+| Case | How | Shown |
+|---|---|---|
+| #34.1 at most once in a calendar period | RENT writes the month it paid in a register and reads it | test |
+| #34.2 early, late or second execution | the rule pays nothing; the request is applied with outcome `nothing` and its sender pays for asking (§6; §13, point 3) | test |
+| #34.3 anyone triggers, nobody alters the terms | a request carries no term; registers are written only by the rule; an order is never changed in place | test |
+| #34.4 cancellation | the order is removed; in its own block, by block order | test |
+| #34.5 insufficient funds | the step's sum is checked against the balance; RENT pays the whole amount or nothing and writes the month only when it pays | test |
+| #34.6 replays, another network | main's sequence numbers; the signed hash of block 0 (§10) | not in the model: it has no signatures |
+| #34.7 policy, spend cap, cooldown once | §4, wallet clause | test for the clause; cooldown stream and spend totals are not on main |
+| #34.8 admission and application agree | one function (§10) | not shown: node path |
+| #34.9, #35.8 capability | `getpaymentinterface`; a wallet knows a schedule by the hash of its text | design |
+| #35.1 20% of 101 gives 20 and 81 | ROUTE: `amount * s0 / 10000`, floor | test; exact up to `2^24 - 1` |
+| #35.2 recipient offline | the node steps the order when the credit is applied | test |
+| #35.3 no bypass by a normal transfer | every final transfer to the account is an arrival; a parked one is refused (§4) | test for transfers; parks are not in the model |
+| #35.4 self-route, bad destination, over 100%, recursion | a set refuses a key register that names the owner; a step that pays its own account, no valid key or more than arrived refuses the transfer whole; ROUTE routes nothing above 9,000 bp; a rule's credit starts no rule | tests |
+| #35.5 change under protected administration | set and cancel pass the rule-change guard | test |
+| #35.6 gross, net, routed, fee visible | the record of the arrival step (§8) | test |
+| #35.7 replay and restore | §11 | model: replay gives the same roots; node not shown |
+| #63 payout computed by a rule, legs atomic | ESCROW: two approvals, then four legs in one step that sum to what is held; caps are rule text (§13, point 7) | tests |
+
+### 6. Fees
+
+- **Set, cancel, request** are fee-bearing types (`FEE_BEARING_TX_TYPES`), charged what main charges a transaction without transfers: one fee query, `o9 + o8`, with the sender on `i12` (`consensus/fees.py`). A set that brings a text the book does not hold pays that fee once more for each started KiB of it.
+- **Arrival:** nothing beyond the payer's one transfer fee: 101 routed at a fifth gives 20 and 81 with one fee. A route cannot surprise a sender with a fee.
+- **Clock:** what that fee query gives at the block's time with no sender, asked once a block. Every clock step of the block costs it, also one that pays nothing; it is taken before the step from the holding's balance, or from the owner's balance for an order, and paid where main's fees go. So a rule that wakes itself in every block pays for every block, out of its own money. An order's set signs the most its owner pays for one clock step; a wake whose fee is above that is not stepped (`asleep_fee_limit`).
+- **Who pays for a rule's "no".** A request pays its fee whatever the rule decides, also when the rule's answer fails a check: it is applied, and its record says `nothing` or `refused:<check>`. A transfer refused by the checks of an arrival step pays nothing, as a transfer that its sender's clause blocks pays nothing on main; the step that refused it counts in the block's budget when a proposer carries it (§7), and at admission it runs under what main puts on every refused transaction: the request budget of admission, its four contexts, and the RPC and peer buckets.
+- **No fee, no step.** A holding or an owner that cannot pay a wake's fee is not stepped: the wake is stored as 0 and the record says so. A request can start it again. Nothing accrues: there is no debt.
+- **What ends a holding.** Its rule, by paying it out; or its life. A holding ends 366 days after it was made: the node returns what it holds to its source, without a step and without a fee. This is the only payment the node makes by itself, the same for every holding, and it is why money cannot stay held for ever under a text that never pays.
+
+### 7. What bounds a block's engine work
+
+**No verdict depends on a clock.** A text is admitted by the parser. A step has one result by the form. Hot and cold (below) are read from the book. So two nodes can differ only in how long they take, never in what they decide.
+
+**The cost of a text is a sum over its parts, and the parts are small.** A guard has at most 8 comparisons; a leaf at most 16 assignments. A text has at most 8 guards and 9 leaves, and a step asks at most 8 guards and one leaf. So
+
+```
+build(text) <= 8 * G + 9 * L        step(text) <= 8 * g + l
+```
+
+where `G`, `L`, `g`, `l` are the dearest build and step of a guard and of a leaf. Those are searched (`scripts/b01_part_search.py`): hand-made hostile shapes at the limits (tautologies, contradictions, chains, wrap-around sums, eight key comparisons, nested `*` and `/`, division by zero, sixteen outputs of four operators), random parts, and a hill climb that keeps mutating the dearest; then the dearest 24 by build and the dearest 24 by step of each kind are built 5 more times and stepped 5 times on each fact set. On tau-lang v0.8.6, one core of a 2-core host:
+
+| Kind | Parts measured | Build ms, single readings: median / p99 / largest | Step ms, single readings: median / p99 / largest | The dearest again: largest median build / step (ms) |
+|---|---|---|---|---|
+| guard | 5,073 | 63.8 / 287.8 / 370.6 | 13.6 / 32.4 / 151.3 | 91.3 / 26.8 (48 parts) |
+| leaf | 4,669 | 148.2 / 242.5 / 331.6 | 28.9 / 56.9 / 173.5 | 221.9 / 45.9 (47 parts) |
+
+9,742 parts in all; none failed to build and none passed the 60 s limit. A single reading on a shared host carries the host's noise (one guard build read 349 ms in the search and 45 ms as the median of five more), which is what the second pass is for. With its largest medians, `8G + 9L` is 2.73 s and `8g + l` is 260 ms.
+
+For comparison, the whole RENT text handed to the engine as one spec builds in 2.4 s; its 15 parts build in 0.44 s. That is the effect the searches on this issue found from the other side: a whole text's build is not bounded by its counts. Builds of 28 to 38 s were posted here for whole texts that pass other screens, and on 16 Dec one of 100 s (@kioway-dev's own stress text: an arithmetic chain of 477 operators in four outputs). A part has one conditional and nothing nested in it, no bitwise operator, at most 4 operators an assignment and 64 a leaf.
+
+**The seven texts**, each in a worker that has built nothing of it (ms):
+
+| Text | Parts | Build of all its parts (a cold step) | Step: median / largest | Engine calls of a step, at most | 32 hot steps | The whole text as one spec: build |
+|---|---|---|---|---|---|---|
+| ROUTE | 3 | 70 | 7.3 / 11.6 | 2 | 0.23 s | 60 |
+| SPLIT | 3 | 130 | 9.1 / 15.9 | 2 | 0.32 s | 150 |
+| ALLOWANCE | 7 | 220 | 22.6 / 31.1 | 4 | 0.72 s | 241 |
+| TIMELOCK | 5 | 96 | 13.8 / 22.9 | 3 | 0.39 s | 61 |
+| RENT | 15 | 439 | 39.4 / 48.3 | 8 | 1.30 s | 2,439 |
+| OPEN | 3 | 168 | 11.6 / 17.8 | 2 | 0.38 s | 244 |
+| ESCROW | 11 | 514 | 35.1 / 44.9 | 6 | 1.29 s | 1,434 |
+
+**A block's work is bounded by three counts the state fixes.** They are block validity, as main's rule budget is (`max_rule_txs_per_block`, "over-budget blocks are invalid"); a proposer may carry fewer, and what does not fit waits, a transaction in the pool and a wake in the queue.
+
+- **16 steps among a block's transactions and 16 on the clock.** One transaction starts at most 8 steps. A step that ran and was refused stays counted, so a block cannot carry more refused work than work.
+- **Of each 16, one may be cold.** The book holds the **hot list**: the texts stepped most recently, in order, as many as have 512 parts together (30 texts of the largest form, 170 of the smallest). A step of a text on it is hot. A step of any other text is cold: its text goes to the front of the list and the oldest leave. A node keeps every part of the hot texts built, and builds a cold text whole at its step. A cold wake that finds the block's cold step spent stays due, and the wakes after it are served; a hot text is never held back by a cold one. Hot and cold are read from the book, not from what a node happens to have built: a budget of builds that depended on a node's own cache would let two nodes count a block differently (3 tests).
+
+So a block's payment work is at most `32 * (8g + l) + 2 * (8G + 9L)`: 13.8 s at the dearest parts the search found. With the seven texts: 32 hot steps of RENT, the dearest to step, take 1.4 s, and a block whose two cold texts are RENT and ESCROW, the dearest to build, takes 1.9 s. For scale, main's own budget admits 8 rule transactions a block, each a build under a per-request budget of 60 s while mining and 600 s while validating.
+
+A text costs a cold slot only when it has left the list. Because a text holds no number of a payment, the accounts that pay rent share one text, and it stays hot.
+
+**A node that starts** builds the hot list before it follows the tip: at most 512 parts, 51 s when every part is at the limits. A worker is replaced as main replaces a policy worker (after 500 builds, 20,000 steps or 1 GiB): for this pool the new process builds the hot list before the old one stops, so no block waits for it. A new process costs 86 ms before its first build.
+
+**A slow node.** A node whose part build or step passes main's `validation_ceiling` gives no verdict on the block and tries it again (`chain_state.py`, "not accepted now"), as main does for any Tau request: it is behind, never on another state. No request of this design is near it: the dearest is one text's build.
+
+**Memory.** A worker before any part: 39.8 MB. With the 47 parts of the seven texts built: 68.5 MB. With a full hot list at the limits (512 parts, every guard of 8 comparisons, every leaf of 16 outputs): 461 MB, 0.77 MB a part. That is the most the pool's worker holds for payments; admission has a worker of its own, which holds what it was asked. A built part grows as it is stepped: 7.6 MB over 12,000 engine steps of ROUTE, which the worker's replacement takes back.
+
+**What this is not.** It is a bound by measurement on one machine and one platform, summed over parts; it is not a proof about the engine, and it is not a meter. If the engine gains a work counter, a part is the natural unit to meter. What the form does give without one: the object the engine is asked to build is small, known in advance, and the same shape for every text.
+
+### 8. Each payment is a record under the block's hash, and the payee can check that none is missing
+
+Every step leaves a **record**: block height and index, the instance, the trigger, who paid or asked, the event's amount, each action (amount, recipient, text held under, the holding made), the fee, the outcome (`paid`, `nothing`, `asleep_no_fee`, `refused:<check>`, `expired`), the registers and wake after it. A clock step has no transaction; its record is the same kind as the others.
+
+- The instance row holds the count and the running hash of its records: `head = H(head, record)`. So one instance's history is a chain under the state hash, and a missed payment is in it: a clock step that paid nothing, or a due wake in the row.
+- The account row holds, for every address a rule ever paid or held money for, the count and the running hash of the records that name it: `head = H(head, record, action index)`. This is one more field beside a balance; an address that receives a rule's payment already has an account row on main.
+
+Both are rows of the book, under `consensus_meta_hash` and the header's `state_hash`. `getpayments <address> [from <count>]` returns the address's records in order with the committed count and head; a reader recomputes the head. A node that leaves one out, changes one or adds one fails the head (test). So a payee reads every payment by its own address and knows the list is complete, on the same footing as its balance: under the state hash that every node which applied the block computed. The records themselves are history, kept by nodes like blocks; the state grows by two numbers per instance and per paid address, not by a row per payment.
+
+### 9. Limits nobody else can fill, and what the constants allow
+
+- **Per account:** 16 orders, one of them the arrival order; 4,096 holdings made by one owner. Only a step of the owner's own rule makes one, out of money paid to the owner; SPLIT's least amount (a register) is what an arrival must bring to be split at all, so filling an account's 4,096 means paying it 4,096 arrivals of at least that amount.
+- **Per step:** 4 actions. **Per holding:** one clock step per block, a life of 366 days.
+- **Per block:** 16 + 16 steps, 1 + 1 of them cold (§7).
+- **Storage:** an order or holding row is about 400 to 520 bytes; a text is stored once. Every holding comes from a step that paid a fee and locks at least one more.
+- **The book's root** is a count and a lane sum of row hashes, the construction main uses for the clause registry (`clause_state_add`, `clause_root_from_state`), so a block touches the rows it changed and the root does not pass over the others. The due list is an index on (wake, id).
+
+**The clock, in numbers.** A block serves 16 wakes, and while wakes are due the miner seals one block every 2 s plus the block's own work. So at best 8 wakes a second: N wakes due in the same second are served in N/16 blocks, 1,000 in about two minutes, 100,000 in about 3.5 hours, a million in about a day and a half; a real node is slower by whatever a block costs it, which is not measured here. That is what this design is meant for: any number of orders whose due times are spread; a few thousand payments due at the same moment, served within minutes; a hundred thousand rents due at midnight on the 1st, served over the following hours, oldest first, none skipped, and RENT's window says whether a late step still pays (a window of 3 days does). A payee who cannot wait sends a request: it is served among the block's 16 transaction steps, by fee order as main orders any transaction, and the rule pays on it as it would on the clock.
+
+What would raise it: the budgets are counts, parameters a vote can change beside `max_rule_txs_per_block` (`payment_steps_per_block`, `payment_cold_steps_per_block`, `payment_hot_parts`), and §7 says what a step costs. Steps of instances that share no account could run on several workers; that is not designed here.
+
+### 10. Interfaces
+
+- **Transactions.** Three new `tx_type`s, signed over main's fields plus their own, through `signing_message_bytes`, in the three places that build that message (the node, the web wallet, the Android wallet): `payment_order_set` (slot, text or its hash, up to two texts its actions hold under, 12 registers, first wake, arrival flag, the fee limit of a clock step); `payment_order_cancel` (slot); `payment_request` (instance, amount, key). Replays fail by main's sequence numbers. Each of the three also signs the hash of block 0 of its network: #34 asks that reuse on another network fails, and main's signed fields name no network.
+- **Admission and application call one function.** Admission runs it against the tip, in main's admission context and under its request budget; application against the state before the transaction.
+- **Read-only RPC:** `getpaymentorders <address>` and `getholdings <address>` (as owner, beneficiary or source): text hash, registers, wake (the next due time), paying steps, last paid, total paid, status; `getpayments <address>` (§8); `gettxstatus` gives a transaction its records; `checktx` answers a transfer with the recipient's arrival step included (the actions and the one fee) and a request with the step it would cause, before it is sent, in main's tier of expensive commands; `getpaymentinterface` reports what the node owns: the version, the band, the limits of §3 and §9, the fee rule, which credits are arrivals, the definitions of the five calendar facts. A rule's own schedule and rounding are its text, which a wallet knows by its hash.
+
+### 11. Persistent state, activation, restart, replay, reorganisation
+
+- **State:** the rows of §1, in SQLite tables written in the block's commit transaction, and their root in `build_mechanism_metadata` beside `rule_clauses_root` and `retractable_transfers_root`. The root and `payment_rules_active` enter the metadata only once the flag is set, as `approval_slots_active` does, so an existing chain keeps its hashes until then.
+- **Money:** a credit made by an action goes the way main's release sweep credits a recipient; what holdings hold is counted in main's supply check after every block (`_escrow_total`).
+- **Determinism:** the state after a block is a function of the state before it and the block: the facts are consensus values (block time, balances, rows), the parts are pure functions, the checks read state only. A replay steps every rule again and reproduces the state hash or stops there.
+- **A reorganisation** rebuilds state from stored blocks as main does; payment rows, the hot list and records are rebuilt with it, and the records of a dropped block are dropped. Built parts are not state: they survive a reorganisation and are rebuilt after a restart.
+- **A governance activation** resets main's evaluator to its consensus and application rules; payment texts are not among them and their parts live in a pool of their own.
+- **Dependencies:** tau-lang at main's pin; main's rule syntax, policy worker, rule-change guard and fee query. No change to `o5`, `o8`, `o9`.
+
+### 12. Evidence, and its level
+
+Branch [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) at `9db3920`, main `920e551`, tau-lang v0.8.6 (`0cfd91ba`) built from source. Run: `PYTHONPATH=<tau-lang>/build-Release/bindings/python/nanobind python -m pytest tests/test_b01_design_native.py -p no:asyncio`.
+
+- `payments_ref/`: the band, the screen and the split into parts, the evaluator on main's `tau_policy.PolicyEvaluator` with the worker of §3, and a reference machine for §4: a small ledger with orders, holdings, the hot list, the clock, fees and records. It is a model of the design, about 1,400 lines, **not the node**.
+- `tests/test_b01_design_native.py`, 54 tests: the screen and 20 refusals; the parts against the whole text; the composition; the named cases (the grant of 5,000 at 500 a week; 101 routed at a fifth; the 5% royalty on 101; a routed share never routed again; the monthly payment on the 31st through February, also a leap one); once a month whoever asks; short of money; cancel inside a block; the end; the wallet clause; the guard; the escrow and its refund; who pays; the fee limit of a clock step; the sleeping holding and its return; the clock's budget; hot and cold; replay and the payee's check.
+- [`docs/evidence/b01_part_search.txt`](https://github.com/nikifers85/tau-testnet/blob/design/payments-b01/docs/evidence/b01_part_search.txt) and [`b01_costs.txt`](https://github.com/nikifers85/tau-testnet/blob/design/payments-b01/docs/evidence/b01_costs.txt): the numbers of §7, with every measured part.
+
+**Level.** Every rule step in these tests is the real engine through main's policy worker. Everything around the step is the reference machine. Not shown: signed transactions, admission, block application, persistence, two nodes, a restart, a replay from genesis and a reorganisation on the node. Those are the first deliverable of the build, and the replay and payee-check tests of the model say what they have to reproduce.
+
+### 13. Limits and deviations, in one place
+
+Each is a choice of this design; none is left open.
+
+1. **The form.** The criteria ask for arbitrary valid Tau rules within documented limits. Here a payment text is a decision list of at most 8 cases with the limits of §3. A valid Tau rule that nests conditionals, leaves an output open, reads an output or an earlier step is not admitted; state lives in registers. That is the price of §7: the searches on this issue showed that counts on a whole text do not bound its build. In one point the form is wider than main's fragment: a leaf may multiply two inputs.
+2. **A payment made by a rule starts no arrival order.** A route or a royalty takes its share of every transfer signed to the account and of nothing else: a draw from a holding, a rent or an escrow settlement reaches the account whole. A royalty on sales that a rule settles has to be an action of that rule.
+3. **A request the rule answers with nothing is applied, not rejected** (#34, case 2, says rejected). It moves nothing, its record says `nothing`, and its sender pays its fee: a refusal that cost nothing would be engine work nobody paid for. `checktx` gives the answer before it is sent.
+4. **A route is judged per payment as well as at installation** (#35 asks for installation). A set refuses a key register that is no key or names the owner. Whether a text pays its own account or more than arrived by other means is known only at a step, and then the payer's transfer is refused whole and `checktx` says so before it is sent.
+5. **Parked payments** to an account with an arrival order are refused (§4), where #35 recommends routing claimed payments.
+6. **A holding lives at most 366 days** (§6). An order has no end of its own beyond its text's; #34's "until I cancel it" holds.
+7. **Caps (#63)** per execution and per period are rule text over registers, as in ALLOWANCE; the node enforces only that a step spends no more than is available. An occurrence limit or a maximum total (#34) is one more register and one more comparison in a text of the same form; RENT has an end and no such count.
+8. **A request carries one amount and one key.** ESCROW collects two approvals over two requests.
+9. **A text that has left the hot list waits for one of a block's cold slots** (§7): a rarely used text of one's own can be served a block or more late; a shared text is not.
+10. **The bound of §7 is measured,** on Linux x86-64 only. Main's own `o5` clauses are built the same way, by the same worker.
+11. **Amounts** stay within main's `bv[24]`. **Time** is the proposer's timestamp within main's bounds (§4).
+12. **The host of these measurements** has Python 3.14 (main's image has 3.15) and no Spot: tau-lang's Spot tools are stubs that fail if called, and no spec of this design called them.
+
+### 14. Stages, as the bounty page orders them
+
+1. Payments the network starts: the band and its activation, texts and orders, the step path with its three triggers on orders, the budgets and the hot list, records and `getpayments`, the fee of a clock step, the miner's wake; RENT and ROUTE as named tests on two nodes with restart, replay and reorganisation.
+2. Spending limits: holdings with registers, requests on them; ALLOWANCE.
+3. Time-based restrictions: TIMELOCK; the window and calendar cases of RENT.
+4. Conditional refunds: clock steps on holdings, the return, the 366-day end.
+5. Combined rules: the composition, the grant and the escrow on two nodes; RPC, CLI, documentation.
+
+### What changed since 9 Dec
+
+- **Parts.** The text of 9 Dec built each text whole (up to 5.8 s for the dearest found) and said that a search is not a proof. A text is now a decision list built and stepped by its parts; the search is over parts.
+- **One result** is by the form, with no question to the engine.
+- **Budgets a block cannot exceed:** steps, and cold steps read from a hot list in the state (§7).
+- **The band** is `i400`–`i432` and `o400`–`o452` with a stated reservation; the text of 9 Dec used numbers main reserves (`i12`, `i14`–`i16`).
+- **Scalars are `bv[64]`,** so a share is exact; the text of 9 Dec was `bv[24]` and asked for small ratios.
+- **Orders,** so that #34's rent runs on the payer's balance with nothing reserved; RENT, ROUTE, TIMELOCK, OPEN and ESCROW are new texts, each run.
+- **Records and heads** (§8), **the arrival's one fee** (the text of 9 Dec charged the sender a step), **the clock and main's miner** (§4, §9), **parked payments**, and the pin: main `920e551`, tau-lang v0.8.6.
