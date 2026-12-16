@@ -330,3 +330,124 @@ class TestABranchThatLoses(PaymentChainTestCase):
         self.assertEqual((on_a["time"], on_b["time"]), (BASE_TS + WAKE, BASE_TS + WAKE + 7))
         order_row = chain_state._lifecycle_manager.payments.orders[payments.order_key(OWNER, 1)]
         self.assertEqual((order_row.paid_steps, order_row.total_paid, order_row.wake), (1, 500, DEC_14))
+
+
+class TestWhatANodeAnswers(PaymentChainTestCase):
+    """The read-only commands of the design (§10), on the chain of the story."""
+
+    def setUp(self):
+        super().setUp()
+        self.chain = TestTheBookOnDisk.story(self)
+        self.adopt(self.chain)
+        self.book = chain_state._lifecycle_manager.payments
+
+    @staticmethod
+    def ask(command):
+        import importlib
+
+        class Container:
+            pass
+        container = Container()
+        container.db = db
+        module = importlib.import_module("commands." + command.split()[0])
+        return json.loads(module.execute(command, container))
+
+    def data(self, command):
+        answer = self.ask(command)
+        self.assertEqual(answer["status"], "ok", answer)
+        return answer["data"]
+
+    def test_a_payee_reads_its_payments_and_recomputes_the_committed_head(self):
+        got = self.data(f"getpayments {PAYEE}")
+        self.assertEqual((got["count"], got["head"]), tuple(self.book.paid_in[PAYEE]))
+        self.assertEqual([r["outcome"] for r in got["records"]], ["paid", "paid"])
+        self.assertEqual(payments.payee_head(got["records"], PAYEE), (got["count"], got["head"]))
+        # one left out, or one altered, does not reach the committed head
+        self.assertNotEqual(payments.payee_head(got["records"][1:], PAYEE)[1], got["head"])
+        altered = json.loads(json.dumps(got["records"]))
+        altered[0]["hash"] = "0" * 64
+        self.assertNotEqual(payments.payee_head(altered, PAYEE)[1], got["head"])
+        # a reader that has the first payment asks for the rest and goes on from its head
+        rest = self.data(f"getpayments {PAYEE} from 1")
+        self.assertEqual((rest["from"], len(rest["records"])), (1, 1))
+        self.assertEqual(rest["head_before"], payments.payee_head(got["records"][:1], PAYEE)[1])
+        head = rest["head_before"]
+        for record in rest["records"]:
+            for index, action in enumerate(record["actions"]):
+                if action["to"] == PAYEE:
+                    head = payments._h(head, record["hash"], index)
+        self.assertEqual(head, got["head"])
+        none = self.data(f"getpayments {'ab' * 48}")
+        self.assertEqual((none["count"], none["head"], none["records"]),
+                         (0, payments.ZERO_HEAD, []))
+        self.assertEqual(self.ask("getpayments nobody")["error"]["code"], "INVALID_PARAMS")
+        self.assertEqual(self.ask(f"getpayments {PAYEE} from x")["error"]["code"], "INVALID_PARAMS")
+
+    def test_an_account_reads_its_orders_and_the_holdings_it_has_a_part_in(self):
+        got = self.data(f"getpaymentorders {OWNER}")
+        self.assertEqual([o["slot"] for o in got["orders"]], [0, 1, 2])
+        self.assertEqual(got["arrival_order"], payments.order_key(OWNER, 0))
+        route_view, rent_view, vault_view = got["orders"]
+        self.assertEqual((route_view["text_hash"], route_view["arrival"], route_view["status"]),
+                         (T["ROUTE"], True, "active"))
+        self.assertEqual((rent_view["wake"], rent_view["paying_steps"], rent_view["total_paid"],
+                          rent_view["status"]), (DEC_14, 1, 500, "active"))
+        self.assertEqual(rent_view["registers"]["s"][0], 500)
+        self.assertEqual(rent_view["registers"]["k"][0], PAYEE)
+        self.assertEqual(vault_view["registers"]["h"][0], T["TIMELOCK"])
+        self.assertEqual(vault_view["status"], "waiting_for_a_request")
+        self.assertEqual(rent_view["head"], self.book.orders[payments.order_key(OWNER, 1)].head)
+
+        for command in (f"getholdings {THIRD}", f"getholdings {THIRD} beneficiary",
+                        f"getholdings {OWNER} owner", f"getholdings {OWNER} source"):
+            held = self.data(command)
+            self.assertEqual(held["held"], 3000, command)
+            (holding,) = held["holdings"]
+            self.assertEqual((holding["balance"], holding["beneficiary"], holding["source"],
+                              holding["text_hash"]), (3000, THIRD, OWNER, T["TIMELOCK"]))
+            self.assertEqual(holding["ends"], holding["created"] + payments.HOLDING_LIFE)
+        self.assertEqual(self.data(f"getholdings {PAYEE}")["holdings"], [])
+        self.assertEqual(self.data(f"getholdings {THIRD} owner")["holdings"], [])
+        self.assertEqual(self.ask(f"getholdings {THIRD} nobody")["error"]["code"], "INVALID_PARAMS")
+
+    def test_a_transaction_status_carries_the_records_of_the_steps_it_started(self):
+        transfer_hash = db.get_block_by_hash(self.chain[2].block_hash)["tx_ids"][0]
+        status = self.data(f"gettxstatus {transfer_hash}")
+        self.assertEqual(status["status"], "confirmed")
+        (record,) = status["payments"]
+        self.assertEqual((record["outcome"], record["instance"]),
+                         ("paid", payments.order_key(OWNER, 0)))
+        self.assertEqual(record["actions"], [{"amount": 20, "to": PAYEE, "under": "", "holding": ""}])
+        funding_hash = db.get_block_by_hash(self.chain[0].block_hash)["tx_ids"][0]
+        self.assertNotIn("payments", self.data(f"gettxstatus {funding_hash}"))
+
+    def test_the_interface_says_what_the_node_owns(self):
+        got = self.data("getpaymentinterface")
+        self.assertEqual((got["active"], got["network"]), (True, db.get_genesis_hash()))
+        self.assertEqual((got["band"]["low"], got["band"]["high"]), (400, 499))
+        self.assertEqual(got["band"]["inputs"]["i400"], {"name": "trigger", "width": 64})
+        self.assertEqual(got["band"]["outputs"]["o404"], {"name": "to0", "width": 384})
+        self.assertEqual(got["band"]["node_only"], ["o498", "o499"])
+        self.assertEqual((got["limits"]["steps_per_block"], got["limits"]["cold_steps_per_block"],
+                          got["limits"]["hot_parts"], got["form"]["cases"]), (16, 1, 512, 8))
+        self.assertEqual(sorted(got["transaction_types"]), sorted(payments.PAYMENT_TX_TYPES))
+        chain_state._lifecycle_manager.apply_host_contract_patch(
+            {"payment_steps_per_block": 8, "payment_strike": [T["RENT"]]})
+        got = self.data("getpaymentinterface")
+        self.assertEqual((got["limits"]["steps_per_block"], got["struck"]), (8, [T["RENT"]]))
+        self.assertEqual(self.data(f"getpaymentorders {OWNER}")["orders"][1]["status"], "struck")
+
+    def test_a_node_that_starts_builds_its_hot_list_before_it_steps(self):
+        hot = list(self.book.hot)
+        self.assertTrue(hot)
+        self.restart()                                  # a new process: nothing built
+        book = chain_state._lifecycle_manager.payments
+        self.assertEqual(book.hot, hot)
+        evaluator = payments.part_evaluator("apply")
+        before = evaluator.stats()
+        self.assertEqual(payments.warm(book), len(hot))
+        built = evaluator.stats()
+        self.assertNotEqual(built, before)
+        # every hot text again: nothing is left to build
+        self.assertEqual(payments.warm(book), len(hot))
+        self.assertEqual(evaluator.stats(), built)

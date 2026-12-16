@@ -863,3 +863,100 @@ def close_part_evaluators() -> None:
         _evaluators.clear()
     for evaluator in evaluators:
         evaluator.close()
+
+
+# --- what a node answers: views for the read-only commands --------------------------------
+PREVIEW_FIELDS = ("instance", "owner", "trigger", "actor", "amount", "actions", "fee",
+                  "outcome", "wake")
+TRIGGER_NAMES = {band.ARRIVAL: "arrival", band.REQUEST: "request", band.CLOCK: "clock"}
+
+
+def preview_of(record: dict) -> dict:
+    """The part of a record a sender is shown before a transaction is sent."""
+    return {name: record[name] for name in PREVIEW_FIELDS if name in record}
+
+
+def registers_view(registers) -> dict:
+    """s0..s7 as numbers, k0 and k1 as keys, h0 and h1 as text hashes."""
+    regs = list(registers)
+    return {
+        "s": [int(v) for v in regs[:8]],
+        "k": [key_hex(v) for v in regs[8:10]],
+        "h": [("%064x" % v) if v else "" for v in regs[10:12]],
+    }
+
+
+def instance_view(book: "PaymentBook", inst: Instance) -> dict:
+    """One order or holding as getpaymentorders and getholdings return it."""
+    if inst.text_hash in book.struck:
+        status = "struck"
+    elif inst.kind == "order" and not inst.wake and not inst.arrival:
+        status = "waiting_for_a_request"
+    else:
+        status = "active"
+    view = {
+        "instance": inst.key, "kind": inst.kind, "owner": inst.owner,
+        "text_hash": inst.text_hash, "registers": registers_view(inst.registers),
+        "wake": inst.wake, "created": inst.created, "status": status,
+        "steps": inst.steps, "head": inst.head, "paying_steps": inst.paid_steps,
+        "last_paid": inst.last_paid, "total_paid": inst.total_paid,
+    }
+    if inst.kind == "order":
+        view.update(slot=int(inst.key.rsplit("/", 1)[1]), arrival=inst.arrival,
+                    clock_fee_limit=inst.fee_limit)
+    else:
+        view.update(source=inst.source, beneficiary=inst.beneficiary, balance=inst.balance,
+                    ends=inst.created + HOLDING_LIFE)
+    return view
+
+
+def describe_interface(book: Optional["PaymentBook"], active: bool, network: str) -> dict:
+    """What the node owns of a payment rule: nothing here is a rule's own."""
+    book = book if book is not None else PaymentBook()
+    return {
+        "version": 1,
+        "active": bool(active),
+        "network": network,
+        "transaction_types": sorted(PAYMENT_TX_TYPES),
+        "band": {
+            "low": BAND_LOW, "high": BAND_HIGH,
+            "inputs": {"i%d" % n: {"name": name, "width": width}
+                       for n, (name, width) in sorted(band.INPUTS.items())},
+            "outputs": {"o%d" % n: {"name": name, "width": width}
+                        for n, (name, width) in sorted(band.OUTPUTS.items())},
+            "node_only": ["o%d" % band.HIT, "o%d" % band.ECHO],
+            "triggers": {str(code): name for code, name in sorted(TRIGGER_NAMES.items())},
+        },
+        "form": {
+            "text_bytes": form.MAX_TEXT_BYTES, "cases": form.MAX_CASES,
+            "guard_comparisons": form.MAX_GUARD_COMPARISONS,
+            "leaf_assignments": form.MAX_LEAF_ASSIGNMENTS,
+            "assignment_operators": form.MAX_ASSIGN_OPS, "leaf_muldiv": form.MAX_LEAF_MULDIV,
+        },
+        "limits": {
+            "orders_per_account": ORDERS_PER_ACCOUNT, "holdings_per_owner": HOLDINGS_PER_OWNER,
+            "holding_life_seconds": HOLDING_LIFE, "actions_per_step": band.ACTIONS,
+            "under_texts_per_set": MAX_UNDER_TEXTS, "steps_per_transaction": STEPS_PER_TX,
+            "max_amount": band.MAX_AMOUNT,
+            "steps_per_block": book.limit("steps_per_block"),
+            "cold_steps_per_block": book.limit("cold_steps_per_block"),
+            "hot_parts": book.limit("hot_parts"),
+        },
+        "fees": {
+            "set": "main's fee, once more for each started KiB of text the book does not hold",
+            "cancel": "main's fee", "request": "main's fee, whatever the rule answers",
+            "arrival": "nothing beyond the payer's fee for the transfer",
+            "clock": "main's fee for a step with no sender, from the holding or the order's "
+                     "owner, never above the order's clock_fee_limit",
+        },
+        "arrivals": "a final signed transfer (user_tx): one step per transaction and "
+                    "recipient, on the sum; a payment made by a rule starts no arrival order",
+        "calendar": {
+            "i410": "months since January 1970 of the block time, UTC",
+            "i411": "day of the month, 1-31", "i412": "days in that month",
+            "i413": "block time at which the next month starts",
+            "i414": "days in the next month",
+        },
+        "struck": sorted(book.struck),
+        "hot_texts": len(book.hot),
+    }

@@ -1373,6 +1373,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_approval_subparsers(sub)
     _add_policy_subparsers(sub)
     _add_retractable_subparsers(sub)
+    _add_payment_subparsers(sub)
     _add_node_subparsers(sub)
 
     return parser
@@ -2625,6 +2626,200 @@ def cmd_retractable_id(args: argparse.Namespace) -> int:
     else:
         print(rid)
     return EXIT_OK
+
+
+def _read_text_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as exc:
+        raise _PayloadError(f"cannot read {path}: {exc}") from exc
+
+
+def _payment_text(args: argparse.Namespace) -> str:
+    """The rule text of an order, from --text or --text-file, read verbatim."""
+    if getattr(args, "text", None):
+        return args.text
+    if getattr(args, "text_file", None):
+        return _read_text_file(args.text_file)
+    raise _PayloadError("one of --text or --text-file is required")
+
+
+def _csv(value, convert):
+    return [convert(item.strip()) for item in value.split(",")] if value else []
+
+
+def _payment_network_or_error(args: argparse.Namespace) -> str:
+    if getattr(args, "network", None):
+        return args.network
+    return tx_mod.get_payment_network(host=args.host, port=args.port, timeout=args.timeout)
+
+
+def cmd_payment_set(args: argparse.Namespace) -> int:
+    try:
+        text = _payment_text(args)
+        under = [_read_text_file(path) for path in (args.under_file or [])]
+        registers = tx_mod.payment_registers(
+            _csv(args.s, int), _csv(args.k, str), _csv(args.h, str))
+    except (_PayloadError, ValueError) as exc:
+        print_error(str(exc))
+        return EXIT_LOCAL
+
+    def _build(sender_pubkey, sequence_number, expire_at_height):
+        return tx_mod.build_payment_order_set_tx(
+            sender_pubkey=sender_pubkey,
+            sequence_number=sequence_number,
+            expiration_time=int(_now()) + args.expiry,
+            expire_at_height=expire_at_height,
+            network=_payment_network_or_error(args),
+            slot=args.slot, text=text, registers=registers, under_texts=under,
+            wake=args.wake, arrival=args.arrival, clock_fee_limit=args.clock_fee_limit,
+        )
+
+    return _submit_rule_tx(args, _build)
+
+
+def cmd_payment_cancel(args: argparse.Namespace) -> int:
+    def _build(sender_pubkey, sequence_number, expire_at_height):
+        return tx_mod.build_payment_order_cancel_tx(
+            sender_pubkey=sender_pubkey,
+            sequence_number=sequence_number,
+            expiration_time=int(_now()) + args.expiry,
+            expire_at_height=expire_at_height,
+            network=_payment_network_or_error(args),
+            slot=args.slot,
+        )
+
+    return _submit_rule_tx(args, _build)
+
+
+def cmd_payment_request(args: argparse.Namespace) -> int:
+    def _build(sender_pubkey, sequence_number, expire_at_height):
+        return tx_mod.build_payment_request_tx(
+            sender_pubkey=sender_pubkey,
+            sequence_number=sequence_number,
+            expiration_time=int(_now()) + args.expiry,
+            expire_at_height=expire_at_height,
+            network=_payment_network_or_error(args),
+            instance=args.instance, amount=args.amount, key=args.named_key or "",
+        )
+
+    return _submit_rule_tx(args, _build)
+
+
+def _payment_query(command: str):
+    def run(args: argparse.Namespace) -> int:
+        try:
+            address = _address_or_key(args)
+        except _PayloadError as exc:
+            print_error(str(exc))
+            return EXIT_LOCAL
+        extra = getattr(args, "extra", "")
+        return _simple_query(args, f"{command} {address} {extra}".strip())
+    return run
+
+
+def cmd_payment_list(args: argparse.Namespace) -> int:
+    args.extra = f"from {args.since}" if args.since else ""
+    return _payment_query("getpayments")(args)
+
+
+def cmd_payment_holdings(args: argparse.Namespace) -> int:
+    args.extra = args.role
+    return _payment_query("getholdings")(args)
+
+
+def cmd_payment_interface(args: argparse.Namespace) -> int:
+    return _simple_query(args, "getpaymentinterface")
+
+
+def _add_payment_subparsers(sub) -> None:
+    """`tau-testnet payment ...` -- standing orders, requests and what they paid."""
+    p_pay = sub.add_parser(
+        "payment",
+        parents=[_GLOBAL_PARENT],
+        help="Payment rules (set, cancel, request, orders, holdings, list)",
+    )
+    psub = p_pay.add_subparsers(dest="payment_command", required=True)
+    common = [_GLOBAL_PARENT]
+
+    def _key_group(parser, required=True):
+        src = parser.add_mutually_exclusive_group(required=required)
+        src.add_argument("--key", help="Logical name of a saved key")
+        src.add_argument("--privkey", help="Private key (hex or decimal)")
+
+    def _tx_flags(parser):
+        parser.add_argument("--fee", default=None, help=FEE_HELP)
+        parser.add_argument(
+            "--expiry", type=int, default=tx_mod.DEFAULT_EXPIRY_SECONDS,
+            help="Seconds until expiration_time (default: %(default)s)",
+        )
+        parser.add_argument("--expire-in", type=_block_count, default=1000,
+                            help="Blocks the transaction may land in, from the next one")
+        parser.add_argument("--expire-at-height", type=int,
+                            help="Absolute expiry height (overrides --expire-in)")
+        parser.add_argument("--network",
+                            help="Hash of block 0 (default: asked of the node)")
+
+    p_set = psub.add_parser("set", parents=common,
+                            help="Set a standing order under a payment rule text")
+    _key_group(p_set)
+    p_set.add_argument("--slot", required=True, type=int, help="Slot of the order, 0-15")
+    text = p_set.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text", help="The rule text")
+    text.add_argument("--text-file", help="File holding the rule text")
+    p_set.add_argument("--under-file", action="append",
+                       help="File of a rule text the order's actions hold under (at most two)")
+    p_set.add_argument("--s", help="Number registers s0..s7, comma-separated")
+    p_set.add_argument("--k", help="Key registers k0,k1 (96 hex each)")
+    p_set.add_argument("--h", help="Text registers h0,h1 (64 hex text hashes)")
+    p_set.add_argument("--wake", type=int, default=0, help="First clock step, unix time (0: none)")
+    p_set.add_argument("--arrival", action="store_true",
+                       help="Step on every final transfer the account receives")
+    p_set.add_argument("--clock-fee-limit", type=int,
+                       help="The most one clock step may cost the owner")
+    _tx_flags(p_set)
+    p_set.set_defaults(func=cmd_payment_set)
+
+    p_cancel = psub.add_parser("cancel", parents=common, help="Cancel a standing order")
+    _key_group(p_cancel)
+    p_cancel.add_argument("--slot", required=True, type=int, help="Slot of the order, 0-15")
+    _tx_flags(p_cancel)
+    p_cancel.set_defaults(func=cmd_payment_cancel)
+
+    p_req = psub.add_parser("request", parents=common,
+                            help="Ask an order or a holding to step")
+    _key_group(p_req)
+    p_req.add_argument("instance", help="<owner>/<slot> of an order, or a holding id")
+    p_req.add_argument("--amount", type=int, default=0, help="The amount the request names")
+    p_req.add_argument("--named-key", help="The key the request names (96 hex)")
+    _tx_flags(p_req)
+    p_req.set_defaults(func=cmd_payment_request)
+
+    p_orders = psub.add_parser("orders", parents=common, help="The orders of an account")
+    p_orders.add_argument("--address", help="Address (default: your key's)")
+    _key_group(p_orders, required=False)
+    p_orders.set_defaults(func=_payment_query("getpaymentorders"))
+
+    p_hold = psub.add_parser("holdings", parents=common,
+                             help="Holdings an address owns, funds or is paid from")
+    p_hold.add_argument("--address", help="Address (default: your key's)")
+    _key_group(p_hold, required=False)
+    p_hold.add_argument("--role", choices=["owner", "beneficiary", "source", "all"],
+                        default="all")
+    p_hold.set_defaults(func=cmd_payment_holdings)
+
+    p_list = psub.add_parser("list", parents=common,
+                             help="The payments rules made to an address, with the committed head")
+    p_list.add_argument("--address", help="Address (default: your key's)")
+    _key_group(p_list, required=False)
+    p_list.add_argument("--since", type=int, default=0,
+                        help="Skip this many payments already read")
+    p_list.set_defaults(func=cmd_payment_list)
+
+    p_iface = psub.add_parser("interface", parents=common,
+                              help="What the node owns of a payment rule")
+    p_iface.set_defaults(func=cmd_payment_interface)
 
 
 def _add_retractable_subparsers(sub) -> None:

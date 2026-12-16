@@ -26,7 +26,8 @@ from consensus.rule_offers import (
     RULE_OFFER_TX_TYPES,
 )
 from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
-from consensus.payments import PAYMENT_TX_TYPES, TX_TYPE_PAYMENT_ORDER_SET
+from consensus.payments import (PAYMENT_TX_TYPES, TX_TYPE_PAYMENT_ORDER_SET,
+                                TX_TYPE_PAYMENT_REQUEST)
 from consensus.approvals import (
     APPROVAL_TX_TYPES,
     approval_slots_active,
@@ -470,6 +471,7 @@ class _TauFacts:
     def __init__(self):
         self.tau_steps = 0
         self.fee_estimated = False
+        self.payment_steps: list = []      # previews of the payment steps a dry run started
 
 
 class _AdmissionTau:
@@ -607,7 +609,43 @@ def _revision_refusal(receipt: dict):
     )
 
 
-def _payment_arrival_refusal(sender_pubkey: str, transfers, now: int, height: int):
+def _payment_request_preview(payload: dict, now: int, height: int, fee: int) -> list:
+    """The step a payment_request would start at the tip, for `checktx estimate`.
+    Advisory: a copy of the tip's book, the admission pool of payment parts,
+    and no wallet clause asked."""
+    import copy
+    from consensus import payments
+
+    lm = chain_state.get_committed_lifecycle_manager()
+    if lm is None or getattr(lm, "payment_rules_active", False) is not True:
+        return []
+    try:
+        request = payments.parse_request(payload)
+    except payments.PaymentShapeError:
+        return []
+    book = copy.deepcopy(lm.payments)
+    staged: dict = {}
+
+    def read(address):
+        if address in staged:
+            return staged[address]
+        return int(chain_state.get_committed_spendable_balance(address))
+
+    ctx = payments.StepContext(
+        evaluator=payments.part_evaluator("admission"),
+        read_bal=read, write_bal=staged.__setitem__, now=now, height=height,
+        budget=payments.BlockBudget(),
+        valid_key=lambda key: validate_bls_pubkey(key, "recipient") is None,
+    )
+    try:
+        return [payments.preview_of(
+            book.step_request(ctx, request, event="admission", fee=int(fee)))]
+    except payments.PaymentRefused as refusal:
+        return [{"instance": request.instance, "outcome": "refused:" + refusal.code}]
+
+
+def _payment_arrival_refusal(sender_pubkey: str, transfers, now: int, height: int,
+                             sink: list | None = None):
     """The `_qt_err` verdict when the arrival rule of a recipient refuses these
     transfers at the tip, else None.
 
@@ -653,7 +691,10 @@ def _payment_arrival_refusal(sender_pubkey: str, transfers, now: int, height: in
     )
     for to_addr in targets:
         try:
-            book.step_arrival(ctx, to_addr, sender_pubkey, arrived[to_addr], event="admission")
+            record = book.step_arrival(
+                ctx, to_addr, sender_pubkey, arrived[to_addr], event="admission")
+            if sink is not None and record is not None:
+                sink.append(payments.preview_of(record))
         except payments.PaymentRefused as refusal:
             if refusal.code in payments.BUDGET_CODES:
                 continue        # a fact about one block, not about this transaction
@@ -1456,6 +1497,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         refusal = _payment_arrival_refusal(
                             sender_pubkey, all_validated_transfers, admission_ts,
                             tip_view.next_block_height,
+                            sink=facts.payment_steps,
                         )
                         if refusal is not None:
                             return refusal
@@ -1598,6 +1640,15 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             if facts.fee_estimated:
                 verdict["estimated_fee"] = str(estimated_fee_total)
                 verdict["fee_limit"] = str(fee_limit_int)
+            if estimate and tx_type == TX_TYPE_PAYMENT_REQUEST:
+                try:
+                    facts.payment_steps.extend(_payment_request_preview(
+                        payload, admission_ts, tip_view.next_block_height,
+                        int(estimated_fee_total) if facts.fee_estimated else 0))
+                except Exception:
+                    logger.exception("payment request preview failed")
+            if facts.payment_steps:
+                verdict["payment_steps"] = list(facts.payment_steps)
             update_id = admission_eval.data.get("update_id")
             if update_id:
                 verdict["update_id"] = update_id

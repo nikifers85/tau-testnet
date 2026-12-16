@@ -296,6 +296,27 @@ def _process_owing_reexec(raw_command: str, container: ServiceContainer, client_
 
 
 
+def _warm_payment_parts(chain_state_module) -> None:
+    """Build every part of the hot texts of the payment book (consensus/payments.warm).
+    Never fatal: a text that was not built ahead builds at its first step."""
+    try:
+        lm = chain_state_module.get_committed_lifecycle_manager()
+        if lm is None or getattr(lm, "payment_rules_active", False) is not True:
+            return
+        from consensus import payments
+        started = time.monotonic()
+        built = payments.warm(lm.payments)
+        logger.info(
+            "Payment rules: %d hot text(s) built in %.2fs before following the tip",
+            built, time.monotonic() - started,
+        )
+    except Exception:
+        logger.warning(
+            "Payment rules: the hot list was not built ahead; a text builds at its first step",
+            exc_info=True,
+        )
+
+
 # --- NetworkService helpers ---
 # How long the main thread waits for the libp2p listener before it starts the
 # WebSocket and RPC servers regardless.
@@ -1042,6 +1063,10 @@ def _run_server(container: ServiceContainer):
     
     # (Removed old restore logic block here as it's now handled by the callback)
 
+    # Payment rules: the parts of the hot texts are built before the node
+    # follows the tip, so its first blocks step them hot, as the book says.
+    _warm_payment_parts(chain_state_module)
+
     p2p_ports = _start_network_and_websocket(container)
 
     # Start Miner if configured
@@ -1136,6 +1161,12 @@ def _run_server(container: ServiceContainer):
                  container.miner.stop()
              except Exception:
                  logger.warning("Error stopping Miner", exc_info=True)
+
+        try:
+            from consensus import payments as _payments
+            _payments.close_part_evaluators()
+        except Exception:
+            logger.warning("Error stopping the payment part workers", exc_info=True)
 
         try:
             if NETWORK_THREAD is not None:

@@ -71,6 +71,25 @@ def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
         return {}
 
 
+def _payment_fields(db, tx_hash: str, block_hash: str) -> dict:
+    """`payments`: the records of the payment steps this transaction started."""
+    try:
+        block = db.get_block_by_hash(block_hash) or {}
+        txs = block.get("transactions") or []
+        ids = block.get("tx_ids") or []
+        if tx_hash not in ids or len(ids) != len(txs):
+            return {}
+        tx = txs[ids.index(tx_hash)]
+        if not isinstance(tx, dict):
+            return {}
+        event = "tx:%s:%s" % (tx.get("sender_pubkey"), tx.get("sequence_number"))
+        records = [r for r in db.get_block_payment_records(block_hash) if r.get("event") == event]
+        return {"payments": records} if records else {}
+    except Exception:
+        logger.exception("Failed to resolve payment records for %s", tx_hash)
+        return {}
+
+
 def execute(raw_command: str, container):
     parts = raw_command.split()
     if len(parts) != 2:
@@ -123,6 +142,7 @@ def execute(raw_command: str, container):
                 "confirmations": max(1, confirmations),
             }
             data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
+            data.update(_payment_fields(db, tx_hash, loc["block_hash"]))
             return api_response.success_response("gettxstatus", data)
 
         # 3. Dropped without being mined?
