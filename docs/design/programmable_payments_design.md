@@ -2,7 +2,7 @@
 
 This is the one text I ask you to review. It replaces my earlier designs on this issue, which stay in the thread as history; the earlier wording of this comment is in its edit history. Rewritten in place for the deadline of 18 Dec; what changed since 9 Dec is listed at the end. Design only: #128 is a draft of a superseded design and I will not build on it; nothing is pushed for review before approval.
 
-**What a reader can run, on main as it is.** [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) is main `920e551` plus added files only; no file of main is changed. On tau-lang v0.8.6 (`0cfd91ba`, main's pin), through main's own policy evaluator and worker: 54 tests of the seven rule texts and of every named case of the three issues, a search for the dearest admissible part, and the cost of every text (§12). Not built, and not claimed: the node path (§12, §13).
+**What a reader can run, on main as it is.** [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) is main `920e551` plus added files only; no file of main is changed. On tau-lang v0.8.6 (`0cfd91ba`, main's pin), through main's own policy evaluator and worker: 57 tests of the seven rule texts and of every named case of the three issues, a search for the dearest admissible part, and the cost of every text (§12). Not built, and not claimed: the node path (§12, §13).
 
 **What is shared and what is mine.** A rule that writes whole actions, a holding that carries its own registers, a wake the rule writes: @jimb000o posted that architecture first and your review of 2 Dec named it as what the criteria ask for. The five calendar facts are his too. A rate as a parameter of one text was @benzaid32's; the `bv[24]` wrap of a share was measured by @marox-cyber; a count and a head per account for payment records was proposed by @jr11ikhsan, after @kioway-dev's root over a block's records and @or4cl3-ai-1's point that a path shows inclusion and not completeness; that no screen on a whole text bounds its build was shown by @or4cl3-ai-1 and @forkproven. I claim none of it. What this text adds is one idea and its consequences: **a payment text is a decision list, and the node never builds it whole. It builds and steps its parts.** Admission is then a parser, with no engine and no clock in it; the cost of any admitted text is a sum over small parts whose dearest members can be searched; and a block's engine work is bounded by counts the state fixes (§3, §7).
 
@@ -175,43 +175,43 @@ The only constants in them are the trigger codes, 0, 1, a day in seconds and thr
 build(text) <= 8 * G + 9 * L        step(text) <= 8 * g + l
 ```
 
-where `G`, `L`, `g`, `l` are the dearest build and step of a guard and of a leaf. Those are searched (`scripts/b01_part_search.py`): hand-made hostile shapes at the limits (tautologies, contradictions, chains, wrap-around sums, eight key comparisons, nested `*` and `/`, division by zero, sixteen outputs of four operators), random parts, and a hill climb that keeps mutating the dearest; then the dearest 24 by build and the dearest 24 by step of each kind are built 5 more times and stepped 5 times on each fact set. On tau-lang v0.8.6, one core of a 2-core host:
+where `G`, `L`, `g`, `l` are the dearest build and step of a guard and of a leaf. Those are searched (`scripts/b01_part_search.py`): hand-made hostile shapes at the limits (tautologies, contradictions, chains, wrap-around sums, eight key comparisons, nested `*` and `/`, division by zero, sixteen outputs of four operators), random parts, and a hill climb that keeps mutating the dearest; then, in a second pass, the dearest 24 by build and the dearest 24 by step of each kind are built 5 more times and stepped 5 times on each fact set. On tau-lang v0.8.6, one core of a 2-core host:
 
-| Kind | Parts measured | Build ms, single readings: median / p99 / largest | Step ms, single readings: median / p99 / largest | The dearest again: largest median build / step (ms) |
-|---|---|---|---|---|
-| guard | 5,073 | 63.8 / 287.8 / 370.6 | 13.6 / 32.4 / 151.3 | 91.3 / 26.8 (48 parts) |
-| leaf | 4,669 | 148.2 / 242.5 / 331.6 | 28.9 / 56.9 / 173.5 | 221.9 / 45.9 (47 parts) |
+| Kind | Parts measured | Build ms, single readings: median / p99 / largest | Step ms, single readings: median / p99 / largest | Second pass, build ms: largest median (largest reading) | Second pass, step ms: largest median (largest reading) |
+|---|---|---|---|---|---|
+| guard | 1,737 | 49.1 / 100.7 / 179.3 | 18.9 / 38.9 / 49.1 | 84.7 (99.6) | 15.3 (20.7) |
+| leaf | 1,573 | 84.7 / 210.3 / 1,303.4 | 25.0 / 53.5 / 487.4 | 233.5 (271.2) | 51.5 (77.6) |
 
-9,742 parts in all; none failed to build and none passed the 60 s limit. A single reading on a shared host carries the host's noise (one guard build read 349 ms in the search and 45 ms as the median of five more), which is what the second pass is for. With its largest medians, `8G + 9L` is 2.73 s and `8g + l` is 260 ms.
+3,310 parts in all; none failed to build and none passed the 60 s limit. A single reading on a shared host carries the host's noise (one leaf build read 1,303 ms in the search and 164 ms as the median of five more), which is what the second pass is for. With its largest medians, `8G + 9L` is 2.78 s and `8g + l` is 174 ms; with its largest readings, 3.24 s and 243 ms.
 
-For comparison, the whole RENT text handed to the engine as one spec builds in 2.4 s; its 15 parts build in 0.44 s. That is the effect the searches on this issue found from the other side: a whole text's build is not bounded by its counts. Builds of 28 to 38 s were posted here for whole texts that pass other screens, and on 16 Dec one of 100 s (@kioway-dev's own stress text: an arithmetic chain of 477 operators in four outputs). A part has one conditional and nothing nested in it, no bitwise operator, at most 4 operators an assignment and 64 a leaf.
+For comparison, the whole RENT text handed to the engine as one spec builds in 2.8 s; its 15 parts build in 0.41 s. That is the effect the searches on this issue found from the other side: a whole text's build is not bounded by its counts. Builds of 28 to 38 s were posted here for whole texts that pass other screens, and on 16 Dec one of 100 s (@kioway-dev's own stress text: an arithmetic chain of 477 operators in four outputs). A part has one conditional and nothing nested in it, no bitwise operator, at most 4 operators an assignment and 64 a leaf.
 
 **The seven texts**, each in a worker that has built nothing of it (ms):
 
 | Text | Parts | Build of all its parts (a cold step) | Step: median / largest | Engine calls of a step, at most | 32 hot steps | The whole text as one spec: build |
 |---|---|---|---|---|---|---|
-| ROUTE | 3 | 70 | 7.3 / 11.6 | 2 | 0.23 s | 60 |
-| SPLIT | 3 | 130 | 9.1 / 15.9 | 2 | 0.32 s | 150 |
-| ALLOWANCE | 7 | 220 | 22.6 / 31.1 | 4 | 0.72 s | 241 |
-| TIMELOCK | 5 | 96 | 13.8 / 22.9 | 3 | 0.39 s | 61 |
-| RENT | 15 | 439 | 39.4 / 48.3 | 8 | 1.30 s | 2,439 |
-| OPEN | 3 | 168 | 11.6 / 17.8 | 2 | 0.38 s | 244 |
-| ESCROW | 11 | 514 | 35.1 / 44.9 | 6 | 1.29 s | 1,434 |
+| ROUTE | 3 | 64 | 7.1 / 13.2 | 2 | 0.29 s | 92 |
+| SPLIT | 3 | 114 | 13.1 / 22.6 | 2 | 0.45 s | 214 |
+| ALLOWANCE | 7 | 209 | 25.2 / 36.7 | 4 | 0.71 s | 217 |
+| TIMELOCK | 5 | 110 | 11.9 / 21.0 | 3 | 0.33 s | 72 |
+| RENT | 15 | 411 | 41.6 / 53.6 | 8 | 1.40 s | 2,786 |
+| OPEN | 3 | 169 | 12.8 / 16.7 | 2 | 0.40 s | 247 |
+| ESCROW | 11 | 532 | 38.8 / 52.1 | 6 | 1.41 s | 1,370 |
 
 **A block's work is bounded by counts the state fixes.** They are block validity, as main's rule budget is (`max_rule_txs_per_block`, "over-budget blocks are invalid"); a proposer may carry fewer, and what does not fit waits, a transaction in the pool and a wake in the queue.
 
 - **16 steps among a block's transactions and 16 on the clock.** One transaction starts at most 8 steps. A step that ran and was refused stays counted, so a block cannot carry more refused work than work.
 - **Of each 16, one may be cold.** The book holds the **hot list**: the texts stepped most recently, in order, as many as have 512 parts together (30 texts of the largest form, 170 of the smallest). A step of a text on it is hot. A step of any other text is cold: its text goes to the front of the list and the oldest leave. A node keeps every part of the hot texts built, and builds a cold text whole at its step. A cold wake that finds the block's cold step spent stays due, and the wakes after it are served; a hot text is never held back by a cold one. Hot and cold are read from the book, not from what a node happens to have built: a budget of builds that depended on a node's own cache would let two nodes count a block differently (3 tests).
 
-So a block's payment work is at most `32 * (8g + l) + 2 * (8G + 9L)`: 13.8 s at the dearest parts the search found. With the seven texts: 32 hot steps of RENT, the dearest to step, take 1.4 s, and a block whose two cold texts are RENT and ESCROW, the dearest to build, takes 1.9 s. For scale, main's own budget admits 8 rule transactions a block, each a build under a per-request budget of 60 s while mining and 600 s while validating.
+So a block's payment work is at most `32 * (8g + l) + 2 * (8G + 9L)`: 11.1 s at the dearest medians of the second pass, 14.3 s at its largest readings. With the seven texts: 32 hot steps of RENT, the dearest to step, take 1.9 s, and a block whose two cold texts are RENT and ESCROW, the dearest to build, takes 2.6 s. For scale, main's own budget admits 8 rule transactions a block, each a build under a per-request budget of 60 s while mining and 600 s while validating.
 
 A text costs a cold slot only when it has left the list. Because a text holds no number of a payment, the accounts that pay rent share one text, and it stays hot.
 
-**A node that starts** builds the hot list before it follows the tip: at most 512 parts, 51 s when every part is at the limits. A worker is replaced as main replaces a policy worker (after 500 builds, 20,000 steps or 1 GiB): for this pool the new process builds the hot list before the old one stops, so no block waits for it. A new process costs 86 ms before its first build.
+**A node that starts** builds the hot list before it follows the tip: at most 512 parts, 56 s when every part is at the limits. A worker is replaced as main replaces a policy worker (after 500 builds, 20,000 steps or 1 GiB): for this pool the new process builds the hot list before the old one stops, so no block waits for it. A new process costs 119 ms before its first build.
 
 **A slow node.** A node whose part build or step passes main's `validation_ceiling` gives no verdict on the block and tries it again (`chain_state.py`, "not accepted now"), as main does for any Tau request: it is behind, never on another state. No request of this design is near it: the dearest is one text's build.
 
-**Memory.** A worker before any part: 39.8 MB. With the 47 parts of the seven texts built: 68.5 MB. With a full hot list at the limits (512 parts, every guard of 8 comparisons, every leaf of 16 outputs): 461 MB, 0.77 MB a part. That is the most the pool's worker holds for payments; admission has a worker of its own, which holds what it was asked. A built part grows as it is stepped: 7.6 MB over 12,000 engine steps of ROUTE, which the worker's replacement takes back.
+**Memory.** A worker before any part: 41.9 MB. With the 47 parts of the seven texts built: 69.4 MB. With a full hot list at the limits (512 parts, every guard of 8 comparisons, every leaf of 16 outputs): 459 MB, 0.76 MB a part. That is the most the pool's worker holds for payments; admission has a worker of its own, which holds what it was asked. A built part grows as it is stepped: 7.6 MB over 12,000 engine steps of ROUTE, which the worker's replacement takes back.
 
 **What this is not.** It is a bound by measurement on one machine and one platform, summed over parts; it is not a proof about the engine, and it is not a meter. If the engine gains a work counter, a part is the natural unit to meter. What the form does give without one: the object the engine is asked to build is small, known in advance, and the same shape for every text.
 
@@ -253,10 +253,10 @@ What would raise it: the budgets are counts, parameters a vote can change beside
 
 ### 12. Evidence, and its level
 
-Branch [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) at `9db3920`, main `920e551`, tau-lang v0.8.6 (`0cfd91ba`) built from source. Run: `PYTHONPATH=<tau-lang>/build-Release/bindings/python/nanobind python -m pytest tests/test_b01_design_native.py -p no:asyncio`.
+Branch [`design/payments-b01`](https://github.com/nikifers85/tau-testnet/tree/design/payments-b01) at `5efddeb`, main `920e551`, tau-lang v0.8.6 (`0cfd91ba`) built from source. Run: `PYTHONPATH=<tau-lang>/build-Release/bindings/python/nanobind python -m pytest tests/test_b01_design_native.py -p no:asyncio`.
 
 - `payments_ref/`: the band, the screen and the split into parts, the evaluator on main's `tau_policy.PolicyEvaluator` with the worker of §3, and a reference machine for §4: a small ledger with orders, holdings, the hot list, the clock, fees and records. It is a model of the design, about 1,400 lines, **not the node**.
-- `tests/test_b01_design_native.py`, 54 tests: the screen and 20 refusals; the parts against the whole text; the composition; the named cases (the grant of 5,000 at 500 a week; 101 routed at a fifth; the 5% royalty on 101; a routed share never routed again; the monthly payment on the 31st through February, also a leap one); once a month whoever asks; short of money; cancel inside a block; the end; the wallet clause; the guard; the escrow and its refund; who pays; the fee limit of a clock step; the sleeping holding and its return; the clock's budget; hot and cold; replay and the payee's check.
+- `tests/test_b01_design_native.py`, 57 tests: the screen and 20 refusals; the parts against the whole text; the composition; the named cases (the grant of 5,000 at 500 a week; 101 routed at a fifth; the 5% royalty on 101; a routed share never routed again; the monthly payment on the 31st through February, also a leap one); once a month whoever asks; short of money; cancel inside a block; the end; the wallet clause; the guard; the escrow and its refund; who pays; the fee limit of a clock step; the sleeping holding and its return; the clock's budget; hot and cold; replay and the payee's check.
 - [`docs/evidence/b01_part_search.txt`](https://github.com/nikifers85/tau-testnet/blob/design/payments-b01/docs/evidence/b01_part_search.txt) and [`b01_costs.txt`](https://github.com/nikifers85/tau-testnet/blob/design/payments-b01/docs/evidence/b01_costs.txt): the numbers of §7; every measured part, by hash with its readings, is in `b01_part_search_parts.jsonl` beside them.
 
 **Level.** Every rule step in these tests is the real engine through main's policy worker. Everything around the step is the reference machine. Not shown: signed transactions, admission, block application, persistence, two nodes, a restart, a replay from genesis and a reorganisation on the node. Those are the first deliverable of the build, and the replay and payee-check tests of the model say what they have to reproduce.
