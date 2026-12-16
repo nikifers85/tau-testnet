@@ -8,6 +8,7 @@ from consensus.rule_fragment import MAX_WIDTH
 from consensus.serialization import compute_update_id
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
+from consensus.payments import PaymentBook, audit_payment_band
 
 logger = logging.getLogger(__name__)
 from consensus.approvals import (
@@ -95,7 +96,16 @@ HOST_CONTRACT_PATCH_KEYS = frozenset({
     "max_rule_txs_per_block",
     "shared_rule_limits",
     "approval_slots_active",
+    "payment_rules_active",
 })
+
+
+def validate_payment_rules_active(value: Any) -> Optional[str]:
+    """Payment rules are switched on once, as the approval slots are: orders
+    and holdings would otherwise outlive the mechanism that steps them."""
+    if value is not True:
+        return "must be true; payment rules cannot be deactivated once active"
+    return None
 
 
 def validate_approval_slots_active(value: Any) -> Optional[str]:
@@ -258,6 +268,8 @@ def build_mechanism_metadata(
     shared_rule_limits: SharedRuleLimits = DEFAULT_SHARED_RULE_LIMITS,
     shared_rule_count: int = 0,
     shared_rule_nodes: int = 0,
+    payment_rules_active: bool = False,
+    payments_root: str = "",
 ) -> dict:
     """The `mechanism_specific_metadata` dict bound into the consensus meta hash.
 
@@ -308,6 +320,12 @@ def build_mechanism_metadata(
     mech["shared_rule_limits"] = asdict(shared_rule_limits)
     mech["shared_rule_count"] = shared_rule_count
     mech["shared_rule_nodes"] = shared_rule_nodes
+    # Payment rules: the flag and the book's root enter only once the flag is
+    # set, as approval_slots_active does, so a chain that never activates them
+    # keeps its hashes.
+    if payment_rules_active:
+        mech["payment_rules_active"] = True
+        mech["payments_root"] = payments_root
     return mech
 
 
@@ -526,6 +544,10 @@ class ConsensusLifecycleManager:
         # rollback, reorg and competing branches. Read from the PARENT snapshot,
         # so an activation recorded in block H governs H+1 onward.
         self.approval_slots_active: bool = False
+        # Payment rules (bounty 01 slice). A FIELD for the same reason: the
+        # per-transaction fork copies the book, and the meta hash binds its root.
+        self.payments = PaymentBook()
+        self.payment_rules_active: bool = False
         # Pinned by genesis for the life of the network: no patch sets it.
         # Bound into the meta hash only when non-zero.
         self.faucet_amount: int = 0
@@ -618,6 +640,10 @@ class ConsensusLifecycleManager:
             shared_rule_limits=self.shared_rule_limits,
             shared_rule_count=self.shared_rule_count,
             shared_rule_nodes=self.shared_rule_nodes,
+            payment_rules_active=self.payment_rules_active,
+            payments_root=(
+                self.payments.root().hex() if self.payment_rules_active else ""
+            ),
         )
         return compute_consensus_meta_hash(
             host_contract={},
@@ -736,7 +762,27 @@ class ConsensusLifecycleManager:
                 )
             else:
                 self.activate_approval_slots()
+
+        if "payment_rules_active" in patch:
+            err = validate_payment_rules_active(patch["payment_rules_active"])
+            if err:
+                raise ValueError(f"payment_rules_active: {err}")
+            # As for the approval slots: a rule or clause in force that names a
+            # stream of the band leaves the flag False and the chain running.
+            corpus = effective_spec_texts() if callable(effective_spec_texts) else effective_spec_texts
+            findings = audit_payment_band(corpus or ())
+            if findings:
+                logger.error(
+                    "payment_rules_active activation REFUSED at this height; a "
+                    "text in force names the payment band: %s", "; ".join(findings),
+                )
+            else:
+                self.activate_payment_rules()
         self.recompute_approval_threshold()
+
+    def activate_payment_rules(self) -> None:
+        """Turn payment rules on. Idempotent, and there is no way back."""
+        self.payment_rules_active = True
 
     def activate_approval_slots(self) -> None:
         """Turn approval slots on. Idempotent, and there is no way back.
