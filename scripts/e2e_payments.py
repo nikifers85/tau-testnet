@@ -88,9 +88,25 @@ def make_keys():
 
 
 def _is_git_checkout() -> bool:
-    probe = subprocess.run(["git", "-C", REPO, "rev-parse", "--is-inside-work-tree"],
-                           capture_output=True, text=True)
+    try:
+        probe = subprocess.run(["git", "-C", REPO, "rev-parse", "--is-inside-work-tree"],
+                               capture_output=True, text=True)
+    except OSError:                       # no git at all, as in main's image
+        return False
     return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+
+def assert_isolated(root, paths):
+    """main's isolation check in a git checkout; without one, every node path
+    must still lie under the harness directory and outside this tree."""
+    if _is_git_checkout():
+        return base.assert_isolated(root, paths)
+    root, repo = os.path.realpath(root), os.path.realpath(REPO)
+    for label, path in paths:
+        rp = os.path.realpath(path)
+        say(f"[isolation] {label}: {rp}")
+        if not rp.startswith(root + os.sep) or rp.startswith(repo + os.sep):
+            raise SystemExit(f"REFUSING: {label} resolves to {rp}, outside {root} or inside {repo}")
 
 
 def export_tree(tree, overlay):
@@ -481,7 +497,7 @@ def run(root, log_dir, deadline_s):
                       mining=False)
     node2 = base.Node("node2", root, keys, os.path.join(log_dir, "payments-e2e-node2.log"),
                       mining=False)
-    base.assert_isolated(root, node1.paths() + node2.paths())
+    assert_isolated(root, node1.paths() + node2.paths())
     for node in (node1, node2):
         if os.path.exists(node.db_path):
             raise SystemExit(f"REFUSING: {node.db_path} already exists; re-provision for a clean run")
