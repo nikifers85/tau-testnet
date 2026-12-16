@@ -328,9 +328,12 @@ class Machine:
         # Oldest wake first; a tie in an order nobody chooses: by the parent block's hash.
         due.sort(key=lambda i: (i.wake or i.created + HOLDING_LIFE, _h(self.parent, i.key)))
         served = 0
-        for inst in due:
+        for key in [i.key for i in due]:
             if served >= CLOCK_STEPS_PER_BLOCK:
                 break
+            inst = self.instance(key)               # the row as the steps before this one left it
+            if inst is None:
+                continue
             if inst.kind == "holding" and inst.created + HOLDING_LIFE <= self.now:
                 self._expire(inst)
                 served += 1
