@@ -1,7 +1,9 @@
 name: b01-design
 
-# Runs the bounty 01 design tests (issue 34) on the real Tau engine, inside the
-# image main's own CI builds. Not part of main: this branch only adds files.
+# Bounty 01 (issue 34): the design tests and the node slice, on the real Tau
+# engine inside the image main's own CI builds, and main's own suites on the
+# same tree. Not part of main; this branch is the node slice
+# (proto/payments-node) plus this one workflow file.
 on:
   workflow_dispatch:
   push:
@@ -12,10 +14,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  b01-native:
-    name: Bounty 01 design tests (real Tau, in docker image)
+  unit-tests:
+    # main's own unit job, step for step (.github/workflows/ci.yml).
+    name: main's unit suite on this tree (mock Tau)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Cache coincurve wheel
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/coincurve-wheels
+          key: coincurve-${{ runner.os }}-${{ runner.arch }}-py3.15-${{ hashFiles('scripts/install_coincurve.sh') }}
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libgmp-dev libffi-dev
+
+      - name: Install coincurve (no cp315 wheel)
+        run: ./scripts/install_coincurve.sh
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+
+      - name: Generate genesis artifact (data/ is gitignored)
+        run: |
+          python scripts/generate_miner_keys.py
+          python scripts/gen_genesis.py --validator-privkey "$(cat test_miner.key)" --out data/genesis.json
+          mv test_miner.key test_miner.pub data/
+          mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/
+
+      - name: Run test suite
+        run: >
+          python -m pytest tests/
+          --ignore=tests/test_web_wallet_examples.py
+          -p no:asyncio -q
+
+  b01-native:
+    name: Bounty 01 on the real Tau engine, in main's docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +84,35 @@ jobs:
           docker run --rm -w /app/tau-testnet tau-node:ci
           python -c "import tau_native; tau_native.load_tau_module()"
 
+      - name: "Node slice: payment steps inside main's apply_block; storage, restart, rebuild and reorganisation"
+        run: >
+          docker run --rm -w /app/tau-testnet tau-node:ci
+          sh -c "
+          unset TAU_MINER_PRIVKEY_PATH TAU_MINER_PUBKEY_PATH &&
+          python scripts/generate_miner_keys.py &&
+          python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
+          mv test_miner.key test_miner.pub data/ &&
+          mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/ &&
+          python -m pytest
+          tests/test_payments_node_apply.py
+          tests/test_payments_node_chain.py
+          -p no:asyncio -v
+          "
+
+      - name: "Node slice: a booted node, sendtx to createblock to SQLite, then a rebuild from block 0; real Tau everywhere"
+        run: >
+          docker run --rm -w /app/tau-testnet tau-node:ci
+          sh -c "
+          unset TAU_MINER_PRIVKEY_PATH TAU_MINER_PUBKEY_PATH &&
+          python scripts/generate_miner_keys.py &&
+          python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
+          mv test_miner.key test_miner.pub data/ &&
+          mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/ &&
+          python -m pytest
+          tests/test_payments_node_native.py
+          -p no:asyncio -v
+          "
+
       - name: Bounty 01 design tests, with main's policy tests
         run: >
           docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
@@ -58,3 +132,47 @@ jobs:
         run: >
           docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
           python scripts/b01_costs.py
+
+      # main's own real-Tau list (.github/workflows/ci.yml), on this tree.
+      - name: main's real-Tau consensus suite on this tree
+        run: >
+          docker run --rm -e TAU_FORCE_TEST=0 -v "$PWD/web-wallet:/app/tau-testnet/web-wallet:ro" -w /app/tau-testnet tau-node:ci
+          sh -c "
+          unset TAU_MINER_PRIVKEY_PATH TAU_MINER_PUBKEY_PATH &&
+          python scripts/generate_miner_keys.py &&
+          python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
+          mv test_miner.key test_miner.pub data/ &&
+          mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/ &&
+          python -m pytest
+          tests/test_governance.py
+          tests/test_gov_integration.py
+          tests/test_validator_governance.py
+          tests/test_tau_logic.py
+          tests/test_consensus_time.py
+          tests/test_web_wallet_examples.py
+          tests/test_state_reconstruction.py
+          tests/test_custom_inputs.py
+          tests/test_fee_model_native.py
+          tests/test_rule_scoping_native.py
+          tests/test_shrink_bare_ref_native.py
+          tests/test_shrink_width_capacity_native.py
+          tests/test_special_stream_native.py
+          tests/test_rule_fragment_native.py
+          tests/test_o8_sender_guard_native.py
+          tests/test_authority_chain_native.py
+          tests/test_wallet_templates_native.py
+          tests/test_rule_change_guard_native.py
+          tests/test_tau_output_determinism.py
+          tests/test_apply_lifecycle_branch_native.py
+          tests/test_reserved_output_native.py
+          tests/test_tau_engine_profile_native.py
+          tests/test_operations_user_tx_only_native.py
+          tests/test_tau_engine_concurrency.py
+          tests/test_tau_speculation.py
+          tests/test_tau_preflight.py
+          tests/test_warm_recheck_native.py
+          tests/test_speculation_fork_native.py
+          tests/test_shrink_declared_width_native.py
+          tests/test_step_refused_recheck_native.py
+          -p no:asyncio -v
+          "
