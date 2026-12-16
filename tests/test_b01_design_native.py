@@ -317,6 +317,19 @@ def test_two_arrivals_are_two_holdings_each_with_its_own_window_and_deadline(ev)
     assert (m.balances[CAROL] - carol, m.balances[DAVE] - dave) == (199, 49)   # each to its own payer
 
 
+@native
+def test_two_draws_in_one_block_are_judged_one_after_the_other(ev):
+    """Each step sees the state the one before it left: the cap holds inside a block."""
+    m = machine(ev, {ALICE: 10, BOB: 10, CAROL: 2000})
+    _alice_splits(m)
+    m.apply_block(DEC1 + 5, [pay(CAROL, ALICE, 1000)])
+    (hid,) = m.holdings
+    first, second, third = m.apply_block(DEC1 + 6, [ask(BOB, hid, 60), ask(BOB, hid, 60), ask(BOB, hid, 40)])
+    assert [r["outcome"] for r in (first, second, third)] == ["paid", "nothing", "paid"]
+    assert m.holdings[hid].balance == 200 and m.holdings[hid].registers[5] == 100
+    assert m.balances[BOB] == 10 - 3 + 100                        # three requests, two of them paid
+
+
 # --- #35: routes ---------------------------------------------------------------
 
 def _route(owner, bps, dest, slot=0):
@@ -497,6 +510,20 @@ def test_the_wallet_clause_judges_a_payment_out_of_the_balance_and_not_a_routed_
     blocked.clear()
     m.apply_block(ts(2027, 1, 11), [ask(BOB, rent)])              # lifted: the payee collects in the window
     assert m.balances[BOB] == 20 + 1000 - 2
+
+
+@native
+def test_a_refused_clock_step_keeps_its_fee_and_leaves_the_wakes_after_it_alone(ev):
+    m = machine(ev, {ALICE: 5000, BOB: 0, CAROL: 0}, policy=lambda owner, to, amount: to != BOB)
+    day5, day6 = ts(2027, 1, 5), ts(2027, 1, 6)
+    m.apply_block(ts(2027, 1, 2), [order(ALICE, 1, texts.RENT, s=[100, 5, 3, 0, FOREVER], k=[BOB], wake=day5),
+                                   order(ALICE, 2, texts.RENT, s=[70, 5, 3, 0, FOREVER], k=[CAROL], wake=day5 + 1)])
+    alice = m.balances[ALICE]
+    first, second = m.apply_block(day5 + 2, [])                   # Bob's is asked first, and the clause blocks it
+    assert (first["outcome"], second["outcome"]) == ("refused:POLICY", "paid")
+    assert (m.balances[BOB], m.balances[CAROL], m.balances[ALICE]) == (0, 70, alice - 70 - 2)
+    assert m.orders["%d/1" % ALICE].wake == 0 and m.orders["%d/2" % ALICE].wake > day6
+    assert m.apply_block(day6, []) == [] and m.balances[CAROL] == 70       # paid once: its wake moved on
 
 
 @native
@@ -742,3 +769,31 @@ def test_a_replay_gives_the_same_state_and_a_payee_can_check_its_payments(ev):
     # A node that leaves one of Bob's payments out of its answer is caught by the head.
     first.records = [r for r in first.records if not (r["outcome"] == "paid" and r["time"] == ts(2026, 12, 5))]
     assert not first.check_payments(BOB)
+
+
+@native
+def test_a_reorganisation_is_a_replay_of_the_other_branch(ev):
+    """The model has no forks of its own: as on main, the state of a branch is
+    what its blocks give from the start.  The records of the dropped block are
+    gone with it, and a payee's head is the head of the branch that stands."""
+    setup = (DEC1 - 10 * DAY, [order(ALICE, 0, texts.SPLIT, s=[3000, 10000, DEC1, JAN1, WEEK, 100], k=[BOB],
+                                     h=[T["ALLOWANCE"]], arrival=True, under=[texts.ALLOWANCE])])
+    shared = (DEC1 + 5, [pay(CAROL, ALICE, 1000)])
+
+    def branch(*blocks):
+        m = machine(ev, {ALICE: 5000, BOB: 10, CAROL: 2000})
+        for now, txs in (setup, shared) + blocks:
+            txs = [dict(tx, instance=next(iter(m.holdings))) if tx["type"] == "request" else dict(tx) for tx in txs]
+            m.apply_block(now, txs)
+        return m
+
+    a = branch((DEC1 + 6, [ask(BOB, None, 80)]))                  # on branch A Bob drew 80
+    b = branch((DEC1 + 6, [ask(BOB, None, 30)]), (DEC1 + 7, [ask(BOB, None, 30)]))   # on branch B, 30 and 30
+    again = branch((DEC1 + 6, [ask(BOB, None, 30)]), (DEC1 + 7, [ask(BOB, None, 30)]))
+    assert b.root() == again.root() != a.root()                  # the switch is a replay: same blocks, same state
+    assert (a.balances[BOB], b.balances[BOB]) == (10 - 1 + 80, 10 - 2 + 60)
+    assert a.paid_in[BOB] != b.paid_in[BOB] and a.check_payments(BOB) and b.check_payments(BOB)
+    dropped = [r for r in a.records if r["time"] == DEC1 + 6]
+    assert dropped and all(r["hash"] not in {x["hash"] for x in b.records} for r in dropped)
+    b.records = b.records[:-1] + dropped                          # a node that still serves the dropped block's record
+    assert not b.check_payments(BOB)

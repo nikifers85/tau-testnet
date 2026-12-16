@@ -12,8 +12,11 @@ from __future__ import annotations
 import os
 import sys
 
-import tau_policy_worker
-from tau_policy_worker import (DEFAULT_CAPACITY, DEFAULT_PIN_SECONDS, RESULT_FD, _ERROR_LIMIT,
+# Started as a script from payments_ref/, so main's modules are one directory up.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import tau_policy_worker  # noqa: E402
+from tau_policy_worker import (DEFAULT_CAPACITY, DEFAULT_PIN_SECONDS, RESULT_FD, _ERROR_LIMIT,  # noqa: E402
                                _Capture, _diag, _PolicyWorker, _read_frame, _write_frame)
 
 HIT = "o498"
