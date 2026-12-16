@@ -380,6 +380,10 @@ def summarise(ev, rows, args, seconds):
                 "step_ms_largest_median": max(c["step_ms"]["median"] for c in good),
                 "step_ms_largest_reading": max(c["step_ms"]["max"] for c in good),
             },
+            # A part outside the second pass read no more than this, once, in the search.
+            "the_rest_read_at_most": {
+                "build_ms": sorted((r["build_ms"] for r in done), reverse=True)[args.confirm:args.confirm + 1],
+                "step_ms": sorted((r["step_ms"] for r in done), reverse=True)[args.confirm:args.confirm + 1]},
             "dearest_builds": [c["sha"] for c in sorted(good, key=lambda c: -c["build_ms"]["median"])[:5]],
             "dearest_steps": [c["sha"] for c in sorted(good, key=lambda c: -c["step_ms"]["median"])[:5]],
             "again": sorted(good, key=lambda c: -c["build_ms"]["median"]),
