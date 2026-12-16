@@ -21,6 +21,7 @@ from network.protocols import (
     TAU_GOSSIP_TOPIC_BLOCKS,
     TAU_GOSSIP_TOPIC_GOVERNANCE,
     TAU_GOSSIP_TOPIC_PEERS,
+    TAU_GOSSIP_TOPIC_PAYMENTS,
     TAU_GOSSIP_TOPIC_RETRACTABLE,
     TAU_GOSSIP_TOPIC_RULES,
     TAU_GOSSIP_TOPIC_TRANSACTIONS,
@@ -610,6 +611,7 @@ async def test_relay_forwards_valid_adverts_and_drops_malformed_ones():
             TAU_GOSSIP_TOPIC_RULES: decode_tx_payload,
             TAU_GOSSIP_TOPIC_APPROVALS: decode_tx_payload,
             TAU_GOSSIP_TOPIC_RETRACTABLE: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_PAYMENTS: decode_tx_payload,
             TAU_GOSSIP_TOPIC_BLOCKS: block_announce,
             TAU_GOSSIP_TOPIC_PEERS: peer_advert,
         }
