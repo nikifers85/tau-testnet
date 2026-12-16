@@ -1,0 +1,56 @@
+name: b01-design
+
+# Runs the bounty 01 design tests (issue 34) on the real Tau engine, inside the
+# image main's own CI builds. Not part of main: this branch only adds files.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci/payments-b01"]
+
+jobs:
+  b01-native:
+    name: Bounty 01 design tests (real Tau, in docker image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build standalone image (cached)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.standalone
+          push: false
+          load: true
+          tags: tau-node:ci
+          build-args: |
+            TAU_BUILD_JOBS=2
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Native preflight (fail if tau module silently missing)
+        run: >
+          docker run --rm -w /app/tau-testnet tau-node:ci
+          python -c "import tau_native; tau_native.load_tau_module()"
+
+      - name: Bounty 01 design tests, with main's policy tests
+        run: >
+          docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
+          sh -c "
+          unset TAU_MINER_PRIVKEY_PATH TAU_MINER_PUBKEY_PATH &&
+          python scripts/generate_miner_keys.py &&
+          python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
+          mv test_miner.key test_miner.pub data/ &&
+          mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/ &&
+          python -m pytest
+          tests/test_b01_design_native.py
+          tests/test_tau_policy_native.py
+          -p no:asyncio -v
+          "
+
+      - name: Cost of the seven texts on this runner
+        run: >
+          docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
+          python scripts/b01_costs.py
