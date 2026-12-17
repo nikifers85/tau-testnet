@@ -1,0 +1,60 @@
+# A payment text that caps a computed share per month (design, section 13, point 7).
+# Run from the root of the tree with tau-lang v0.8.6 on PYTHONPATH:
+#   PYTHONPATH=.:<tau-lang>/build-Release/bindings/python/nanobind python <this script>
+
+import sys
+sys.path.insert(0, '/home/claude/b01node')
+from payments_ref import form
+from payments_ref.band import ARRIVAL, I, O, c, KEY
+from payments_ref.texts import _list, _all, ZERO_KEY
+from payments_ref.evaluator import PartEvaluator
+
+COMMON = _all(f"{I('trigger')} = {c(ARRIVAL)}", f"{I('s0')} <= {c(9000)}", f"{I('amount')} >= {I('s1')}",
+              f"{I('now')} >= {I('s2')}", f"{I('now')} < {I('s3')}")
+def leaf(amount0, s4, s5, to=None):
+    return _all(f"{O('amount0')} = {amount0}", f"{O('to0')} = {to or I('k0')}", f"{O('s4')} = {s4}", f"{O('s5')} = {s5}")
+SHARE = lambda base: f"({base} * {I('s0')}) / {c(10000)}"
+CAPPED = _list(
+    (_all(COMMON, f"!({I('s5')} = {I('month')})", f"{I('amount')} <= {I('s6')}"),
+     leaf(SHARE(I('amount')), f"{I('s6')} - {I('amount')}", I('month'))),
+    (_all(COMMON, f"!({I('s5')} = {I('month')})"),
+     leaf(SHARE(I('s6')), c(0), I('month'))),
+    (_all(COMMON, f"{I('amount')} <= {I('s4')}"),
+     leaf(SHARE(I('amount')), f"{I('s4')} - {I('amount')}", I('s5'))),
+    (COMMON, leaf(SHARE(I('s4')), c(0), I('s5'))),
+    leaf(c(0), I('s4'), I('s5'), to=ZERO_KEY),
+)
+rule = form.screen(CAPPED)
+print(CAPPED)
+print("screen ok: bytes", len(rule.text.encode()), "parts", len(rule.parts), "hash", rule.text_hash[:12])
+ev = PartEvaluator()
+K0 = int("b" * 96, 16)
+def step(amount, regs, month, now=1000):
+    facts = {400: ARRIVAL, 401: amount, 402: amount, 403: 1, 404: 0, 405: 2, 406: 0, 407: 0, 408: now, 409: 0,
+             410: month, 411: 1, 412: 31, 413: 0, 414: 30, 432: 0}
+    facts.update({420 + n: v for n, v in enumerate(regs)})
+    outs, _ = ev.step(CAPPED, facts)
+    return outs.get(400, 0), outs.get(424), outs.get(425), outs.get(404, 0) == K0
+# s0 = 2000 bps (a fifth), least 1, start 0, end far, open base, month, month's base s6 = cap*10000/s0: a cap of 50 a month -> 250
+regs = [2000, 1, 0, 10**10, 0, 0, 250, 0, K0, 0, 0, 0]
+month, paid, log = 683, 0, []
+for amount in (100, 100, 100, 100, 7):
+    a, s4, s5, to_ok = step(amount, regs, month)
+    log.append((amount, a, s4)); paid += a
+    regs[4], regs[5] = s4, s5
+print("month", month, log, "paid", paid)
+assert log == [(100, 20, 150), (100, 20, 50), (100, 10, 0), (100, 0, 0), (7, 0, 0)] and paid == 50
+a, s4, s5, _ = step(1000, regs, month + 1)       # the next month, one arrival above the whole base
+print("next month, 1000 arrives:", a, s4, s5)
+assert (a, s4, s5) == (50, 0, month + 1)
+ev.close()
+print("OK")
+
+# ---- the text in its canonical form (what the node stores, 1,800 bytes) ----
+# ((i400[t]:bv[64] = { 1 }:bv[64]) && (i420[t]:bv[64] <= { 9000 }:bv[64]) && (i402[t]:bv[64] >= i421[t]:bv[64]) && (i408[t]:bv[64] >= i422[t]:bv[64]) && (i408[t]:bv[64] < i423[t]:bv[64]) && !(i425[t]:bv[64] = i410[t]:bv[64]) && (i402[t]:bv[64] <= i426[t]:bv[64])) ? (o400[t]:bv[64] = (i402[t]:bv[64] * i420[t]:bv[64]) / { 10000 }:bv[64] && o404[t]:bv[384] = i428[t]:bv[384] && o424[t]:bv[64] = i426[t]:bv[64] - i402[t]:bv[64] && o425[t]:bv[64] = i410[t]:bv[64]) : (((i400[t]:bv[64] = { 1 }:bv[64]) && (i420[t]:bv[64] <= { 9000 }:bv[64]) && (i402[t]:bv[64] >= i421[t]:bv[64]) && (i408[t]:bv[64] >= i422[t]:bv[64]) && (i408[t]:bv[64] < i423[t]:bv[64]) && !(i425[t]:bv[64] = i410[t]:bv[64])) ? (o400[t]:bv[64] = (i426[t]:bv[64] * i420[t]:bv[64]) / { 10000 }:bv[64] && o404[t]:bv[384] = i428[t]:bv[384] && o424[t]:bv[64] = { 0 }:bv[64] && o425[t]:bv[64] = i410[t]:bv[64]) : (((i400[t]:bv[64] = { 1 }:bv[64]) && (i420[t]:bv[64] <= { 9000 }:bv[64]) && (i402[t]:bv[64] >= i421[t]:bv[64]) && (i408[t]:bv[64] >= i422[t]:bv[64]) && (i408[t]:bv[64] < i423[t]:bv[64]) && (i402[t]:bv[64] <= i424[t]:bv[64])) ? (o400[t]:bv[64] = (i402[t]:bv[64] * i420[t]:bv[64]) / { 10000 }:bv[64] && o404[t]:bv[384] = i428[t]:bv[384] && o424[t]:bv[64] = i424[t]:bv[64] - i402[t]:bv[64] && o425[t]:bv[64] = i425[t]:bv[64]) : (((i400[t]:bv[64] = { 1 }:bv[64]) && (i420[t]:bv[64] <= { 9000 }:bv[64]) && (i402[t]:bv[64] >= i421[t]:bv[64]) && (i408[t]:bv[64] >= i422[t]:bv[64]) && (i408[t]:bv[64] < i423[t]:bv[64])) ? (o400[t]:bv[64] = (i424[t]:bv[64] * i420[t]:bv[64]) / { 10000 }:bv[64] && o404[t]:bv[384] = i428[t]:bv[384] && o424[t]:bv[64] = { 0 }:bv[64] && o425[t]:bv[64] = i425[t]:bv[64]) : (o400[t]:bv[64] = { 0 }:bv[64] && o404[t]:bv[384] = { 0 }:bv[384] && o424[t]:bv[64] = i424[t]:bv[64] && o425[t]:bv[64] = i425[t]:bv[64]))))
+
+# ---- output ----
+# screen ok: bytes 1800 parts 9 hash 99dce7a549f0
+# month 683 [(100, 20, 150), (100, 20, 50), (100, 10, 0), (100, 0, 0), (7, 0, 0)] paid 50
+# next month, 1000 arrives: 50 0 684
+# OK
