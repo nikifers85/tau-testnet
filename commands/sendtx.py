@@ -517,7 +517,7 @@ class _AdmissionTau:
             return outputs
         import tau_admission
         try:
-            outputs = self._ctx().step(inputs)
+            outputs = self._ctx().step(inputs, recheck=True)
         except tau_admission.StepRefused:
             # The engine evaluated the step and refused it: Tau did run.
             self.facts.tau_steps += 1
@@ -545,10 +545,10 @@ def _policy_call(call):
 
 
 def _sender_clause_blocks(tip_view, sender_pubkey, values, budget):
-    """(blocked, detail) for the sender's own o5 clause on one transfer's inputs."""
-    body = tip_view.clause_for(sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX)
-    return _policy_call(lambda: sender_policy.clause_blocks(
-        body, values, pool="admission", timeout=budget
+    """(blocked, detail) for the sender's own policy parts on one transfer's inputs."""
+    parts = sender_policy.policy_parts(tip_view.clause_for, sender_pubkey)
+    return _policy_call(lambda: sender_policy.policy_blocks(
+        parts, values, pool="admission", timeout=budget
     ))
 
 
@@ -680,6 +680,8 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
             return _qt_err("INVALID_PARAMS", "Missing or invalid 'operations' in user_tx.")
+    elif 'operations' in payload:
+        return _qt_err("INVALID_PARAMS", f"A {tx_type} carries no 'operations'; only a user_tx does.")
 
     if 'signature' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'signature' in transaction.")
@@ -1615,8 +1617,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         logger.error("Tau rule validation failed: %s", e)
         return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {e}")
     except tau_admission.StepRefused as e:
-        # The engine refused this request's own inputs, against committed state:
-        # the same refusal wherever they run.
+        # A fresh full-width evaluator refused the same inputs too, so every
+        # node refuses them. A shrunk-only refusal is ADMISSION_UNAVAILABLE.
         return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {e}")
     except tau_admission.EstimateBusy as e:
         logger.info("Fee estimate refused: %s", e)

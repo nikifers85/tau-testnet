@@ -52,7 +52,7 @@ GUARD_TEXT = (
 )
 GUARD_BODY = GUARD_TEXT[len("always ( "):-3]
 BAD_POLICY_TEXT = f"always ( (i13[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
-BAD_GUARD_TEXT = f"always ( (i2[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
+BAD_GUARD_TEXT = f"always ( (i13[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
 
 KIND_SET = tau_defs.RULE_CHANGE_KIND_SET_POLICY
 KIND_REVOKE = tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY
@@ -105,7 +105,7 @@ def _req(kind=KIND_SET, *, sender=ALICE, seq=0, text=None, offer_id="",
     if kind == KIND_ACCEPT and not offer_id:
         offer_id = OFFER_ID
     return RuleChangeRequest(
-        sender_pubkey=sender, sequence_number=seq, kind=kind, rule_text=text,
+        sender_pubkey=sender, sequence_number=seq, kind=kind, part=1, rule_text=text,
         offer_id=offer_id, approvers={18: BOB} if approvers is None else approvers,
         expire_at_height=expire,
     )
@@ -460,6 +460,7 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
     _persist(guard=True, policy=False)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
     assert data["has_clause"] is False
+    assert data["clause_sha256"] is None
     assert [r["level"] for r in data["authority_rules"]] == [1]
 
 

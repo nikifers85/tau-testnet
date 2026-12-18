@@ -14,12 +14,12 @@ import tau_proposal
 import config
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
-from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import DatabaseError
+from errors import DatabaseError, MempoolSweepFailed
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -958,12 +958,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 # from the committed anchor. For a received block this is THE
                 # verification -- the state hash check below compares the
                 # proposal's result against the block's claim.
-                _candidates = [
-                    (tx.get("operations") or {}).get("0")
-                    for tx in (block.transactions or [])
-                    if isinstance(tx, dict)
-                    and isinstance((tx.get("operations") or {}).get("0"), str)
-                ]
+                _candidates = rule_candidates(block.transactions)
                 _label = f"block-{block.header.block_number}"
                 try:
                     with tau_proposal.boundary(label=_label):
@@ -1219,7 +1214,9 @@ def _process_new_block_locked(block: Block) -> bool:
                 reload_consensus_interpreter_from_state(source_prefix="activation")
 
             if _sweep_error is not None:
-                raise _sweep_error
+                raise MempoolSweepFailed(
+                    f"block #{block.header.block_number} is committed, but the "
+                    f"mempool sweep failed: {_sweep_error}") from _sweep_error
             return True
         else:
             # Reorg or Orphan Path (delegates to legacy ingest and rebuild)
@@ -1481,12 +1478,7 @@ def _replay_chain(start_block, path_hashes):
             _proposal = None
             try:
                 if _enabled:
-                    _candidates = [
-                        (tx.get("operations") or {}).get("0")
-                        for tx in (block.transactions or [])
-                        if isinstance(tx, dict)
-                        and isinstance((tx.get("operations") or {}).get("0"), str)
-                    ]
+                    _candidates = rule_candidates(block.transactions)
                     _label = f"rebuild-{block_number}"
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(
@@ -1816,25 +1808,11 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 commit_state_to_db(_canonical_head_hash, latest["header"]["block_number"] if latest else 0)
         print(f"[INFO][chain_state] State loaded successfully. Last known block hash: '{_canonical_head_hash[:16]}...'")
     else:
-        print("[WARN][chain_state] DB has blocks but no canonical state! Rebuilding.")
-        rebuild = rebuild_state_from_blockchain(start_block=0)
-        latest = db.get_canonical_head_block()
-        if rebuild.ok and latest:
-            commit_state_to_db(latest["block_hash"], latest["header"]["block_number"])
-        elif not rebuild.ok:
-            # Preserve "advertised head == applied-state head": commit only the
-            # head we actually replayed (_canonical_head_hash), never the DB tip.
-            good = db.get_block_by_hash(_canonical_head_hash) if _canonical_head_hash else None
-            good_num = good['header']['block_number'] if good else 0
-            logger.error(
-                "[chain_state] Startup rebuild aborted at block #%s (reason=%s); "
-                "committing last-good head %s... (num %s) instead of DB tip.",
-                rebuild.stopped_at_block, rebuild.reason,
-                (_canonical_head_hash or '')[:16], good_num,
-            )
-            if _canonical_head_hash:
-                commit_state_to_db(_canonical_head_hash, good_num)
-        
+        raise ValueError(
+            "FATAL: Canonical head row and stored chain state disagree; "
+            "refusing to start. Restore the database or resync the node."
+        )
+
 def get_balance(address_hex: str) -> int:
     """The spendable balance: the stored balance, or the pending faucet grant
     of an address with no account record."""
@@ -2414,6 +2392,7 @@ def _restore_approvals(lm) -> None:
 def _restore_rule_change_requests(lm) -> None:
     """Rebuild the rule-change book, terminal requests included: their status is
     bound into the state root."""
+    import tau_defs
     from consensus.approvals import RuleChangeRequestEntry, STATUS_OPEN
 
     def _index_map(raw):
@@ -2449,6 +2428,7 @@ def _restore_rule_change_requests(lm) -> None:
         entries[request_id] = RuleChangeRequestEntry(
             sender_pubkey=row.get("sender_pubkey") or "",
             kind=int(row.get("kind") or 0),
+            part=int(row.get("part") or tau_defs.DEFAULT_POLICY_PART),
             body=row.get("body") or "",
             offer_id=row.get("offer_id") or "",
             approvers=_index_map(row.get("approvers_json")),
@@ -3010,11 +2990,13 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
 
     Stops at the first block that does not commit; the blocks before it are
     durable, and the head stays at the last of them. Returns True only when the
-    head reached `new_head_hash`.
+    head reached `new_head_hash`. A failed mempool sweep does not stop the
+    extension: its first error is raised after the loop.
     """
     import db
 
     applied = 0
+    sweep_error = None
     for block_hash in new_suffix:
         data = db.get_block_by_hash(block_hash)
         try:
@@ -3022,13 +3004,23 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
         except ValueError as exc:
             logger.error("[chain_state] stored block %s... is not a valid block: %s", block_hash[:16], exc)
             block = None
-        if block is None or not _process_new_block_locked(block):
+        try:
+            committed = block is not None and _process_new_block_locked(block)
+        except MempoolSweepFailed as exc:
+            # The stored blocks after it start no other head check. The owed
+            # mark repeats the sweep.
+            logger.warning("[chain_state] %s; the extension goes on", exc)
+            sweep_error = sweep_error or exc
+            committed = True
+        if not committed:
             logger.error(
                 "[chain_state] extension to %s... stopped at %s...: the block did "
                 "not commit", new_head_hash[:16], block_hash[:16],
             )
             break
         applied += 1
+    if sweep_error is not None:
+        raise sweep_error
     return applied == len(new_suffix)
 
 

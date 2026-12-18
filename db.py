@@ -460,7 +460,8 @@ def init_db():
                     created_height   INTEGER NOT NULL DEFAULT 0,
                     expire_at_height INTEGER NOT NULL,
                     status           INTEGER NOT NULL DEFAULT 0,
-                    failure_reason   TEXT NOT NULL DEFAULT ''
+                    failure_reason   TEXT NOT NULL DEFAULT '',
+                    part             INTEGER NOT NULL DEFAULT 1
                 );
             ''')
             conn.execute(
@@ -475,6 +476,11 @@ def init_db():
                 conn.execute(
                     "ALTER TABLE rule_change_requests_v1 "
                     "ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';"
+                )
+            if "part" not in rule_change_cols:
+                conn.execute(
+                    "ALTER TABLE rule_change_requests_v1 "
+                    "ADD COLUMN part INTEGER NOT NULL DEFAULT 1;"
                 )
             # Retractable transfers: the open escrow book. Bound into
             # consensus_meta_hash, so written in the same transaction as accounts.
@@ -827,23 +833,29 @@ def committed_journal_head():
     return row[0], int(row[1])
 
 
-def committed_journal_entries(limit=None):
-    """The committed journal in order. This is what a reconstruction replays."""
+def committed_journal_entries(limit=None, *, after=None):
+    """The committed journal in order. This is what a reconstruction replays.
+
+    `after` gives only the entries with a greater sequence number."""
     global _db_conn
     if _db_conn is None:
         init_db()
     with _db_lock:
-        return _journal_rows(_db_conn.cursor(), limit=limit)
+        return _journal_rows(_db_conn.cursor(), limit=limit, after=after)
 
 
-def _journal_rows(cur, limit=None):
+def _journal_rows(cur, limit=None, after=None):
     """The committed journal, on a cursor the caller already holds the lock for."""
     sql = ('SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
-           'units, outcome, result_fp, identity, prev, link FROM tau_journal_v1 '
-           'ORDER BY seq')
+           'units, outcome, result_fp, identity, prev, link FROM tau_journal_v1')
+    params = ()
+    if after is not None:
+        sql += ' WHERE seq > ?'
+        params = (int(after),)
+    sql += ' ORDER BY seq'
     if limit is not None:
         sql += f' LIMIT {int(limit)}'
-    cur.execute(sql)
+    cur.execute(sql, params)
     rows = cur.fetchall()
     out = []
     for r in rows:
@@ -1935,7 +1947,9 @@ def get_mempool_txs_for_address(address: str) -> List[Dict]:
         if isinstance(exp, int) and exp < now_s:
             continue  # expired but not yet pruned; excluded from pending view
         sender = data.get("sender_pubkey")
-        transfers = (data.get("operations") or {}).get("1") or []
+        # Apply reads `operations` for a user_tx only.
+        operations = data.get("operations") if data.get("tx_type", "user_tx") == "user_tx" else None
+        transfers = operations.get("1") if isinstance(operations, dict) else None
         amount_out = 0
         amount_in = 0
         touches = (sender == address)
@@ -3004,8 +3018,8 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO rule_change_requests_v1 '
                 '(request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
                 'voted_json, declined_json, ready, created_height, '
-                'expire_at_height, status, failure_reason) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'expire_at_height, status, failure_reason, part) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -3020,6 +3034,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     int(req.get('expire_at_height', 0)),
                     int(req.get('status', 0)),
                     req.get('failure_reason', '') or '',
+                    int(req.get('part', 1)),
                 )
             )
 
@@ -3243,7 +3258,7 @@ def load_rule_change_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
             'voted_json, declined_json, ready, created_height, '
-            'expire_at_height, status, failure_reason '
+            'expire_at_height, status, failure_reason, part '
             'FROM rule_change_requests_v1 ORDER BY request_id'
         )
         return [
@@ -3261,6 +3276,7 @@ def load_rule_change_requests() -> List[Dict]:
                 "expire_at_height": int(r[10]),
                 "status": int(r[11]),
                 "failure_reason": r[12] or "",
+                "part": int(r[13]),
             }
             for r in cur.fetchall()
         ]

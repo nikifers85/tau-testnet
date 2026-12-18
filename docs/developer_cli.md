@@ -249,6 +249,14 @@ slots, so a burst of estimates cannot block `sendtx`. On a short chain, one
 process uses about 55 MB of resident memory. The memory grows with the
 committed specification.
 
+The node also keeps one warm worker at the committed head for each shrink
+width. It starts at the first recheck of a refused step, and it follows each
+commit. A recheck at apply forks it and replays only its own block. A recheck at
+admission forks it and feeds only the steps of its own request. When no fork is
+ready, the recheck replays the committed journal. Each worker has
+at most four fork children at the same time. A child shares the pages of its
+worker and keeps only the pages that it writes.
+
 ### Locality: `createblock`
 
 `createblock` is refused with `FORBIDDEN` unless the peer address is
@@ -341,7 +349,7 @@ tau-testnet rpc gettimestamp
 ```bash
 tau-testnet balance <pubkey-hex>
 tau-testnet sequence <pubkey-hex>
-tau-testnet history <pubkey-hex>
+tau-testnet history <pubkey-hex>      # queued (mempool) transactions only
 tau-testnet accounts
 ```
 
@@ -541,6 +549,8 @@ tau-testnet policy guard show <address>
 tau-testnet policy change request --key alice --kind set --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id>
+tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy parts <address>
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 

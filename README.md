@@ -116,7 +116,7 @@ tau-testnet node run --test
 ```bash
 # clone tau-lang as a SIBLING of this repo (../tau-lang is auto-discovered)
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
+git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
   && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
 # set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
@@ -175,7 +175,7 @@ pip install -e .
 
 # 2. build the tau-lang native engine once (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
+git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
   && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
 # only if auto-discovery of ../tau-lang fails:
@@ -262,7 +262,7 @@ tau-testnet keys list
 tau-testnet status
 tau-testnet balance <pubkey>
 tau-testnet sequence <pubkey>
-tau-testnet history <pubkey>
+tau-testnet history <pubkey>      # queued (mempool) transactions only
 tau-testnet blocks --limit 10
 tau-testnet blocks                # the whole chain, read in pages
 tau-testnet mempool
@@ -732,6 +732,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
   head changes during admission, and the sequence number or the balance of the sender
   does not fit the new head. This admission adds no row in that case.
+  `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
+  evaluator of this node and a full-width evaluator does not refuse it.
+  `TX_REJECTED` for a refused step means that both refuse it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.

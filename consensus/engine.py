@@ -345,8 +345,11 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         target, op = tau_defs.kind_target(kind)
     except ValueError:
         return f"unknown kind {kind}"
-    stream = (tau_defs.USER_POLICY_STREAM_INDEX if target == 0
-              else tau_defs.authority_index(target))
+    try:
+        stream = (tau_defs.policy_part_index(entry.part) if target == 0
+                  else tau_defs.authority_index(target))
+    except ValueError as exc:
+        return str(exc)
     key = (sender, stream)
 
     def _screen_and_build(body, *, guard=False):
@@ -359,7 +362,8 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         return None if builds else f"does not build: {build_error}"
 
     decision = None
-    problem = sender_policy.rule_change_state_error(offers.clause_for, sender, kind)
+    problem = sender_policy.rule_change_state_error(
+        offers.clause_for, sender, kind, entry.part)
     if problem is None and op == "set":
         problem = _screen_and_build(entry.body, guard=target > 0)
     elif problem is None and op == "accept":
@@ -392,7 +396,7 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         offers.accepted_clauses.pop(key, None)
     else:
         try:
-            offers.submit_decision(decision)
+            offers.submit_decision(decision, entry.part)
         except RuleOfferShapeError as exc:
             return str(exc)
 
@@ -1383,6 +1387,29 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             else tau_session.InProcessSession(manager=tau_manager)
         )
 
+        def _step(inputs, **kwargs):
+            """`_session.evaluate`, and a refusal is a verdict only when a fresh
+            full-width evaluator refuses the same step too."""
+            try:
+                return _session.evaluate(inputs, **kwargs)
+            except tau_session.StepRefusedLocally:
+                raise
+            except tau_session.StepRefused as refused:
+                if proposal is None:
+                    raise
+                try:
+                    proposal.recheck_step(inputs, branch=_branch)
+                except tau_session.StepRefused:
+                    raise refused from None
+                except Exception as exc:
+                    raise tau_session.StepRefusedLocally(
+                        f"the full-width recheck of a refused step failed: {exc}"
+                    ) from exc
+                raise tau_session.StepRefusedLocally(
+                    "only the shrunk evaluator refuses the step",
+                    diagnostics=refused.diagnostics,
+                ) from refused
+
         def _rules_state() -> str:
             if proposal is not None:
                 return proposal.state.get("application_rules", "") or ""
@@ -1780,6 +1807,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY if revoking
                     else tau_defs.RULE_CHANGE_KIND_SET_POLICY,
                     int(block_timestamp or 0),
+                    part=tau_defs.DEFAULT_POLICY_PART,
                     pool="apply",
                     timeout=getattr(_session, "request_budget", None),
                 )
@@ -1882,7 +1910,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         f"Tau unavailable measuring a parked transfer (tx {tx_id})"
                     )
                 with tau_manager.tau_comm_lock:
-                    outputs = _session.evaluate(
+                    outputs = _step(
                         inputs, multi=True, apply_rules_update=False,
                     )
                 # o5 semantics, identical to the transfer path: absent -> allow,
@@ -1894,9 +1922,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     == tau_defs.USER_POLICY_BLOCK_VALUE
                 )
                 if allows:
-                    own_blocks, _own_o5 = sender_policy.clause_blocks(
-                        lifecycle_mgr.rule_offers.clause_for(
-                            from_addr, tau_defs.USER_POLICY_STREAM_INDEX),
+                    own_blocks, _own_o5 = sender_policy.policy_blocks(
+                        sender_policy.policy_parts(
+                            lifecycle_mgr.rule_offers.clause_for, from_addr),
                         inputs, pool="apply",
                         timeout=getattr(_session, "request_budget", None),
                     )
@@ -1969,7 +1997,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                     else:
                         with tau_manager.tau_comm_lock:
-                            tau_outputs = _session.evaluate(
+                            tau_outputs = _step(
                                 tau_input_stream_values, multi=True,
                                 apply_rules_update=False,
                             )
@@ -2012,9 +2040,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                             return False
 
-                        own_blocks, own_o5 = sender_policy.clause_blocks(
-                            lifecycle_mgr.rule_offers.clause_for(
-                                from_addr, tau_defs.USER_POLICY_STREAM_INDEX),
+                        own_blocks, own_o5 = sender_policy.policy_blocks(
+                            sender_policy.policy_parts(
+                                lifecycle_mgr.rule_offers.clause_for, from_addr),
                             tau_input_stream_values, pool="apply",
                             timeout=getattr(_session, "request_budget", None),
                         )
@@ -2222,6 +2250,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 decision.actor_pubkey,
                                 tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
                                 int(block_timestamp or 0),
+                                part=tau_defs.DEFAULT_POLICY_PART,
                                 pool="apply",
                                 timeout=getattr(_session, "request_budget", None),
                             )
@@ -2309,7 +2338,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 problem = rejection
                     if request is not None and problem is None:
                         precondition = sender_policy.rule_change_state_error(
-                            offers.clause_for, request.sender_pubkey, request.kind)
+                            offers.clause_for, request.sender_pubkey, request.kind,
+                            request.part)
                         if precondition is None and \
                                 request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
@@ -2341,6 +2371,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             lambda who, idx: offers.accepted_clauses.get((who, idx)),
                             request.sender_pubkey, request.kind,
                             int(block_timestamp or 0),
+                            part=request.part,
                             pool="apply",
                             timeout=getattr(_session, "request_budget", None),
                         )
@@ -2404,12 +2435,29 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             else:
                                 # Price it, and confirm the sender's own policy
                                 # really does gate this amount with no votes in.
-                                allows, parked_fee = _measure_parked_transfer(
-                                    request.sender_pubkey, request.recipient_pubkey,
-                                    request.amount, request.custom_inputs,
-                                    _approval_slot_values(),
-                                )
-                                if allows:
+                                refused = None
+                                try:
+                                    allows, parked_fee = _measure_parked_transfer(
+                                        request.sender_pubkey, request.recipient_pubkey,
+                                        request.amount, request.custom_inputs,
+                                        _approval_slot_values(),
+                                    )
+                                except tau_session.StepRefusedLocally:
+                                    raise
+                                except tau_session.StepRefused as exc:
+                                    refused = exc
+                                if refused is not None:
+                                    # As at a refused transfer step.
+                                    logger.error("Engine refused the transfer of approval "
+                                                 "request tx %s: %s", tx_id, refused)
+                                    tx_receipt["logs"].append(
+                                        f"Approval request rejected: the engine refused "
+                                        f"its transfer: {refused}"
+                                    )
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                elif allows:
                                     # Nothing to wait for: parking it would strand
                                     # funds behind approvers the policy never asks
                                     # for. Soft, so the block stays valid.
@@ -2487,6 +2535,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                             (who, idx)),
                                         rc_entry.sender_pubkey, rc_entry.kind,
                                         int(block_timestamp or 0),
+                                        part=rc_entry.part,
                                         pool="apply",
                                         timeout=getattr(_session, "request_budget", None),
                                         voted=filled,
@@ -2517,10 +2566,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     vote.request_id, vote
                                 )
                                 prospective = _approval_slot_values(prospective_raw)
-                                allows, _released_fee = _measure_parked_transfer(
-                                    entry.sender_pubkey, entry.recipient_pubkey,
-                                    entry.amount, entry.custom_inputs, prospective,
-                                )
+                                refused = None
+                                try:
+                                    allows, _released_fee = _measure_parked_transfer(
+                                        entry.sender_pubkey, entry.recipient_pubkey,
+                                        entry.amount, entry.custom_inputs, prospective,
+                                    )
+                                except tau_session.StepRefusedLocally:
+                                    raise
+                                except tau_session.StepRefused as exc:
+                                    refused = exc
                                 approvals.commit_vote(vote)
                                 tx_receipt["logs"].append(
                                     "Transfer vote recorded: %s %s"
@@ -2528,7 +2583,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                        "approve" if vote.approve else "decline")
                                 )
 
-                                if allows:
+                                if refused is not None:
+                                    # The release refuses the same inputs.
+                                    approvals.resolve(vote.request_id, STATUS_FAILED)
+                                    tx_receipt["reason"] = "parked_transfer_failed"
+                                    tx_receipt["logs"].append(
+                                        "Parked transfer could not be executed; "
+                                        "request marked failed: " + vote.request_id_hex
+                                    )
+                                elif allows:
                                     # Release it through the SAME closure an
                                     # ordinary transfer uses, so o5, the balance
                                     # check and the staged-write discipline are
@@ -2984,7 +3047,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     tau_input_stream_values[5] = str(block_timestamp)
 
                                     if _session.ready(timeout=0):
-                                        tau_output_transfer = _session.evaluate(
+                                        tau_output_transfer = _step(
                                             tau_input_stream_values, target=1,
                                             apply_rules_update=False,
                                         )
@@ -3034,7 +3097,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                          unified_inputs[5] = str(block_timestamp)
                          
                          if _session.ready(timeout=0):
-                             res_eval = _session.evaluate(
+                             res_eval = _step(
                                  unified_inputs, target=0,
                                  apply_rules_update=False,
                              )
@@ -3078,7 +3141,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                     else:
                         with tau_manager.tau_comm_lock:
-                            fee_outputs = _session.evaluate(
+                            fee_outputs = _step(
                                 fee_query_inputs, multi=True,
                                 apply_rules_update=False,
                             )
