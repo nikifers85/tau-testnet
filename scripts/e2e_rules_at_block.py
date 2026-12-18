@@ -343,6 +343,17 @@ def scenario_account(node, sg, seen):
     check("at the block before part 2: one part, folded and checked against that block's root",
           one.get("available") is True and one.get("source") == "folded"
           and [p.get("part") for p in one.get("policy_parts") or []] == [1], one.get("policy_parts"))
+    everything = rules(node).get("data") or {}
+    genesis = [(r.get("status"), (r.get("implied") or {}).get("value"), r.get("enforced"))
+               for r in everything.get("revisions") or [] if r.get("origin") == "genesis"]
+    check("every genesis rule has the engine's verdict, and those in force are implied",
+          genesis and all(v is not None for _, v, _ in genesis)
+          and all(v is True and e == "yes" for st, v, e in genesis if st == "in_force"), genesis)
+    EVIDENCE["genesis_rules"] = genesis
+    EVIDENCE["units_at_tip"] = len(everything.get("units") or [])
+    # Two answers as a wallet gets them, kept with the evidence.
+    EVIDENCE["sample_author"] = (rules(node, None, author).get("data") or {})
+    EVIDENCE["sample_pad1_registry"] = (rules(node, None, pad1).get("data") or {}).get("registry")
     seen["b2"], seen["tip"] = node.head(), rules(node)
 
 

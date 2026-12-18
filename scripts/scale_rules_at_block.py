@@ -133,6 +133,7 @@ def run(base, log_dir, deadline):
                 "height": node.height(),
                 "journal_entries": d.get("journal_sequence"),
                 "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
+                "units": len(d.get("units") or []),
                 "tip_replay_made_now": not d.get("cached"),
                 "links_checked": ((d.get("verified") or {}).get("links") or {}).get("entries_checked_now"),
                 "links_s": ((d.get("verified") or {}).get("links") or {}).get("seconds"),

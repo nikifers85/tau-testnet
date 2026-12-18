@@ -2,17 +2,17 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.978,
+      "tip_first": 1.018,
       "h1_first": 0.001,
       "h1_cached": 0.001,
-      "replay_seconds_h1": 0.853,
+      "replay_seconds_h1": 0.839,
       "replayed_entries_h1": 7,
-      "replay_seconds_tip": 0.974,
+      "replay_seconds_tip": 1.016,
       "replayed_entries_tip": 8
     },
     "pad1_registry": {
       "available": true,
-      "as_of_block": "a4cb94c649603b7d8dd3329b18944a02c87ed8776101f5ce37f2b835713df855",
+      "as_of_block": "7608aa739b7772141152bbfd159408b373d51ebfc0db7cb22ba5188bc8eb2fdc",
       "source": "committed registry",
       "root": "cc22748257f8dae624af596d53077afcb702fa9f8a5afd528dc3725e74d6978f",
       "top": 0,
@@ -70,9 +70,18 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 1.495,
+      "first": 1.399,
       "replayed_entries": 1,
       "journal_sequence": 26
+    },
+    "steps_only_block": {
+      "answer_seconds": 0.002,
+      "links": {
+        "entries_checked_now": 1,
+        "through_seq": 27,
+        "seconds": 0.0002
+      },
+      "full_seconds": 0.464
     }
   }
 }
