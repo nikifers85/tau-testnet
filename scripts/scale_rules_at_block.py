@@ -9,11 +9,17 @@ rules (rule k writes `o(26 + k mod 5) = k`, so later rules displace earlier
 ones), then ordinary transfers, three per block. At each checkpoint (60, 180,
 360 transfers) it measures, over RPC:
 
-  * the first answer at the tip (a fresh replay of the whole journal),
-  * the same answer again (cache),
-  * the first answer at a block halfway down the chain (a fresh, shorter replay),
+  * the first answer at the tip. At the first checkpoint that is a replay of
+    the rule entries and the engine's verdict on each rule; at the later ones
+    no rule was added, so it is the link check of the entries added since and
+    the replay already made,
+  * the same answer again,
+  * a replay of every entry (`full`),
+  * the answer at a block halfway down the chain,
 
-and checks that the newest rule of every stream is the one in force.
+and at the end, after a restart of the node, the first answer of a node that
+remembers nothing: the link check of the whole journal, a replay, the questions.
+It checks that the newest rule of every stream is the one in force.
 
 USAGE
     python scripts/scale_rules_at_block.py provision --dir .local/rab-scale
@@ -127,6 +133,9 @@ def run(base, log_dir, deadline):
                 "height": node.height(),
                 "journal_entries": d.get("journal_sequence"),
                 "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
+                "tip_replay_made_now": not d.get("cached"),
+                "links_checked": ((d.get("verified") or {}).get("links") or {}).get("entries_checked_now"),
+                "links_s": ((d.get("verified") or {}).get("links") or {}).get("seconds"),
                 "tip_first_s": tip["_seconds"],
                 "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
                 "implied_questions": rab.spec_of(tip).get("implied_questions"),
@@ -141,6 +150,30 @@ def run(base, log_dir, deadline):
             }
             results.append(row)
             say(f"  {row}")
+        # A node that remembers nothing: the whole journal is link-checked, the
+        # rule entries are replayed and every question is asked again.
+        before = rab.answer_key(tip)
+        node.stop()
+        node.start()
+        check("node restarted", node.wait_ready())
+        cold = rab.rules(node)
+        cd = cold.get("data") or {}
+        check("after a restart: the same block, text sha256 and spec_revision",
+              rab.answer_key(cold) == before, (rab.answer_key(cold), before))
+        row = {
+            "after_restart": True,
+            "journal_entries": cd.get("journal_sequence"),
+            "replayed_entries": rab.spec_of(cold).get("replayed_entries"),
+            "links_checked": ((cd.get("verified") or {}).get("links") or {}).get("entries_checked_now"),
+            "links_s": ((cd.get("verified") or {}).get("links") or {}).get("seconds"),
+            "replay_s": rab.spec_of(cold).get("replay_seconds"),
+            "implied_questions": rab.spec_of(cold).get("implied_questions"),
+            "implied_s": rab.spec_of(cold).get("implied_seconds"),
+            "first_s": cold["_seconds"],
+            "again_s": rab.rules(node)["_seconds"],
+        }
+        results.append(row)
+        say(f"  {row}")
     finally:
         h.stop_all()
         json.dump({"failed": h.FAILED, "results": results},

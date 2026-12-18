@@ -99,6 +99,22 @@ def test_rule_list_defaults_to_the_key_owner(alice):
     assert recorded == [f"getruleoffers {alice} all"]
 
 
+def test_rule_active_calls_getrules(alice):
+    """`rule active` asks the node which rules are in force: on one account,
+    on the key owner's, or all of them, at the tip or at a block."""
+    for argv, wire in (
+        (["rule", "active"], "getrules all"),
+        (["rule", "active", OTHER], f"getrules {OTHER}"),
+        (["rule", "active", "--key", "alice"], f"getrules {alice}"),
+        (["rule", "active", OTHER, "--block", "12"], f"getrules {OTHER} 12"),
+        (["rule", "active", OTHER, "--block", "cd" * 32, "--full"],
+         f"getrules {OTHER} {'cd' * 32} full"),
+    ):
+        recorded = []
+        rc, _, _ = _run_cli(argv, send_responses=[_ok({})], recorded=recorded)
+        assert rc == 0 and recorded == [wire], argv
+
+
 def test_rule_show_and_check():
     recorded = []
     _run_cli(["rule", "show", OFFER_ID], send_responses=[_ok({})], recorded=recorded)

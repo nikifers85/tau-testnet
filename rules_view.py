@@ -3,9 +3,11 @@
 The answer is computed, never read back from a node-local record:
 
 1. ``db.committed_view_at(block)`` reads by key, under one lock, the block's
-   commit record and the committed journal from the last RESET at or before the
-   record's ``journal_head`` to that head.
-2. The slice's hash links are verified up to ``journal_head``.
+   commit record and the bounds of its journal slice: from the last RESET at or
+   before the record's ``journal_head`` to that head.
+2. The slice's hash links are verified up to ``journal_head``, as a stream of
+   bounded reads; the point reached is remembered, so a later answer checks only
+   the entries added since.
 3. The slice is replayed into a SEPARATE worker process at the program
    baseline, in the CANONICAL representation (no stream interned, so the text
    does not depend on any node's id allocation). Every replayed entry's semantic
@@ -37,6 +39,15 @@ _CACHE_MAX = 16
 # A full replay costs about 14 ms an entry on the pinned engine: the bound keeps
 # it near 15 s. Past it the view answers VIEW_UNAVAILABLE rather than run on.
 FULL_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_FULL_MAX", "1000"))
+# The rules-only replay runs the rule entries since the last RESET; the same
+# bound holds for it. Main's budget keeps the accumulating rules at 10, so only
+# rules sent again and again can reach it.
+RULES_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_RULES_MAX", "1000"))
+# The journal is link-checked as a stream: this many rows per hold of the db
+# lock (about 6 us a row under the lock, 17 us a row in all).
+LINK_CHUNK = int(os.environ.get("TAU_RULES_VIEW_LINK_CHUNK", "5000"))
+_SLICES_MAX = 4
+_CARRIERS_MAX = 1024
 # The engine is asked whether the running spec implies each rule. An answer asks
 # at most this many questions, and each may take at most this long: the engine
 # cannot be stopped, so a question without a verdict in time costs the worker.
@@ -53,6 +64,11 @@ _cache: "OrderedDict[str, dict]" = OrderedDict()
 _implied_cache: "OrderedDict[tuple, dict]" = OrderedDict()   # (spec sha, rule sha) -> verdict
 _cache_lock = threading.Lock()
 _replay_lock = threading.Lock()   # one replay worker at a time
+_links_lock = threading.Lock()    # one link check at a time
+# (first seq, link before it) -> the slice as far as it has been link-checked:
+# the entry reached, its link, and the rule entries met on the way.
+_slices: "OrderedDict[tuple, dict]" = OrderedDict()
+_carriers_cache: "OrderedDict[str, list]" = OrderedDict()   # block hash -> its rule transactions
 
 
 def clear_cache() -> None:
@@ -60,6 +76,9 @@ def clear_cache() -> None:
         _cache.clear()
         _implied_cache.clear()
         _held_tip.clear()
+        _carriers_cache.clear()
+    with _links_lock:
+        _slices.clear()
 
 
 def _sha(text: str) -> str:
@@ -180,6 +199,70 @@ def canonical_plan(commit, entries=()):
     return tau_reconstruction.RepresentationPlan(
         width=stored.width, interned=frozenset(),
         plain=frozenset(stored.interned) | frozenset(stored.plain))
+
+
+def _check_chunk(rows, prev, seq) -> None:
+    """A run of committed rows continues the journal from (`seq`, `prev`): the
+    sequence has no gap, each entry names the link before it, and each entry's
+    own link is the digest of its content."""
+    import tau_journal
+    tau_journal.verify_entries(tau_journal.journal_from_rows(rows).entries(),
+                               start_prev=prev, start_seq=seq)
+
+
+def _linked(view):
+    """Link-check the committed journal from the start of the block's slice to
+    the head its commit record names, and return the slice's rule entries (RESET
+    and REVISION rows) up to that head, with what the check cost.
+
+    The journal is read as a stream, LINK_CHUNK rows per hold of the db lock,
+    and nothing of a STEP is kept: the memory used does not grow with the
+    journal. The entry reached is remembered with its link. Before a remembered
+    point is used again its link is read back from the journal, so a journal
+    rebuilt since is checked again from the start, and an answer for a later
+    head checks only the entries added since the last one."""
+    import db
+    key = (view["first_seq"], view["first_prev"])
+    head_seq, head_link = int(view["head_seq"]), view["commit"]["journal_head"]
+    began, checked = time.monotonic(), 0
+    with _links_lock:
+        got = _slices.get(key)
+        if got is not None and got["seq"] >= view["first_seq"] and \
+                db.journal_link_at(got["seq"]) != got["link"]:
+            got = None
+        if got is None:
+            got = {"seq": view["first_seq"] - 1, "link": view["first_prev"],
+                   "rules": [], "over": None}
+        while got["seq"] < head_seq:
+            rows = db.journal_rows(got["seq"], head_seq, LINK_CHUNK)
+            if not rows:
+                _slices.pop(key, None)
+                raise RuntimeError("the committed journal changed during the read; retry")
+            try:
+                _check_chunk(rows, got["link"], got["seq"])
+            except Exception:
+                _slices.pop(key, None)
+                raise
+            for row in rows:
+                if row["kind"] == "step":
+                    continue
+                if len(got["rules"]) > RULES_REPLAY_MAX_ENTRIES:
+                    got["over"] = got["over"] or row["seq"]
+                else:
+                    got["rules"].append(row)
+            got["seq"], got["link"] = rows[-1]["seq"], rows[-1]["link"]
+            checked += len(rows)
+            _slices[key] = got
+            _slices.move_to_end(key)
+            while len(_slices) > _SLICES_MAX:
+                _slices.popitem(last=False)
+        at_head = got["link"] if got["seq"] == head_seq else db.journal_link_at(head_seq)
+        if at_head != head_link:
+            raise RuntimeError("the slice does not end at the block's journal head")
+        rules = [r for r in got["rules"] if r["seq"] <= head_seq]
+        over = got["over"] is not None and got["over"] <= head_seq
+    return rules, {"entries_checked_now": checked, "through_seq": head_seq,
+                   "seconds": round(time.monotonic() - began, 4), "over": over}
 
 
 def _body(text) -> str:
@@ -320,7 +403,8 @@ def _enforced(rule) -> str:
     return "in_part" if rule.get("owns") or rule.get("kept_inside") else "no"
 
 
-def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> dict:
+def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False,
+            checked=False, first_seq=None) -> dict:
     """Replay the slice in a fresh worker, verifying every entry replayed, and
     read the engine's spec after each rule so every conjunct of the final spec
     can be attributed to the rule after which it first appeared.
@@ -330,7 +414,11 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
     step, so the spec a rule leaves does not depend on the steps between rules.
     Every replayed revision's semantic fingerprint is still compared with the
     committed one, so if that ever stops holding the replay diverges, and the
-    caller falls back to the full replay instead of answering."""
+    caller falls back to the full replay instead of answering.
+
+    ``checked`` says `rows` came out of the link check (`_linked`): the rule
+    entries alone, already tied to the block's journal head. Otherwise `rows` is
+    the whole slice and its links are checked here."""
     import tau_allocator
     import tau_journal
     import tau_reconstruction
@@ -338,14 +426,15 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
 
     journal = tau_journal.journal_from_rows(rows)
     entries = journal.entries()
-    if not entries:
-        raise RuntimeError("empty journal slice")
-    # The slice starts at the last RESET (or at entry 1); its links are checked
-    # from there to the head the block's commit record names.
-    tau_journal.verify_entries(entries, start_prev=entries[0].prev,
-                               start_seq=entries[0].seq - 1)
-    if entries[-1].link != commit["journal_head"]:
-        raise RuntimeError("the slice does not end at the block's journal head")
+    if not checked:
+        if not entries:
+            raise RuntimeError("empty journal slice")
+        # The slice starts at the last RESET (or at entry 1); its links are
+        # checked from there to the head the block's commit record names.
+        tau_journal.verify_entries(entries, start_prev=entries[0].prev,
+                                   start_seq=entries[0].seq - 1)
+        if entries[-1].link != commit["journal_head"]:
+            raise RuntimeError("the slice does not end at the block's journal head")
     plan = canonical_plan(commit, entries)
     alloc = tau_reconstruction.ReplayAllocator(tau_allocator.DbMappingSnapshot())
     expected = journal.fingerprints()
@@ -386,7 +475,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
             owner[conjunct] = seq
         return sorted(added)
     try:
-        if entries[0].kind != tau_journal.RESET:
+        if not entries or entries[0].kind != tau_journal.RESET:
             session = spawn()
             prev = set(conjuncts(session.current_spec().get("text", "")))
             for c in prev:
@@ -474,7 +563,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
         "introduced": introduced,
         "lost": {k: sorted(v) for k, v in lost.items()},
         "owner": {c: owner.get(c) for c in final},
-        "slice_start": entries[0].seq,
+        "slice_start": first_seq if first_seq is not None else entries[0].seq,
         "implied": implied,
     }
 
@@ -510,6 +599,43 @@ def _norm(text) -> str:
     return " ".join(str(text or "").split())
 
 
+def _carriers(tip) -> list:
+    """The transactions of one block whose operation 0 is a shared-spec rule (an
+    o5 clause never enters the shared spec), in block order. A block does not
+    change under its hash, so the list is kept and the block is parsed once."""
+    import db
+    try:
+        from consensus.admission import counts_toward_shared_budget
+    except Exception:  # pragma: no cover
+        counts_toward_shared_budget = lambda text: True
+    with _cache_lock:
+        kept = _carriers_cache.get(tip)
+        if kept is not None:
+            _carriers_cache.move_to_end(tip)
+            return kept
+    block = db.get_block_by_hash(tip) or {}
+    txs, ids = block.get("transactions") or [], block.get("tx_ids") or []
+    carriers = []
+    for index, tx in enumerate(txs):
+        ops = tx.get("operations") if isinstance(tx, dict) else None
+        text = ops.get("0") if isinstance(ops, dict) else None
+        if isinstance(text, str) and text.strip():
+            try:
+                shared = counts_toward_shared_budget(text)
+            except Exception:
+                shared = True
+            if shared:
+                carriers.append({"index": index, "text": _norm(text), "raw": text,
+                                 "sender": tx.get("sender_pubkey"),
+                                 "tx_hash": ids[index] if index < len(ids) else None})
+    if block:
+        with _cache_lock:
+            _carriers_cache[tip] = carriers
+            while len(_carriers_cache) > _CARRIERS_MAX:
+                _carriers_cache.popitem(last=False)
+    return carriers
+
+
 def _attribute(revisions, genesis_hash) -> list:
     """Tie each journal REVISION to the transaction that carried it, and return
     the rule transactions of those blocks that have no journal entry.
@@ -526,11 +652,6 @@ def _attribute(revisions, genesis_hash) -> list:
     has the same text as a matched one of the same block, which of the two the
     engine took cannot be told from the block alone: both are ``ambiguous``.
     """
-    import db
-    try:
-        from consensus.admission import counts_toward_shared_budget
-    except Exception:  # pragma: no cover
-        counts_toward_shared_budget = lambda text: True
     by_tip = {}
     for r in revisions:
         if r.get("outcome") == "RESET":
@@ -546,20 +667,7 @@ def _attribute(revisions, genesis_hash) -> list:
         r.pop("_accumulate", None)
     not_taken = []
     for tip, revs in by_tip.items():
-        block = db.get_block_by_hash(tip) or {}
-        txs, ids = block.get("transactions") or [], block.get("tx_ids") or []
-        carriers = []
-        for index, tx in enumerate(txs):
-            ops = tx.get("operations") if isinstance(tx, dict) else None
-            text = ops.get("0") if isinstance(ops, dict) else None
-            if isinstance(text, str) and text.strip():
-                try:
-                    shared = counts_toward_shared_budget(text)
-                except Exception:
-                    shared = True
-                if shared:
-                    carriers.append({"index": index, "tx": tx, "text": _norm(text),
-                                     "tx_hash": ids[index] if index < len(ids) else None})
+        carriers = _carriers(tip)
         pos, matched = 0, {}
         for r in revs:
             want = _norm(r["rule_text"])
@@ -573,15 +681,15 @@ def _attribute(revisions, genesis_hash) -> list:
         doubtful = {carriers[k]["text"] for k in left} & {carriers[k]["text"] for k in matched}
         for k, r in matched.items():
             c = carriers[k]
-            r.update({"submitter": c["tx"].get("sender_pubkey"), "tx_index": c["index"],
+            r.update({"submitter": c["sender"], "tx_index": c["index"],
                       "tx_hash": c["tx_hash"],
                       "attribution": "ambiguous" if c["text"] in doubtful else "block_position"})
         for k in left:
             c = carriers[k]
             not_taken.append({
                 "block_hash": tip, "tx_index": c["index"], "tx_hash": c["tx_hash"],
-                "submitter": c["tx"].get("sender_pubkey"),
-                "rule_text": c["tx"]["operations"]["0"], "rule_sha256": _sha(c["tx"]["operations"]["0"]),
+                "submitter": c["sender"],
+                "rule_text": c["raw"], "rule_sha256": _sha(c["raw"]),
                 "status": "not_taken",
                 "attribution": "ambiguous" if c["text"] in doubtful else "block_position",
             })
@@ -731,51 +839,89 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                 "reason": view.get("reason") or
                 "the block has no commit record (journal rebuilding or absent)",
                 **{k: view[k] for k in ("block_hash", "height") if k in view}}
-    if full and len(view["rows"]) > FULL_REPLAY_MAX_ENTRIES:
-        return {"status": VIEW_UNAVAILABLE,
-                "reason": f"a full replay of {len(view['rows'])} entries is over the bound "
-                          f"of {FULL_REPLAY_MAX_ENTRIES}",
-                "block_hash": view["block_hash"], "height": view["height"]}
-
     commit = view["commit"]
-    # The head link names the journal content up to it; the head entry's own
-    # block is added because a rebuilt journal can repeat content under new blocks.
-    key = (commit["journal_head"], view["head_seq"],
-           view["rows"][-1].get("tip") if view["rows"] else None, bool(full))
+    where = {"block_hash": view["block_hash"], "height": view["height"]}
+    in_slice = int(view["head_seq"]) - int(view["first_seq"]) + 1
+    over_full = (f"a full replay of {in_slice} entries is over the bound of "
+                 f"{FULL_REPLAY_MAX_ENTRIES}")
+    if full and in_slice > FULL_REPLAY_MAX_ENTRIES:
+        return {"status": VIEW_UNAVAILABLE, "reason": over_full, **where}
+    try:
+        rules, links = _linked(view)
+    except Exception as exc:
+        return {"status": VIEW_UNAVAILABLE,
+                "reason": f"the committed journal did not verify: {str(exc)[:160]}", **where}
+    if not full and (links["over"] or len(rules) > RULES_REPLAY_MAX_ENTRIES):
+        return {"status": VIEW_UNAVAILABLE,
+                "reason": f"more than {RULES_REPLAY_MAX_ENTRIES} rule entries since the last "
+                          f"re-initialization: over the bound a replay runs", **where}
+
+    # A rules-only replay is decided by the rule entries alone, so it is kept by
+    # the last of them: a block that added steps and no rule is answered from
+    # the replay already made, once its links are checked and its commit record
+    # carries the spec revision that replay reached. A replay of every entry is
+    # kept by the head it ran to; the head entry's own block is part of the key
+    # because a rebuilt journal can repeat content under new blocks.
+    last = rules[-1] if rules else {}
+    by_rules = ("rules", view["first_seq"], view["first_prev"], last.get("seq"), last.get("link"))
+    by_head = ("full" if full else "every", commit["journal_head"], view["head_seq"],
+               view.get("head_tip"))
+
+    def same_revision(got):
+        want = commit.get("spec_revision")
+        return want is None or got["running_spec"].get("spec_revision") is None or \
+            int(got["running_spec"]["spec_revision"]) == int(want)
+
+    basis_failed = None
     with _cache_lock:
-        replayed = _cache.get(key)
+        replayed = _cache.get(by_head)
+        key = by_head
+        if replayed is None and not full:
+            replayed = _cache.get(by_rules)
+            key = by_rules
+            if replayed is not None and not same_revision(replayed):
+                basis_failed = (f"the block's spec_revision {commit.get('spec_revision')} is not "
+                                f"the one its rule entries alone give "
+                                f"({replayed['running_spec'].get('spec_revision')})")
+                replayed = None
         if replayed is not None:
             _cache.move_to_end(key)
     cached = replayed is not None
     if replayed is None:
         baseline = baseline or tau_authority.program_baseline()
+
+        def every_entry(why=None):
+            if in_slice > FULL_REPLAY_MAX_ENTRIES:
+                raise RuntimeError(f"the rules-only replay failed ({str(why)[:120]}) and "
+                                   f"{over_full}")
+            rows = db.journal_rows(int(view["first_seq"]) - 1, view["head_seq"])
+            got = _replay(rows, commit, baseline=baseline, cwd=cwd, env=env)
+            if why is not None:
+                got["running_spec"]["rules_only_failed"] = str(why)[:200]
+            return got
         try:
             with _replay_lock:
+                key = by_head
                 if full:
-                    replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd, env=env)
+                    replayed = every_entry()
+                elif basis_failed:
+                    replayed = every_entry(basis_failed)
                 else:
                     try:
-                        replayed = _replay(view["rows"], commit, baseline=baseline, cwd=cwd,
-                                           env=env, rules_only=True)
+                        replayed = _replay(rules, commit, baseline=baseline, cwd=cwd, env=env,
+                                           rules_only=True, checked=True,
+                                           first_seq=view["first_seq"])
+                        key = by_rules
                     except Exception as fast_exc:
-                        if len(view["rows"]) > FULL_REPLAY_MAX_ENTRIES:
-                            raise RuntimeError(
-                                f"the rules-only replay failed ({str(fast_exc)[:120]}) and a "
-                                f"full replay of {len(view['rows'])} entries is over the "
-                                f"bound of {FULL_REPLAY_MAX_ENTRIES}") from fast_exc
-                        replayed = _replay(view["rows"], commit, baseline=baseline,
-                                           cwd=cwd, env=env)
-                        replayed["running_spec"]["rules_only_failed"] = str(fast_exc)[:200]
+                        replayed = every_entry(fast_exc)
         except tau_speculation.WorkerLost as exc:
             # Node-local and operational: the view's own worker died or timed
             # out. It says nothing about the rules, so it is not an answer.
             return {"status": VIEW_UNAVAILABLE,
-                    "reason": f"the view's worker was lost: {exc}",
-                    "block_hash": view["block_hash"], "height": view["height"]}
+                    "reason": f"the view's worker was lost: {exc}", **where}
         except Exception as exc:
             return {"status": VIEW_UNAVAILABLE,
-                    "reason": f"replay of the committed journal failed: {exc}",
-                    "block_hash": view["block_hash"], "height": view["height"]}
+                    "reason": f"replay of the committed journal failed: {exc}", **where}
         replayed["running_spec"]["replay_started_at_reset"] = bool(view.get("starts_at_reset"))
         with _cache_lock:
             _cache[key] = replayed
@@ -832,12 +978,13 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
             "checks": "hash links to the block's journal head; the semantic result "
                       "fingerprint of every replayed entry; spec_revision against "
                       "the block's commit record",
+            "links": {k: links[k] for k in ("entries_checked_now", "through_seq", "seconds")},
             "implied": "the engine's own verdict on `(running spec) -> (rule)` being "
                        "valid, asked in the worker that replayed; never a comparison "
                        "of texts",
         },
         "cached": cached,
-        "running_spec": dict(replayed["running_spec"]),
+        "running_spec": dict(replayed["running_spec"], time_point=commit.get("time_point")),
         "units": replayed["units"],
     }
     if address and address != "all":
@@ -875,12 +1022,18 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     return result
 
 
-_held_tip: dict = {}   # (address, full) -> the last tip answer, kept for a rebuild
+# (address, full) -> the last tip answer, kept for a rebuild. Bounded: the
+# answers of the accounts asked for most recently.
+_HELD_TIP_MAX = 64
+_held_tip: "OrderedDict[tuple, dict]" = OrderedDict()
 
 
 def _hold_tip(address, full, result) -> None:
     with _cache_lock:
         _held_tip[(address or "all", bool(full))] = result
+        _held_tip.move_to_end((address or "all", bool(full)))
+        while len(_held_tip) > _HELD_TIP_MAX:
+            _held_tip.popitem(last=False)
 
 
 def _held_answer(address, full, block_hash, reason):

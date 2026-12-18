@@ -907,6 +907,23 @@ def cmd_rule_list(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffers {address} {role}")
 
 
+def cmd_rule_active(args: argparse.Namespace) -> int:
+    """The rules in force: `getrules [<address>|all] [<block>] [full]`."""
+    address = args.address
+    if not address and (getattr(args, "key", None) or getattr(args, "privkey", None)):
+        try:
+            _sk, address = _resolve_signing_key(args)
+        except _PayloadError as exc:
+            print_error(str(exc))
+            return EXIT_LOCAL
+    command = ["getrules", address or "all"]
+    if args.block:
+        command.append(str(args.block))
+    if args.full:
+        command.append("full")
+    return _simple_query(args, " ".join(command))
+
+
 def cmd_rule_show(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffer {args.offer_id}")
 
@@ -2871,6 +2888,25 @@ def _add_rule_subparsers(sub) -> None:
         help="Show incoming, outgoing, or both (default: %(default)s)",
     )
     p_list.set_defaults(func=cmd_rule_list)
+
+    # --- active ---
+    p_active = rsub.add_parser(
+        "active", parents=common,
+        help="The rules in force on an account, or every rule, at a block",
+    )
+    p_active.add_argument(
+        "address", nargs="?",
+        help="Account to inspect (defaults to --key/--privkey owner; every rule without one)",
+    )
+    p_active.add_argument("--key", help="Logical name of a saved key")
+    p_active.add_argument("--privkey", help="Private key (hex or decimal)")
+    p_active.add_argument(
+        "--block", help="Block hash (64 hex) or height (default: the canonical tip)")
+    p_active.add_argument(
+        "--full", action="store_true",
+        help="Replay every journal entry instead of the rule entries only",
+    )
+    p_active.set_defaults(func=cmd_rule_active)
 
     # --- show ---
     p_show = rsub.add_parser(

@@ -107,6 +107,7 @@ def _rev(seq, text, tip, accumulate=True):
 
 
 def _blocks(monkeypatch, blocks):
+    rules_view.clear_cache()            # a block's rule transactions are kept by its hash
     monkeypatch.setattr(db, "get_block_by_hash", lambda h: blocks.get(h))
     import consensus.admission as admission
     monkeypatch.setattr(admission, "counts_toward_shared_budget", lambda text: "o5[" not in text)
@@ -359,7 +360,11 @@ def _commit(tip, parent, entries, base, **kw):
 
 
 @pytest.fixture
-def chain(temp_database):
+def chain(temp_database, monkeypatch):
+    # This chain's links are labels (L1, L2, ...), not digests: the link check
+    # has its own tests below, on a journal with real links.
+    monkeypatch.setattr(rules_view, "_check_chunk", lambda rows, prev, seq: None)
+    rules_view.clear_cache()
     h0 = _block(0, "")
     _commit(h0, "", [_entry(1), _entry(2, "step")], 0)
     h1 = _block(1, h0)
@@ -379,14 +384,19 @@ def chain(temp_database):
 def test_an_earlier_block_gets_its_own_journal_slice(chain):
     view = db.committed_view_at(chain["h1"])
     assert view["status"] == "ok" and view["height"] == 1 and view["head_seq"] == 3
-    assert [r["seq"] for r in view["rows"]] == [1, 2, 3] and not view["starts_at_reset"]
-    assert view["commit"]["journal_head"] == "L3"
+    assert (view["first_seq"], view["first_prev"], view["head_tip"]) == (1, None, chain["h1"])
+    assert not view["starts_at_reset"] and view["commit"]["journal_head"] == "L3"
+    rows = db.journal_rows(view["first_seq"] - 1, view["head_seq"])
+    assert [r["seq"] for r in rows] == [1, 2, 3]
+    assert [r["seq"] for r in db.journal_rows(1, 3, 1)] == [2]            # a bounded run
+    assert db.journal_link_at(2) == "L2" and db.journal_link_at(99) is None
 
 
 def test_the_slice_starts_at_the_last_reset_before_the_block(chain):
     for ref in (chain["h2"], 2, "2", chain["h3"]):
         view = db.committed_view_at(ref)
-        assert [r["seq"] for r in view["rows"]] == [4, 5] and view["starts_at_reset"], ref
+        assert (view["first_seq"], view["first_prev"], view["head_seq"]) == (4, "L3", 5), ref
+        assert view["starts_at_reset"], ref
     assert db.committed_view_at(3)["block_hash"] == chain["h3"]
 
 
@@ -658,3 +668,148 @@ def test_the_policy_parts_of_an_account_and_who_judges_a_change():
         (1, "R1", "i2"), (3, "R1", "i2")]
     assert [p["part"] for p in rules_view._chain_of(other, clauses)["policy_parts"]] == [2]
 
+
+def test_the_answers_held_for_a_rebuild_are_bounded():
+    rules_view.clear_cache()
+    for n in range(rules_view._HELD_TIP_MAX + 5):
+        rules_view._hold_tip("%096x" % n, False, {"block_hash": "h", "n": n})
+    assert len(rules_view._held_tip) == rules_view._HELD_TIP_MAX
+    assert rules_view._held_answer("%096x" % 0, False, "h", "rebuild") is None           # the oldest left
+    assert rules_view._held_answer("%096x" % (rules_view._HELD_TIP_MAX + 4), False, "h", "rebuild")["n"] \
+        == rules_view._HELD_TIP_MAX + 4
+    rules_view.clear_cache()
+
+
+
+# --- the link check, as a stream, on a journal with real links -----------------
+
+def _linked_chain(steps_per_block=(3, 0, 4), rules=("A", "B")):
+    """Blocks whose journal entries are recorded by tau_journal itself, so every
+    link is the digest of its entry: block 0 holds the rules and some steps,
+    the later blocks hold steps only."""
+    journal = tau_journal.Journal(authoritative=False)
+    parent, base, heads = "", 0, []
+    for number, steps in enumerate(steps_per_block):
+        entries = []
+        if number == 0:
+            for text in rules:
+                entries.append(journal.record(tau_journal.REVISION, phase="apply", rule_text=text,
+                                              outcome="ACCEPTED_CHANGED", result={"o1": "1"}))
+        for k in range(steps):
+            entries.append(journal.record(tau_journal.STEP, phase="apply",
+                                          inputs={"1": str(k)}, result={"1": "1"}))
+        tip = _block(number, parent)
+        rows = [e.to_dict() for e in entries]
+        _commit(tip, parent, rows, base, **({} if rows else {"head": journal.entries()[-1].link}))
+        base += len(rows)
+        parent = tip
+        heads.append(tip)
+    db.set_chain_state_value("canonical_head_hash", heads[-1])
+    db.set_chain_state_value("canonical_head_number", str(len(heads) - 1))
+    return heads
+
+
+@pytest.fixture
+def linked(temp_database, monkeypatch):
+    rules_view.clear_cache()
+    monkeypatch.setattr(rules_view, "LINK_CHUNK", 2)
+    reads = []
+    real = db.journal_rows
+
+    def counted(after, through, limit=None):
+        rows = real(after, through, limit)
+        reads.append(len(rows))
+        return rows
+    monkeypatch.setattr(db, "journal_rows", counted)
+    return {"heads": _linked_chain(), "reads": reads}
+
+
+def test_the_links_are_checked_as_a_stream_and_only_the_rule_entries_are_kept(linked):
+    view = db.committed_view_at(linked["heads"][0])               # 2 rules + 3 steps
+    rules, said = rules_view._linked(view)
+    assert [r["rule_text"] for r in rules] == ["A", "B"]
+    assert linked["reads"] == [2, 2, 1] and said["entries_checked_now"] == 5    # 2 rows a hold
+    assert said["through_seq"] == 5 and not said["over"]
+
+
+def test_a_later_answer_checks_only_the_entries_added_since(linked):
+    rules_view._linked(db.committed_view_at(linked["heads"][0]))
+    del linked["reads"][:]
+    rules, said = rules_view._linked(db.committed_view_at(linked["heads"][0]))
+    assert linked["reads"] == [] and said["entries_checked_now"] == 0           # nothing new
+    rules, said = rules_view._linked(db.committed_view_at(linked["heads"][2]))  # 4 more steps
+    assert linked["reads"] == [2, 2] and said["entries_checked_now"] == 4
+    assert [r["rule_text"] for r in rules] == ["A", "B"]
+    # an earlier block lies inside the run already checked: one link read back
+    del linked["reads"][:]
+    rules, said = rules_view._linked(db.committed_view_at(linked["heads"][0]))
+    assert linked["reads"] == [] and [r["rule_text"] for r in rules] == ["A", "B"]
+
+
+def test_an_altered_step_is_caught_although_no_step_is_replayed(linked):
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("UPDATE tau_journal_v1 SET inputs = ? WHERE seq = 4", ('{"1": "9"}',))
+    with pytest.raises(tau_journal.DivergenceError, match="entry 4 was altered"):
+        rules_view._linked(db.committed_view_at(linked["heads"][0]))
+    out = rules_view.rules_at(linked["heads"][0])
+    assert out["status"] in (rules_view.VIEW_UNAVAILABLE,) and (
+        "did not verify" in out["reason"] or "authority" in out["reason"])
+
+
+def test_a_journal_rebuilt_since_is_checked_again_from_its_start(linked):
+    rules_view._linked(db.committed_view_at(linked["heads"][2]))
+    with db._db_lock, db._db_conn:                                  # another journal, same length
+        db._db_conn.execute("UPDATE tau_journal_v1 SET link = link || 'x' WHERE seq = 9")
+    del linked["reads"][:]
+    rules, said = rules_view._linked(db.committed_view_at(linked["heads"][0]))
+    assert linked["reads"] == [2, 2, 1] and said["entries_checked_now"] == 5    # it started over
+    assert [r["rule_text"] for r in rules] == ["A", "B"]
+    # the head the block names is looked up by its link, so the changed entry is no head
+    assert db.committed_view_at(linked["heads"][2])["status"] == "not_committed"
+
+
+def test_more_rule_entries_than_a_replay_runs_is_refused_not_run(temp_database, monkeypatch):
+    _fake_replay(monkeypatch)
+    monkeypatch.setattr(rules_view, "RULES_REPLAY_MAX_ENTRIES", 2)
+    heads = _linked_chain(steps_per_block=(1,), rules=("A", "B", "C"))
+    out = rules_view.rules_at(heads[0])
+    assert out["status"] == rules_view.VIEW_UNAVAILABLE and "rule entries" in out["reason"]
+    monkeypatch.setattr(rules_view, "RULES_REPLAY_MAX_ENTRIES", 3)
+    rules_view.clear_cache()
+    assert rules_view.rules_at(heads[0])["status"] == "ok"
+
+
+def test_a_block_that_added_no_rule_is_answered_from_the_replay_already_made(temp_database,
+                                                                             monkeypatch):
+    calls = []
+    _fake_replay(monkeypatch, calls)
+    heads = _linked_chain()
+    first = rules_view.rules_at(heads[0])
+    assert first["status"] == "ok" and not first["cached"] and calls == [(True, 2)]
+    assert first["verified"]["links"]["entries_checked_now"] == 5
+    later = rules_view.rules_at(heads[2])                          # steps only since
+    assert later["status"] == "ok" and later["cached"] and calls == [(True, 2)]
+    assert later["verified"]["links"]["entries_checked_now"] == 4
+    assert later["block_hash"] == heads[2] and later["journal_sequence"] == 9
+
+
+def test_a_block_whose_spec_revision_the_rules_alone_do_not_give_is_replayed_in_full(
+        temp_database, monkeypatch):
+    calls = []
+    _fake_replay(monkeypatch, calls)
+    real = rules_view._replay
+
+    def replay(rows, commit, *, rules_only=False, **kw):
+        got = real(rows, commit, rules_only=rules_only, **kw)
+        got["running_spec"]["spec_revision"] = 1 if rules_only else commit["spec_revision"]
+        return got
+    monkeypatch.setattr(rules_view, "_replay", replay)
+    heads = _linked_chain()
+    assert rules_view.rules_at(heads[0])["status"] == "ok" and calls == [(True, 2)]
+    with db._db_lock, db._db_conn:                 # a later block claims another revision
+        db._db_conn.execute("UPDATE block_commits_v1 SET spec_revision = 7 WHERE tip = ?",
+                            (heads[2],))
+    out = rules_view.rules_at(heads[2])
+    assert out["status"] == "ok" and calls == [(True, 2), (False, 9)]
+    assert "spec_revision 7" in out["running_spec"]["rules_only_failed"]
+    assert rules_view.rules_at(heads[2])["cached"] and len(calls) == 2
