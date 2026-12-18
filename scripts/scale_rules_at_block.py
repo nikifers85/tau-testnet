@@ -115,6 +115,13 @@ def run(base, log_dir, deadline):
                            if r.get("rule_text") in mine and r.get("status") == "in_force")
             check(f"{cp} transfers: exactly {STREAMS} of the 9 user rules in force",
                   in_force == STREAMS, in_force)
+            said = [(r.get("status"), (r.get("implied") or {}).get("value"))
+                    for r in d.get("revisions") or [] if r.get("rule_text") in mine]
+            check(f"{cp} transfers: the engine says the spec implies the {STREAMS} in force "
+                  f"and none of the {RULES - STREAMS} overridden",
+                  sorted(said, key=str) == sorted([("in_force", True)] * STREAMS
+                                                  + [("displaced", False)] * (RULES - STREAMS), key=str),
+                  said)
             row = {
                 "transfers": cp,
                 "height": node.height(),
@@ -122,6 +129,8 @@ def run(base, log_dir, deadline):
                 "replayed_entries": rab.spec_of(tip).get("replayed_entries"),
                 "tip_first_s": tip["_seconds"],
                 "tip_replay_s": rab.spec_of(tip).get("replay_seconds"),
+                "implied_questions": rab.spec_of(tip).get("implied_questions"),
+                "implied_s": rab.spec_of(tip).get("implied_seconds"),
                 "tip_cached_s": again["_seconds"],
                 "full_replayed_entries": rab.spec_of(slow).get("replayed_entries"),
                 "full_first_s": slow["_seconds"],

@@ -404,10 +404,12 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
         spec = session.current_spec()
         # Every rule of the slice, and every unit a RESET re-applied: does the
         # spec the engine now runs imply it? Asked here, in the same worker.
+        asking = time.monotonic()
         implied = _ask_implied(session, spec.get("text") or "", [
             text for e in entries for text in (
                 [u[0] for u in e.units] if e.kind == tau_journal.RESET else
                 [e.rule_text] if e.kind == tau_journal.REVISION else [])])
+        asking = time.monotonic() - asking
     finally:
         if session is not None:
             session.dispose()
@@ -430,6 +432,8 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
                 1 for e in entries if e.kind != tau_journal.STEP),
             "mode": "rules_only" if rules_only else "full",
             "replay_seconds": round(elapsed, 3),
+            "implied_questions": len(implied),
+            "implied_seconds": round(asking, 3),
         },
         "units": [{"conjunct": c, "owner_seq": owner.get(c),
                    **({"reinitialized_from": unit_owner[c]} if c in unit_owner else {}),
