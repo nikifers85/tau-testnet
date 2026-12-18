@@ -264,6 +264,10 @@ def init_db():
                     committed_at INTEGER NOT NULL
                 );
             ''')
+            # getrules (bounty 02): a block's commit record is found by the
+            # block's hash, so that read must not scan one row per block.
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_block_commits_tip '
+                         'ON block_commits_v1(tip);')
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS mempool (
                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -975,8 +979,11 @@ def committed_view_at(ref):
         # A commit record exists only for a block on the canonical chain: a
         # reorganisation rebuilds from genesis and deletes every record first
         # (reset_committed_journal). So the record is the canonical index, read
-        # by key, and nothing walks the chain while the lock is held. The walk
-        # runs only to explain a block WITHOUT a record.
+        # by key, and nothing walks the chain while the lock is held. A block
+        # WITHOUT a record is explained by key too: if another block holds its
+        # height with a record, it is off the canonical chain; if none does,
+        # the records of that height are not there (a rebuild, or a chain that
+        # predates the journal) and the block is not committed.
         if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit() and len(ref) < 20):
             height = int(ref)
             c = cur.execute(
@@ -999,8 +1006,10 @@ def committed_view_at(ref):
                 f'SELECT {cols} FROM block_commits_v1 c WHERE c.tip = ? '
                 'ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1', (block_hash,)).fetchone()
             if c is None:
-                canonical, head_height = _canonical_confirmation_locked(cur, block_hash, height)
-                if not canonical:
+                held = cur.execute(
+                    'SELECT 1 FROM blocks b JOIN block_commits_v1 c ON c.tip = b.block_hash '
+                    'WHERE b.block_number = ? LIMIT 1', (height,)).fetchone()
+                if held is not None or height > head_height:
                     return {"status": "not_canonical", "block_hash": block_hash,
                             "height": height, "head_height": head_height}
         missing = {"status": "not_committed", "block_hash": block_hash,
@@ -3356,6 +3365,42 @@ def load_rule_clauses() -> List[Dict]:
             }
             for row in cur.fetchall()
         ]
+
+def account_rule_clauses(acceptor_pubkey: str, block_hash: str = None) -> tuple:
+    """One account's accepted clauses, read by key, and the registry root
+    recorded for `block_hash` when one is given (bounty 02). The read does not
+    grow with the registry: `rule_clauses_v1` is keyed by account and stream,
+    and the root is the one recorded when that block was committed."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT target_stream, clause_body FROM rule_clauses_v1 '
+            'WHERE acceptor_pubkey = ? ORDER BY target_stream', (acceptor_pubkey,)).fetchall()
+        root = None
+        if block_hash:
+            r = _db_conn.execute('SELECT root FROM rule_clause_roots_v1 WHERE block_hash = ?',
+                                 (block_hash,)).fetchone()
+            root = r[0] if r else None
+    return {(acceptor_pubkey, int(stream)): body or "" for stream, body in rows}, root
+
+
+def account_rule_change_requests(sender_pubkey: str) -> list:
+    """The rule-change requests one account sent, in every status, read by the
+    index on sender (bounty 02)."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT request_id, kind, part, ready, created_height, expire_at_height, '
+            'status, failure_reason FROM rule_change_requests_v1 '
+            'WHERE sender_pubkey = ?', (sender_pubkey,)).fetchall()
+    # Ordered here, not in SQL: asked to order by id, the planner may walk the
+    # whole table in id order instead of using the index on sender.
+    return [{"request_id": r[0], "kind": int(r[1]), "part": int(r[2]), "ready": int(r[3]),
+             "created_height": int(r[4]), "expire_at_height": int(r[5]),
+             "status": int(r[6]), "failure_reason": r[7] or ""} for r in sorted(rows)]
+
 
 def load_rule_clauses_token() -> str | None:
     """Token naming the registry state the clause table currently holds."""

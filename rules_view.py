@@ -744,12 +744,14 @@ def _registry(address, block_hash, height=None) -> dict:
     """The account's own rules outside the shared spec: its o5 policy (R0) and
     its authority chain R1..R4, with the rule that judges a change to each.
 
-    At the tip: the committed registry itself. At an earlier block: the changes
-    recorded at each commit are folded up to that block, the root is recomputed
-    with main's own ClauseRegistry, and it must equal the root recorded when
-    that block was committed. No transaction is re-read and no rule of the
-    registry is re-implemented; if the fold does not reproduce the root, or a
-    commit could not record its changes, the part says it is not available.
+    At the tip: the committed registry itself, the account's clauses read by
+    key, with the root recorded when the head was committed. At an earlier
+    block: the changes recorded at each commit are folded up to that block, the
+    root is recomputed with main's own ClauseRegistry, and it must equal the
+    root recorded when that block was committed. No transaction is re-read and
+    no rule of the registry is re-implemented; if the fold does not reproduce
+    the root, or a commit could not record its changes, the part says it is not
+    available.
     """
     import db
     from consensus.clause_registry import ClauseRegistry
@@ -775,23 +777,20 @@ def _registry(address, block_hash, height=None) -> dict:
                 "note": "folded from the changes recorded at each commit and checked "
                         "against the root recorded for this block; rule-change requests "
                         "are answered at the tip only"}
-    clauses = {(row.get("acceptor_pubkey"), int(row["target_stream"])): row.get("clause_body") or ""
-               for row in db.load_rule_clauses()}
+    # The account's rows, by key: the read does not grow with the registry.
+    clauses, recorded = db.account_rule_clauses(address, head)
     if (db.get_canonical_head_block() or {}).get("block_hash") != head:
         return {"available": False, "reason": "the tip moved during the read; retry"}
-    requests = []
     try:
-        for req in db.load_rule_change_requests():
-            if req.get("sender_pubkey") == address:
-                requests.append({k: req.get(k) for k in (
-                    "request_id", "kind", "ready", "created_height", "expire_at_height",
-                    "status", "failure_reason")})
+        requests = db.account_rule_change_requests(address)
     except Exception:
         requests = None
     return {"available": True, "as_of_block": head, "source": "committed registry",
-            "root": ClauseRegistry(clauses).root().hex(), **_chain_of(address, clauses),
+            "root": recorded, **_chain_of(address, clauses),
             "rule_change_requests": requests,
-            "note": "failure_reason of a request is node-local"}
+            "note": "root is the registry root recorded when this block was committed "
+                    "(null on a node that committed it before it recorded roots); "
+                    "failure_reason of a request is node-local"}
 
 
 def _committed_head():

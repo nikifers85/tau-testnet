@@ -2,17 +2,17 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 1.018,
+      "tip_first": 1.007,
       "h1_first": 0.001,
       "h1_cached": 0.001,
-      "replay_seconds_h1": 0.839,
+      "replay_seconds_h1": 0.875,
       "replayed_entries_h1": 7,
-      "replay_seconds_tip": 1.016,
+      "replay_seconds_tip": 1.004,
       "replayed_entries_tip": 8
     },
     "pad1_registry": {
       "available": true,
-      "as_of_block": "7608aa739b7772141152bbfd159408b373d51ebfc0db7cb22ba5188bc8eb2fdc",
+      "as_of_block": "74dc23b44e55e3ae64ce794620ab2d221336441d0f3465c7e065c3b574b342ca",
       "source": "committed registry",
       "root": "cc22748257f8dae624af596d53077afcb702fa9f8a5afd528dc3725e74d6978f",
       "top": 0,
@@ -43,6 +43,259 @@
       "rule_change_requests": [],
       "note": "failure_reason of a request is node-local"
     },
+    "genesis_rules": [
+      [
+        "in_force",
+        true,
+        "yes",
+        null
+      ],
+      [
+        "no_change",
+        null,
+        "unknown",
+        "the engine gave no verdict: transformed formula has a semantic error; spec failed to transform to tau tree"
+      ],
+      [
+        "in_force",
+        true,
+        "yes",
+        null
+      ],
+      [
+        "in_force",
+        true,
+        "yes",
+        null
+      ],
+      [
+        "in_force",
+        true,
+        "yes",
+        null
+      ],
+      [
+        "in_force",
+        true,
+        "yes",
+        null
+      ]
+    ],
+    "units_at_tip": 11,
+    "sample_author": {
+      "status": "ok",
+      "block_hash": "83dc35a2b35db1ee8a7989202ad19cd4a0a1fa2491c5f0c6982a023ae3c3f9bc",
+      "height": 4,
+      "head_height": 4,
+      "journal_head": "7dd92dac7bcfbae7",
+      "journal_sequence": 15,
+      "verified": {
+        "mode": "rules_only",
+        "entries_replayed": 8,
+        "checks": "hash links to the block's journal head; the semantic result fingerprint of every replayed entry; spec_revision against the block's commit record",
+        "links": {
+          "entries_checked_now": 0,
+          "through_seq": 15,
+          "seconds": 0.0
+        },
+        "implied": "the engine's own verdict on `(running spec) -> (rule)` being valid, asked in the worker that replayed; never a comparison of texts"
+      },
+      "cached": true,
+      "running_spec": {
+        "text": "always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && (o0[t]:tau' = 0 || i0[t]:tau != 0) && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o6[t]:bv[16] = i10[t]:bv[16] && (o2[t]:bv[24] = 0 && i2[t]:bv[24] < i1[t]:bv[24] || o2[t]:bv[24] = { 1 }:bv[24] && i2[t]:bv[24] !< i1[t]:bv[24]) && (o3[t]:bv[16] = 0 && i4[t]:bv[384] = i3[t]:bv[384] || o3[t]:bv[16] = { 1 }:bv[16] && i4[t]:bv[384] != i3[t]:bv[384]) && (o4[t]:bv[24] = 0 && i1[t]:bv[24] = 0 || i1[t]:bv[24] != 0 && o4[t]:bv[24] = { 1 }:bv[24]) && o1[t]:bv[24] = i1[t]:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] && o26[t]:bv[24] = { 3 }:bv[24])",
+        "text_sha256": "6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2",
+        "representation": "canonical",
+        "spec_revision": 8,
+        "time_point": 15,
+        "replayed_entries": 8,
+        "mode": "rules_only",
+        "replay_seconds": 1.004,
+        "implied_questions": 8,
+        "implied_seconds": 0.671,
+        "replay_started_at_reset": false
+      },
+      "units": [
+        {
+          "conjunct": "i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau",
+          "owner_seq": 0
+        },
+        {
+          "conjunct": "o0[t]:tau' = 0 || i0[t]:tau != 0",
+          "owner_seq": 0
+        },
+        {
+          "conjunct": "o7[t]:bv[16] = { 1 }:bv[16]",
+          "owner_seq": 1
+        },
+        {
+          "conjunct": "o9[t]:bv[24] = { 10 }:bv[24]",
+          "owner_seq": 1
+        },
+        {
+          "conjunct": "o6[t]:bv[16] = i10[t]:bv[16]",
+          "owner_seq": 1
+        },
+        {
+          "conjunct": "o2[t]:bv[24] = 0 && i2[t]:bv[24] < i1[t]:bv[24] || o2[t]:bv[24] = { 1 }:bv[24] && i2[t]:bv[24] !< i1[t]:bv[24]",
+          "owner_seq": 3
+        },
+        {
+          "conjunct": "o3[t]:bv[16] = 0 && i4[t]:bv[384] = i3[t]:bv[384] || o3[t]:bv[16] = { 1 }:bv[16] && i4[t]:bv[384] != i3[t]:bv[384]",
+          "owner_seq": 4
+        },
+        {
+          "conjunct": "o4[t]:bv[24] = 0 && i1[t]:bv[24] = 0 || i1[t]:bv[24] != 0 && o4[t]:bv[24] = { 1 }:bv[24]",
+          "owner_seq": 5
+        },
+        {
+          "conjunct": "o1[t]:bv[24] = i1[t]:bv[24]",
+          "owner_seq": 6
+        },
+        {
+          "conjunct": "o27[t]:bv[24] = { 9 }:bv[24]",
+          "owner_seq": 7
+        },
+        {
+          "conjunct": "o26[t]:bv[24] = { 3 }:bv[24]",
+          "owner_seq": 10
+        }
+      ],
+      "address": "831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111",
+      "revisions": [
+        {
+          "journal_seq": 7,
+          "block_hash": "4cd64cea104ef924dd1fa7ba4d655ebbcfc38b86642e3b5019e38d5a91cc6adb",
+          "phase": "speculative",
+          "outcome": "ACCEPTED_CHANGED",
+          "rule_sha256": "d785155bd830132def2359c29f6b4ecb58e1f9aebdd38244371665b237167844",
+          "rule_text": "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).",
+          "origin": "transaction",
+          "submitter": "831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111",
+          "tx_index": 0,
+          "tx_hash": "fa92f3262591f8e5240163bc778cc3d77611f7acf34d26cc39676c80209bcfb0",
+          "attribution": "block_position",
+          "status": "partially_displaced",
+          "owns": [
+            "o27[t]:bv[24] = { 9 }:bv[24]"
+          ],
+          "kept_inside": [],
+          "displaced_by": [
+            {
+              "journal_seq": 10,
+              "tx_hash": "79a646509f8fcb01d1834e470410259ebaa6589a8f714ea10533e7fc070f6e9b",
+              "block_hash": "fe1a5540556d63c9803d67a6a1ac00e387537192504d94f41f7c526a4a06906d"
+            }
+          ],
+          "implied": {
+            "value": false
+          },
+          "enforced": "in_part"
+        },
+        {
+          "journal_seq": 10,
+          "block_hash": "fe1a5540556d63c9803d67a6a1ac00e387537192504d94f41f7c526a4a06906d",
+          "phase": "speculative",
+          "outcome": "ACCEPTED_CHANGED",
+          "rule_sha256": "30e0e02211c7563b2cec8de7e451dcd5a909d63cc9addd62ccd3616c1e1aadcb",
+          "rule_text": "always ( o26[t]:bv[24] = { 3 }:bv[24] ).",
+          "origin": "transaction",
+          "submitter": "831646a45803f8e1e2100f207242bb7d276c18afb63efc2a93ecbdbddec97bf8c4c85d40dd8eae510e7d403bbc689111",
+          "tx_index": 0,
+          "tx_hash": "79a646509f8fcb01d1834e470410259ebaa6589a8f714ea10533e7fc070f6e9b",
+          "attribution": "block_position",
+          "status": "in_force",
+          "owns": [
+            "o26[t]:bv[24] = { 3 }:bv[24]"
+          ],
+          "kept_inside": [],
+          "displaced_by": [],
+          "implied": {
+            "value": true
+          },
+          "enforced": "yes"
+        }
+      ],
+      "not_taken": [],
+      "registry": {
+        "available": true,
+        "as_of_block": "83dc35a2b35db1ee8a7989202ad19cd4a0a1fa2491c5f0c6982a023ae3c3f9bc",
+        "source": "committed registry",
+        "root": "3858f3bc886a30debd1bf42643b09f1b976eabf0febfdcb899a4f6afd39df34e",
+        "top": 0,
+        "chain": [
+          {
+            "level": 0,
+            "name": "R0",
+            "rule": null,
+            "judged_by": null
+          }
+        ],
+        "policy_parts": [],
+        "transfer_passes_when": "every policy part allows it",
+        "other_clauses": [],
+        "rule_change_requests": [],
+        "note": "failure_reason of a request is node-local"
+      },
+      "limits": [
+        "`status`, `owns` and `displaced_by` are read from the engine's text and say what became of the conjuncts a rule added; `implied` is the engine's verdict on whether the spec it runs implies the rule as sent. They differ: after o31 > 3 and o31 < 10, o31 = 5 leaves only o31 = 5, so the first two read `displaced` and `implied: true`",
+        "`implied` is said of the formula the engine prints, not of what the evaluator does at one step: where the spec holds alternatives, a rule that follows from one of them only reads `implied: false`, with `kept_inside` naming where the engine keeps it",
+        "`implied: null` carries its reason: no verdict from the engine, none within 5 s, or not asked in this answer (at most 32 questions and 10 s together); a later answer asks what this one did not",
+        "`refused` is the engine's recorded verdict on a rule it was asked to take; `not_taken` is a rule transaction in a canonical block with no journal entry (rejected before the engine was asked); the reason is in gettxstatus, node-locally",
+        "a rule refused at admission never reaches a block and is not listed",
+        "the registry at an earlier block is folded from changes recorded at commit and checked against the root recorded for that block; rule-change requests are answered at the tip only"
+      ]
+    },
+    "sample_pad1_registry": {
+      "available": true,
+      "as_of_block": "83dc35a2b35db1ee8a7989202ad19cd4a0a1fa2491c5f0c6982a023ae3c3f9bc",
+      "source": "committed registry",
+      "root": "3858f3bc886a30debd1bf42643b09f1b976eabf0febfdcb899a4f6afd39df34e",
+      "top": 0,
+      "chain": [
+        {
+          "level": 0,
+          "name": "R0",
+          "rule": {
+            "stream": 5,
+            "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
+            "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17"
+          },
+          "judged_by": null
+        }
+      ],
+      "policy_parts": [
+        {
+          "part": 1,
+          "stream": 5,
+          "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
+          "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17",
+          "judged_by": null,
+          "judge_reads_part_on": null
+        },
+        {
+          "part": 2,
+          "stream": 4294901762,
+          "body": "(i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
+          "sha256": "55e02bfef2c8f86faa243df762377fe21b75fccbe62209b90ebe3d491981b2da",
+          "judged_by": null,
+          "judge_reads_part_on": null
+        }
+      ],
+      "transfer_passes_when": "every policy part allows it",
+      "other_clauses": [],
+      "rule_change_requests": [
+        {
+          "request_id": "caf8aa93a3841a93294b890a9405c751eb029e5d14c75acc5b64cf2369c458eb",
+          "kind": 1,
+          "ready": 1,
+          "created_height": 4,
+          "expire_at_height": 1003,
+          "status": 1,
+          "failure_reason": ""
+        }
+      ],
+      "note": "failure_reason of a request is node-local"
+    },
     "resend_outcome": "ACCEPTED_CHANGED",
     "refused_rule": {
       "admission": "error",
@@ -70,7 +323,7 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 1.399,
+      "first": 1.363,
       "replayed_entries": 1,
       "journal_sequence": 26
     },
@@ -81,7 +334,7 @@
         "through_seq": 27,
         "seconds": 0.0002
       },
-      "full_seconds": 0.464
+      "full_seconds": 0.377
     }
   }
 }

@@ -4,29 +4,39 @@ This is the one text I ask you to review, and it is self-contained. It replaces 
 
 **In one paragraph.** `getrules` answers, for any canonical block, what the engine runs and what became of every rule. The text comes from an engine: the committed journal is replayed in a separate worker, and every replayed entry must reproduce the fingerprint the node committed. Each rule gets a status read from that text, and a verdict asked of the engine itself: does the specification it runs imply the rule as it was sent? With an address, the answer adds the account's own rules outside the shared specification: its policy parts and its authority chain, at the tip or at an earlier block.
 
-**What a wallet gets.** `getrules <address>` for an account that sent two rules, the second replacing part of the first (abridged; hashes shortened):
+**What a wallet gets.** From the two-node run of §9, `getrules <address>` for an account that sent two rules, the second replacing part of the first (abridged, hashes shortened):
 
 ```json
-{"block_hash": "9c41…", "height": 2, "journal_sequence": 8,
+{"block_hash": "83dc35a2…", "height": 4, "journal_sequence": 15,
  "verified": {"mode": "rules_only", "entries_replayed": 8,
-              "links": {"entries_checked_now": 8, "through_seq": 8}},
- "running_spec": {"text": "always (… && o26[t]:bv[24] = { 3 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24]).",
-                  "text_sha256": "5e0b…", "spec_revision": 8},
+              "links": {"entries_checked_now": 0, "through_seq": 15}},
+ "running_spec": {"text": "always (… && o27[t]:bv[24] = { 9 }:bv[24] && o26[t]:bv[24] = { 3 }:bv[24])",
+                  "text_sha256": "6395dd4d…", "spec_revision": 8, "time_point": 15},
  "revisions": [
-  {"rule_text": "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).",
-   "origin": "transaction", "tx_hash": "a3f0…", "outcome": "ACCEPTED_CHANGED",
-   "status": "partially_displaced", "owns": ["o27[t]:bv[24] = { 9 }:bv[24]"],
-   "displaced_by": [{"journal_seq": 8, "tx_hash": "77c2…"}],
+  {"journal_seq": 7, "rule_text": "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).",
+   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "fa92f326…",
+   "outcome": "ACCEPTED_CHANGED", "status": "partially_displaced",
+   "owns": ["o27[t]:bv[24] = { 9 }:bv[24]"],
+   "displaced_by": [{"journal_seq": 10, "tx_hash": "79a64650…"}],
    "implied": {"value": false}, "enforced": "in_part"},
-  {"rule_text": "always ( o26[t]:bv[24] = { 3 }:bv[24] ).",
-   "origin": "transaction", "tx_hash": "77c2…", "outcome": "ACCEPTED_CHANGED",
-   "status": "in_force", "owns": ["o26[t]:bv[24] = { 3 }:bv[24]"],
+  {"journal_seq": 10, "rule_text": "always ( o26[t]:bv[24] = { 3 }:bv[24] ).",
+   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "79a64650…",
+   "outcome": "ACCEPTED_CHANGED", "status": "in_force",
+   "owns": ["o26[t]:bv[24] = { 3 }:bv[24]"],
    "implied": {"value": true}, "enforced": "yes"}],
- "not_taken": [],
- "registry": {"source": "committed registry", "root": "41d9…",
-              "policy_parts": [{"part": 1, "stream": 5, "body": "…", "sha256": "0b7e…", "judged_by": null}],
-              "transfer_passes_when": "every policy part allows it", "chain": ["…"]},
- "limits": ["…"]}
+ "not_taken": [], "registry": {"…": "…"}, "limits": ["…"]}
+```
+
+and the `registry` part for another account, which set two policy parts:
+
+```json
+{"source": "committed registry", "root": "3858f3bc…", "top": 0,
+ "policy_parts": [
+  {"part": 1, "stream": 5, "sha256": "b4386fe8…", "judged_by": null,
+   "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )"},
+  {"part": 2, "stream": 4294901762, "sha256": "55e02bfe…", "judged_by": null,
+   "body": "(i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )"}],
+ "transfer_passes_when": "every policy part allows it"}
 ```
 
 ### The criteria of 27 Nov, and where this text answers them
@@ -104,7 +114,7 @@ The status is read from the spec, not from the outcome. A rule sent again when i
 (the specification it now runs) -> (the rule as it was sent)
 ```
 
-is valid (`tau.valid`, which the pinned bindings expose). The answer is `implied`: `true`, `false`, or `null` with the reason. It is asked for every rule, not only for those that do not read `in_force`, because of the fifth row below.
+is valid (`tau.valid`, which the pinned bindings expose). The answer is `implied`: `true`, `false`, or `null` with the reason. It is asked for every rule, not only for those that do not read `in_force`, because of the fifth row below. Rules listed from before the last RESET, and `not_taken` rules, are asked in a second worker under the same bounds.
 
 **What the engine prints, and what each rule reads.** Measured on the pin, each row a test:
 
@@ -122,6 +132,8 @@ is valid (`tau.valid`, which the pinned bindings expose). The answer is `implied
 So the units are read from the shape the engine prints: `&&` binds tighter than `||`, a group `always (…)` is opened, and `always (A) || always (B)` is one unit whose alternatives are listed. A conjunct that leaves the top level but is kept inside an alternative of a unit added in the same step stays with its owner.
 
 **Of the formula, not of a step.** `implied` is said of the formula the engine prints. Where the spec holds alternatives, a rule that follows from one of them only reads `implied: false`, and `kept_inside` says where the engine keeps it. Neither field claims what the evaluator does at one step with one input.
+
+**When the engine gives no verdict.** The answer passes on the engine's own words. Measured on a node: of the six genesis rules, five read `in_force` and `implied: true`. The sixth is the router as genesis sends it, untyped; it adds no conjunct (`no_change`), and for its question the engine reports "transformed formula has a semantic error", so it reads `implied: null` with those words. The rule's text is never rewritten to get a verdict.
 
 **The one word for a wallet.** `enforced` is derived from the two, the verdict first:
 

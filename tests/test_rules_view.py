@@ -170,8 +170,12 @@ def test_the_same_text_twice_with_one_entry_is_ambiguous(monkeypatch):
 
 def _registry(monkeypatch, clauses, head="tip", requests=()):
     monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": head})
-    monkeypatch.setattr(db, "load_rule_clauses", lambda: clauses)
-    monkeypatch.setattr(db, "load_rule_change_requests", lambda: list(requests))
+    monkeypatch.setattr(db, "account_rule_clauses", lambda address, block=None: (
+        {(c["acceptor_pubkey"], c["target_stream"]): c["clause_body"]
+         for c in clauses if c["acceptor_pubkey"] == address}, "root-of-" + str(block)))
+    monkeypatch.setattr(db, "account_rule_change_requests", lambda address: [
+        {k: v for k, v in r.items() if k != "sender_pubkey"}
+        for r in requests if r.get("sender_pubkey") == address])
 
 
 def test_the_chain_names_the_judge_of_each_level(monkeypatch):
@@ -188,6 +192,7 @@ def test_the_chain_names_the_judge_of_each_level(monkeypatch):
     assert [(c["name"], c["rule"]["body"], c["judged_by"]) for c in reg["chain"]] == [
         ("R0", "policy", "R1"), ("R1", "guard", "R2"), ("R2", "r2", "R2")]
     assert [r["request_id"] for r in reg["rule_change_requests"]] == ["r"]
+    assert reg["root"] == "root-of-tip" and reg["source"] == "committed registry"
 
 
 def test_no_authority_rule_means_nothing_judges(monkeypatch):
@@ -243,6 +248,31 @@ def test_each_commit_records_its_changes_and_the_root_after_it(history):
         assert clauses == want and gap is None, head
         assert root == ClauseRegistry(want).root().hex(), head
     assert db.clause_registry_at("b4", 4)[1] == history.root().hex()
+
+
+def test_at_the_tip_the_accounts_rows_are_read_by_key_with_the_root_of_the_head(history, monkeypatch):
+    """The tip read does not grow with the registry: one account's clauses by
+    the table's key, and the root recorded when the head was committed."""
+    clauses, root = db.account_rule_clauses(A, "b4")
+    assert clauses == {(A, 5): "policy v2", (A, 0xFFFFFFFF): "guard"}
+    assert root == history.root().hex()
+    assert db.account_rule_clauses(B, "b4")[0] == {}            # removed at b4
+    assert db.account_rule_clauses(A, "never committed")[1] is None
+    with db._db_lock:
+        plans = [" ; ".join(r[3] for r in db._db_conn.execute("EXPLAIN QUERY PLAN " + sql, args))
+                 for sql, args in (
+                     ("SELECT target_stream, clause_body FROM rule_clauses_v1 "
+                      "WHERE acceptor_pubkey = ? ORDER BY target_stream", (A,)),
+                     ("SELECT root FROM rule_clause_roots_v1 WHERE block_hash = ?", ("b4",)),
+                     ("SELECT request_id FROM rule_change_requests_v1 "
+                      "WHERE sender_pubkey = ?", (A,)))]
+    assert all("SCAN" not in plan for plan in plans), plans
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
+    reg = rules_view._registry(A, "b4")
+    assert reg["available"] and reg["source"] == "committed registry"
+    assert reg["root"] == history.root().hex() and reg["top"] == 1
+    assert [p["part"] for p in reg["policy_parts"]] == [1]
+    assert reg["rule_change_requests"] == []
 
 
 def test_the_account_view_at_an_earlier_block_is_the_fold_checked_against_the_root(
@@ -410,6 +440,34 @@ def test_a_rebuild_leaves_nothing_to_answer_from(chain):
     db.reset_committed_journal()
     assert db.committed_view_at(chain["h1"])["status"] == "not_committed"
     assert db.committed_view_at(1)["status"] == "not_committed"
+
+
+def test_every_read_of_a_block_is_by_key(chain):
+    """No read the view makes of a block scans a table: the commit record is
+    found by the block's hash, a height by the blocks index, the journal head
+    by its link, the last RESET by kind and sequence."""
+    def plan(sql, *args):
+        with db._db_lock:
+            return " ; ".join(r[3] for r in db._db_conn.execute("EXPLAIN QUERY PLAN " + sql, args))
+    by_hash = plan("SELECT c.tip FROM block_commits_v1 c WHERE c.tip = ? "
+                   "ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1", "h1")
+    by_height = plan("SELECT b.block_hash FROM blocks b JOIN block_commits_v1 c ON c.tip = b.block_hash "
+                     "WHERE b.block_number = ? ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1", 1)
+    head = plan("SELECT seq FROM tau_journal_v1 WHERE link = ?", "L3")
+    reset = plan("SELECT MAX(seq) FROM tau_journal_v1 WHERE kind = 'reset' AND seq <= ?", 5)
+    rows = plan("SELECT seq FROM tau_journal_v1 WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?", 0, 5, 2)
+    for text in (by_hash, by_height, head, reset, rows):
+        assert "SCAN" not in text, text
+    assert "idx_block_commits_tip" in by_hash and "idx_block_commits_tip" in by_height
+    assert "idx_tau_journal_link" in head and "idx_tau_journal_kind_seq" in reset
+
+
+def test_a_block_without_a_record_is_explained_by_key(chain):
+    # another block holds its height with a record: off the canonical chain
+    assert db.committed_view_at(chain["orphan"])["status"] == "not_canonical"
+    db.reset_committed_journal()            # a rebuild begins: no height has a record
+    assert db.committed_view_at(chain["orphan"])["status"] == "not_committed"
+    assert db.committed_view_at(chain["h2"])["status"] == "not_committed"
 
 
 def test_the_revision_list_is_bound_to_the_journal_head(chain):
