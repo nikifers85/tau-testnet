@@ -331,8 +331,9 @@ def _ask_implied(session, spec_text, texts) -> dict:
         else:
             asked += 1
             try:
-                value = ask(implication(spec_text, text),
-                            timeout=min(IMPLIED_TIMEOUT_S, left)).get("value")
+                said = ask(implication(spec_text, text),
+                           timeout=min(IMPLIED_TIMEOUT_S, left)) or {}
+                value = said.get("value")
             except tau_speculation.WorkerLost:
                 stopped = f"no verdict within {min(IMPLIED_TIMEOUT_S, left):g} s"
                 out[key] = {"value": None, "reason": stopped}
@@ -345,9 +346,14 @@ def _ask_implied(session, spec_text, texts) -> dict:
                 continue
             if isinstance(value, bool):
                 out[key] = {"value": value}
-                _remember_verdict(spec_sha, key, out[key])
             else:
-                out[key] = {"value": None, "reason": "the engine gave no verdict"}
+                # The engine read the question and gave no verdict: its own
+                # words say why (a rule sent untyped can leave an implication
+                # the engine cannot type). The same question gets the same reply.
+                why = "; ".join(str(e) for e in ((said.get("report") or {}).get("errors") or [])[:2])
+                out[key] = {"value": None,
+                            "reason": "the engine gave no verdict" + (f": {why[:160]}" if why else "")}
+            _remember_verdict(spec_sha, key, out[key])
     return out
 
 

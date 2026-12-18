@@ -595,8 +595,10 @@ def test_verdicts_are_the_engines_and_a_verdict_is_kept():
     again = _Asked({"r1": False, "r2": True, "r3": True})          # would answer otherwise
     out = rules_view._ask_implied(again, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
     assert out["always (r1)."] == {"value": True} and out["always (r2)."] == {"value": False}
-    assert len(again.calls) == 1 and "r3" in again.calls[0][0]     # only the one with no verdict
+    # the engine's reply to one question does not change: none of the three is asked again
+    assert out["always (r3)."]["value"] is None and again.calls == []
     assert rules_view._ask_implied(again, "always (other)", ["always (r1)."])["always (r1)."] == {"value": False}
+    assert len(again.calls) == 1                                    # another spec is another question
     rules_view.clear_cache()
 
 
@@ -633,6 +635,28 @@ def test_a_question_with_no_verdict_in_time_ends_the_asking(monkeypatch):
     # a worker that cannot be asked, and no specification, are said so
     assert rules_view._ask_implied(object(), "always (s)", ["always (z)."])["always (z)."]["value"] is None
     assert "no specification" in rules_view._ask_implied(worker, "", ["always (z)."])["always (z)."]["reason"]
+    rules_view.clear_cache()
+
+
+def test_a_question_the_engine_cannot_read_carries_the_engines_own_words():
+    class Unread:
+        calls = 0
+
+        def valid(self, formula, *, timeout=None):
+            Unread.calls += 1
+            return {"ok": True, "value": None,
+                    "report": {"errors": ["transformed formula has a semantic error",
+                                          "spec failed to transform to tau tree", "a third"]}}
+    rules_view.clear_cache()
+    out = rules_view._ask_implied(Unread(), "always (a).", ["untyped rule"])
+    said = out["untyped rule"]
+    assert said["value"] is None and said["reason"] == (
+        "the engine gave no verdict: transformed formula has a semantic error; "
+        "spec failed to transform to tau tree")
+    # the same question gets the same reply, so it is not asked twice
+    assert rules_view._ask_implied(Unread(), "always (a).", ["untyped rule"]) == out
+    assert Unread.calls == 1
+    assert rules_view._enforced({"implied": said, "owns": ["x"]}) == "unknown"
     rules_view.clear_cache()
 
 

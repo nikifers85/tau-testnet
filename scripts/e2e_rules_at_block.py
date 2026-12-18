@@ -344,11 +344,15 @@ def scenario_account(node, sg, seen):
           one.get("available") is True and one.get("source") == "folded"
           and [p.get("part") for p in one.get("policy_parts") or []] == [1], one.get("policy_parts"))
     everything = rules(node).get("data") or {}
-    genesis = [(r.get("status"), (r.get("implied") or {}).get("value"), r.get("enforced"))
+    genesis = [(r.get("status"), (r.get("implied") or {}).get("value"), r.get("enforced"),
+                (r.get("implied") or {}).get("reason"))
                for r in everything.get("revisions") or [] if r.get("origin") == "genesis"]
-    check("every genesis rule has the engine's verdict, and those in force are implied",
-          genesis and all(v is not None for _, v, _ in genesis)
-          and all(v is True and e == "yes" for st, v, e in genesis if st == "in_force"), genesis)
+    check("every genesis rule in force is implied by the spec, on the engine's word",
+          genesis and all(v is True and e == "yes" for st, v, e, _ in genesis if st == "in_force")
+          and sum(1 for st, *_ in genesis if st == "in_force") >= 5, genesis)
+    check("a rule the engine gives no verdict on says so in the engine's words, and reads unknown",
+          all(e == "unknown" and str(why or "").startswith("the engine gave no verdict: ")
+              for _, v, e, why in genesis if v is None), genesis)
     EVIDENCE["genesis_rules"] = genesis
     EVIDENCE["units_at_tip"] = len(everything.get("units") or [])
     # Two answers as a wallet gets them, kept with the evidence.
