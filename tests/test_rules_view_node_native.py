@@ -78,6 +78,13 @@ def test_a_block_of_another_builder_with_rejected_rule_transactions(chain):
     assert [r["rule_text"] for r in bob["revisions"]] == [U2]
     assert [x["tx_hash"] for x in bob["not_taken"]] == [ids[0]]
     assert [x["tx_hash"] for x in alice["not_taken"]] == [ids[1]]
+    # The engine's verdict on each rule against the spec it now runs: U2 as
+    # sent; U1 in part (its o27 = 9 stands, its o26 = 7 does not); and neither
+    # rule that left no journal entry.
+    assert (rules[U2]["implied"], rules[U2]["enforced"]) == ({"value": True}, "yes")
+    assert (rules[U1]["implied"], rules[U1]["enforced"]) == ({"value": False}, "in_part")
+    assert [(x["implied"], x["enforced"]) for x in tip["not_taken"]] == [
+        ({"value": False}, "no"), ({"value": False}, "no")]
 
 
 def test_the_block_before_it_still_answers_and_both_replays_agree(chain):

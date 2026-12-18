@@ -550,3 +550,94 @@ def test_getrules_refuses_what_it_cannot_read(line):
 def test_getrules_maps_each_refusal_to_a_code(monkeypatch, status, code):
     monkeypatch.setattr(rules_view, "rules_at", lambda *a, **k: {"status": status})
     assert json.loads(getrules.execute("getrules", None))["error"]["code"] == code
+
+
+# --- the engine's verdict per rule: bounds, and what a wallet can say ---------
+
+
+class _Asked:
+    """A worker that answers `valid` from a table, or is lost on a given text."""
+
+    def __init__(self, answers, lost_on=None):
+        self.answers, self.lost_on, self.calls = answers, lost_on, []
+
+    def valid(self, formula, *, timeout=None):
+        import tau_speculation
+        self.calls.append((formula, timeout))
+        if self.lost_on and self.lost_on in formula:
+            raise tau_speculation.WorkerLost("timed out")
+        return {"ok": True, "value": next(v for k, v in self.answers.items() if k in formula)}
+
+
+def test_the_question_is_the_spec_implying_the_rule_as_sent():
+    assert rules_view.implication("always (a) && always (b)", "always ( c ).") == \
+        "(always (a) && always (b)) -> (always ( c ))"
+
+
+def test_verdicts_are_the_engines_and_only_verdicts_are_cached():
+    rules_view.clear_cache()
+    worker = _Asked({"r1": True, "r2": False, "r3": None})
+    out = rules_view._ask_implied(worker, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
+    assert [out[rules_view._norm(t)].get("value") for t in ("always (r1).", "always (r2).", "always (r3).")] \
+        == [True, False, None]
+    assert out["always (r3)."]["reason"] == "the engine gave no verdict"
+    assert all(timeout == rules_view.IMPLIED_TIMEOUT_S for _, timeout in worker.calls)
+    again = _Asked({"r1": False, "r2": True, "r3": True})          # would answer otherwise
+    out = rules_view._ask_implied(again, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
+    assert out["always (r1)."] == {"value": True} and out["always (r2)."] == {"value": False}
+    assert len(again.calls) == 1 and "r3" in again.calls[0][0]     # only the one with no verdict
+    assert rules_view._ask_implied(again, "always (other)", ["always (r1)."])["always (r1)."] == {"value": False}
+    rules_view.clear_cache()
+
+
+def test_a_question_with_no_verdict_in_time_ends_the_asking(monkeypatch):
+    rules_view.clear_cache()
+    worker = _Asked({"r1": True, "r2": True, "r3": True}, lost_on="r2")
+    out = rules_view._ask_implied(worker, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
+    assert out["always (r1)."] == {"value": True}
+    assert out["always (r2)."]["value"] is None and "no verdict within" in out["always (r2)."]["reason"]
+    assert out["always (r3)."] == out["always (r2)."] and len(worker.calls) == 2
+    # and an answer asks a bounded number of questions
+    monkeypatch.setattr(rules_view, "IMPLIED_MAX_QUESTIONS", 2)
+    worker = _Asked({"q": True})
+    out = rules_view._ask_implied(worker, "always (s)", [f"always (q{n})." for n in range(4)])
+    assert [out[f"always (q{n})."]["value"] for n in range(4)] == [True, True, None, None]
+    assert "at most 2 questions" in out["always (q3)."]["reason"] and len(worker.calls) == 2
+    # a worker that cannot be asked, and no specification, are said so
+    assert rules_view._ask_implied(object(), "always (s)", ["always (z)."])["always (z)."]["value"] is None
+    assert "no specification" in rules_view._ask_implied(worker, "", ["always (z)."])["always (z)."]["reason"]
+    rules_view.clear_cache()
+
+
+def test_what_a_wallet_can_say_of_a_rule():
+    said = rules_view._enforced
+    assert said({"implied": {"value": True}, "owns": []}) == "yes"
+    assert said({"implied": {"value": False}, "owns": ["c"]}) == "in_part"
+    assert said({"implied": {"value": False}, "kept_inside": [{"conjunct": "c"}]}) == "in_part"
+    assert said({"implied": {"value": False}, "owns": [], "kept_inside": []}) == "no"
+    assert said({"implied": {"value": None, "reason": "x"}, "owns": ["c"]}) == "unknown"
+    assert said({}) == "unknown"
+
+
+def test_the_policy_parts_of_an_account_and_who_judges_a_change():
+    import tau_defs
+    if not hasattr(tau_defs, "policy_part_index"):
+        pytest.skip("this main has no policy parts")
+    me, other = "aa" * 48, "bb" * 48
+    clauses = {
+        (me, tau_defs.USER_POLICY_STREAM_INDEX): "p1",
+        (me, tau_defs.policy_part_index(3)): "p3",
+        (other, tau_defs.policy_part_index(2)): "theirs",
+    }
+    plain = rules_view._chain_of(me, clauses)
+    assert [(p["part"], p["body"], p["judged_by"]) for p in plain["policy_parts"]] == [
+        (1, "p1", None), (3, "p3", None)]
+    assert plain["top"] == 0 and plain["other_clauses"] == []
+    assert plain["chain"][0]["rule"]["body"] == "p1"               # part 1 is R0
+    assert plain["transfer_passes_when"] == "every policy part allows it"
+    guarded = rules_view._chain_of(me, {**clauses, (me, tau_defs.RULE_CHANGE_GUARD_INDEX): "g"})
+    assert guarded["top"] == 1
+    assert [(p["part"], p["judged_by"], p["judge_reads_part_on"]) for p in guarded["policy_parts"]] == [
+        (1, "R1", "i2"), (3, "R1", "i2")]
+    assert [p["part"] for p in rules_view._chain_of(other, clauses)["policy_parts"]] == [2]
+

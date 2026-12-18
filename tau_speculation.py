@@ -220,6 +220,14 @@ class SpeculationSession:
             raise SpeculationError(f"spec read failed: {resp.get('error', '')[:200]}")
         return resp
 
+    def valid(self, formula: str, *, timeout=_SESSION_DEFAULT) -> dict:
+        """The engine's verdict on `formula` holding on every trace: `value` is
+        True, False, or None when the engine gives no verdict. Read-only."""
+        resp = self._request({"op": "valid", "formula": formula}, timeout=timeout)
+        if not resp.get("ok"):
+            raise SpeculationError(f"valid query failed: {resp.get('error', '')[:200]}")
+        return resp
+
     def fork(self, *, timeout=_SESSION_DEFAULT) -> "ForkedSpeculationSession":
         """A copy of this worker at its current state, as a session of its own.
 

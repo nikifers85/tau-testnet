@@ -37,7 +37,14 @@ _CACHE_MAX = 16
 # A full replay costs about 14 ms an entry on the pinned engine: the bound keeps
 # it near 15 s. Past it the view answers VIEW_UNAVAILABLE rather than run on.
 FULL_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_FULL_MAX", "1000"))
+# The engine is asked whether the running spec implies each rule. An answer asks
+# at most this many questions, and each may take at most this long: the engine
+# cannot be stopped, so a question without a verdict in time costs the worker.
+IMPLIED_MAX_QUESTIONS = int(os.environ.get("TAU_RULES_VIEW_IMPLIED_MAX", "32"))
+IMPLIED_TIMEOUT_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_TIMEOUT", "5"))
+_IMPLIED_CACHE_MAX = 512
 _cache: "OrderedDict[str, dict]" = OrderedDict()
+_implied_cache: "OrderedDict[tuple, dict]" = OrderedDict()   # (spec sha, rule sha) -> verdict
 _cache_lock = threading.Lock()
 _replay_lock = threading.Lock()   # one replay worker at a time
 
@@ -45,6 +52,7 @@ _replay_lock = threading.Lock()   # one replay worker at a time
 def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
+        _implied_cache.clear()
         _held_tip.clear()
 
 
@@ -168,6 +176,122 @@ def canonical_plan(commit, entries=()):
         plain=frozenset(stored.interned) | frozenset(stored.plain))
 
 
+def _body(text) -> str:
+    t = str(text or "").strip()
+    return t[:-1].strip() if t.endswith(".") else t
+
+
+def implication(spec_text, rule_text) -> str:
+    """`(spec) -> (rule)`. Its validity on the engine says that the running
+    specification, read as a formula, implies the rule as it was sent."""
+    return f"({_body(spec_text)}) -> ({_body(rule_text)})"
+
+
+def _ask_implied(session, spec_text, texts) -> dict:
+    """Ask the engine, in `session`'s own process, whether the spec implies each
+    text. Returns norm(text) -> {"value": True | False | None[, "reason"]}.
+
+    The verdict is the engine's (`valid`), never a comparison of texts. It is
+    bounded: at most IMPLIED_MAX_QUESTIONS questions, IMPLIED_TIMEOUT_S each; a
+    question with no verdict in time ends the asking, because the engine cannot
+    be stopped and the worker goes with it. Only verdicts are cached."""
+    import tau_speculation
+    out, asked, stopped = {}, 0, None
+    spec_sha = _sha(spec_text)
+    ask = getattr(session, "valid", None)
+    for text in texts:
+        key = _norm(text)
+        if not key or key in out:
+            continue
+        with _cache_lock:
+            hit = _implied_cache.get((spec_sha, _sha(key)))
+        if hit is not None:
+            out[key] = dict(hit)
+        elif not _body(spec_text):
+            out[key] = {"value": None, "reason": "no specification to ask about"}
+        elif ask is None:
+            out[key] = {"value": None, "reason": "this worker does not answer validity"}
+        elif stopped:
+            out[key] = {"value": None, "reason": stopped}
+        elif asked >= IMPLIED_MAX_QUESTIONS:
+            out[key] = {"value": None, "reason": f"not asked: an answer asks at most "
+                                                 f"{IMPLIED_MAX_QUESTIONS} questions"}
+        else:
+            asked += 1
+            try:
+                value = ask(implication(spec_text, text), timeout=IMPLIED_TIMEOUT_S).get("value")
+            except tau_speculation.WorkerLost:
+                stopped = f"no verdict within {IMPLIED_TIMEOUT_S:g} s"
+                out[key] = {"value": None, "reason": stopped}
+                continue
+            except Exception as exc:
+                out[key] = {"value": None,
+                            "reason": f"the engine gave no verdict: {str(exc)[:120]}"}
+                continue
+            if isinstance(value, bool):
+                out[key] = {"value": value}
+                with _cache_lock:
+                    _implied_cache[(spec_sha, _sha(key))] = {"value": value}
+                    while len(_implied_cache) > _IMPLIED_CACHE_MAX:
+                        _implied_cache.popitem(last=False)
+            else:
+                out[key] = {"value": None, "reason": "the engine gave no verdict"}
+    return out
+
+
+def _implied_extra(spec_text, texts, *, baseline=None, cwd=None, env=None) -> dict:
+    """Verdicts for rules the replay did not hold (a rule transaction in a block
+    that left no journal entry). From the cache; a worker of its own is started
+    only when a question has no verdict yet, and disposed after."""
+    import tau_authority
+    import tau_session
+    import tau_speculation
+    spec_sha = _sha(spec_text)
+    out, todo = {}, []
+    for text in texts:
+        key = _norm(text)
+        with _cache_lock:
+            hit = _implied_cache.get((spec_sha, _sha(key)))
+        if hit is not None:
+            out[key] = dict(hit)
+        elif key and key not in todo:
+            todo.append(key)
+    if not todo:
+        return out
+    session = None
+    try:
+        with _replay_lock:
+            session = tau_session.WorkerSession.spawn(
+                baseline or tau_authority.program_baseline(), cwd=cwd, env=env)
+            out.update(_ask_implied(session, spec_text, todo))
+    except tau_speculation.WorkerLost as exc:
+        for key in todo:
+            out.setdefault(key, {"value": None,
+                                 "reason": f"the view's worker was lost: {str(exc)[:80]}"})
+    except Exception as exc:
+        for key in todo:
+            out.setdefault(key, {"value": None,
+                                 "reason": f"no worker for the question: {str(exc)[:80]}"})
+    finally:
+        if session is not None:
+            session.dispose()
+    return out
+
+
+def _enforced(rule) -> str:
+    """What a wallet can say of one rule. The engine's verdict comes first:
+    `yes` when the running spec implies the rule as sent. Otherwise `in_part`
+    when the rule still owns a conjunct or the engine keeps one of its conjuncts
+    inside an alternative, `no` when nothing of it is left, and `unknown` when
+    the engine gave no verdict."""
+    value = (rule.get("implied") or {}).get("value")
+    if value is True:
+        return "yes"
+    if value is None:
+        return "unknown"
+    return "in_part" if rule.get("owns") or rule.get("kept_inside") else "no"
+
+
 def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> dict:
     """Replay the slice in a fresh worker, verifying every entry replayed, and
     read the engine's spec after each rule so every conjunct of the final spec
@@ -278,6 +402,12 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
             seq, fingerprint = expected[index]
             tau_journal.compare(fingerprint, observed, seq=seq, outcome=outcome)
         spec = session.current_spec()
+        # Every rule of the slice, and every unit a RESET re-applied: does the
+        # spec the engine now runs imply it? Asked here, in the same worker.
+        implied = _ask_implied(session, spec.get("text") or "", [
+            text for e in entries for text in (
+                [u[0] for u in e.units] if e.kind == tau_journal.RESET else
+                [e.rule_text] if e.kind == tau_journal.REVISION else [])])
     finally:
         if session is not None:
             session.dispose()
@@ -313,6 +443,7 @@ def _replay(rows, commit, *, baseline, cwd=None, env=None, rules_only=False) -> 
         "lost": {k: sorted(v) for k, v in lost.items()},
         "owner": {c: owner.get(c) for c in final},
         "slice_start": entries[0].seq,
+        "implied": implied,
     }
 
 
@@ -426,26 +557,41 @@ def _attribute(revisions, genesis_hash) -> list:
 
 
 def _chain_of(address, clauses) -> dict:
-    """R0 (the o5 policy) to R(top) for one account, with the judge of each."""
+    """R0 (the o5 policy) to R(top) for one account, with the judge of each, and
+    the account's policy parts: a transfer passes only if every part allows it.
+    Part 1 is R0; parts 2..N are clauses of their own in the same registry."""
     import tau_defs
-    levels, other = {}, []
+    part_of = getattr(tau_defs, "policy_part", None)
+    levels, parts, other = {}, {}, []
     for (acceptor, stream), body in sorted(clauses.items()):
         if acceptor != address:
             continue
         item = {"stream": int(stream), "body": body or "", "sha256": _sha(body or "")}
+        part = part_of(int(stream)) if part_of else (
+            1 if int(stream) == tau_defs.USER_POLICY_STREAM_INDEX else None)
         if int(stream) == tau_defs.USER_POLICY_STREAM_INDEX:
             levels[0] = item
         elif tau_defs.authority_level(int(stream)) is not None:
             levels[tau_defs.authority_level(int(stream))] = item
-        else:
+        elif part is None:
             other.append(item)
+        if part is not None:
+            parts[part] = item
     top = max([lv for lv in levels if lv > 0], default=0)
     chain = []
     for level in range(0, top + 1):
         judge = min(level + 1, top) if top else None
         chain.append({"level": level, "name": f"R{level}", "rule": levels.get(level),
                       "judged_by": f"R{judge}" if judge else None})
-    return {"top": top, "chain": chain, "other_clauses": other}
+    # A change to any part is a change to the policy (kinds 1 to 3): R1 judges
+    # it when the account has an authority rule, reading the part on i2.
+    policy_parts = [{"part": part, **parts[part],
+                     "judged_by": "R1" if top else None,
+                     "judge_reads_part_on": "i2" if top else None}
+                    for part in sorted(parts)]
+    return {"top": top, "chain": chain, "policy_parts": policy_parts,
+            "transfer_passes_when": "every policy part allows it",
+            "other_clauses": other}
 
 
 def _registry(address, block_hash, height=None) -> dict:
@@ -625,6 +771,17 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
             {"journal_seq": s, "tx_hash": (by_seq.get(s) or {}).get("tx_hash"),
              "block_hash": (by_seq.get(s) or {}).get("block_hash")}
             for s in replayed["lost"].get(seq, [])]
+    # The engine's verdict per rule: does the running spec imply what it asked?
+    spec_text = replayed["running_spec"].get("text") or ""
+    implied = dict(replayed.get("implied") or {})
+    listed = [r for r in list(revisions) + list(not_taken) if r.get("rule_text")]
+    missing = [r["rule_text"] for r in listed if _norm(r["rule_text"]) not in implied]
+    if missing:
+        implied.update(_implied_extra(spec_text, missing, baseline=baseline, cwd=cwd, env=env))
+    for r in listed:
+        r["implied"] = dict(implied.get(_norm(r["rule_text"]))
+                            or {"value": None, "reason": "not asked"})
+        r["enforced"] = _enforced(r)
     result = {
         "status": "ok",
         "block_hash": view["block_hash"],
@@ -638,6 +795,9 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
             "checks": "hash links to the block's journal head; the semantic result "
                       "fingerprint of every replayed entry; spec_revision against "
                       "the block's commit record",
+            "implied": "the engine's own verdict on `(running spec) -> (rule)` being "
+                       "valid, asked in the worker that replayed; never a comparison "
+                       "of texts",
         },
         "cached": cached,
         "running_spec": dict(replayed["running_spec"]),
@@ -652,10 +812,18 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         result["revisions"] = revisions
         result["not_taken"] = not_taken
     result["limits"] = [
-        "ownership is read from the engine's text: when the engine takes a rule it "
-        "can drop conjuncts the new one implies (after o31 > 3 and o31 < 10, o31 = 5 "
-        "leaves only o31 = 5). Those rules read `displaced` although what they asked "
-        "still holds; the text alone does not tell that from being overridden",
+        "`status`, `owns` and `displaced_by` are read from the engine's text and say "
+        "what became of the conjuncts a rule added; `implied` is the engine's verdict "
+        "on whether the spec it runs implies the rule as sent. They differ: after "
+        "o31 > 3 and o31 < 10, o31 = 5 leaves only o31 = 5, so the first two read "
+        "`displaced` and `implied: true`",
+        "`implied` is said of the formula the engine prints, not of what the "
+        "evaluator does at one step: where the spec holds alternatives, a rule that "
+        "follows from one of them only reads `implied: false`, with `kept_inside` "
+        "naming where the engine keeps it",
+        "`implied: null` carries its reason: no verdict from the engine, none within "
+        f"{IMPLIED_TIMEOUT_S:g} s, or the answer's bound of {IMPLIED_MAX_QUESTIONS} "
+        "questions",
         "`refused` is the engine's recorded verdict on a rule it was asked to take; "
         "`not_taken` is a rule transaction in a canonical block with no journal entry "
         "(rejected before the engine was asked); the reason is in gettxstatus, node-locally",

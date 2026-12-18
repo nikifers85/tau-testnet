@@ -203,6 +203,51 @@ def test_two_rules_that_read_an_input_and_meet_on_one_output():
     assert len(out["introduced"][first]) == 2
 
 
+def _said(out, *texts):
+    return [out["implied"][rules_view._norm(t)]["value"] for t in texts]
+
+
+def test_the_engine_says_which_displaced_rule_still_holds(one_output):
+    """After o31 = 5 the two earlier rules read `displaced`, and the engine says
+    the spec still implies both. After o31 = 20 it implies o31 > 3 only."""
+    at_c, at_d = one_output["upto"]("c"), one_output["upto"]("d")
+    assert _said(at_c, A_GT, B_LT, C_EQ) == [True, True, True]
+    assert _said(at_d, A_GT, B_LT, C_EQ, D_EQ) == [True, False, False, True]
+    assert _said(at_d, REFUSED) == [False]          # a rule the engine refused is not implied
+
+
+SHARED_A = "always ( o34[t]:bv[24] > { 3 }:bv[24] )."
+SHARED_B = "always ( o34[t]:bv[24] > { 3 }:bv[24] && o35[t]:bv[24] = { 9 }:bv[24] )."
+SHARED_C = "always ( o34[t]:bv[24] = { 2 }:bv[24] )."
+
+
+def test_a_rule_that_keeps_its_own_conjunct_but_lost_one_it_shared_is_not_implied():
+    """B asks o34 > 3 and o35 = 9; o34 > 3 was already there, so B adds o35 = 9
+    alone. C then removes o34 > 3. B still owns everything it added, and the
+    engine says the spec no longer implies B: the text alone would not tell."""
+    out, (a, b, c), status = _record_and_replay([SHARED_A, SHARED_B, SHARED_C])
+    assert status == ["displaced", "in_force", "in_force"]
+    assert out["introduced"][b] == ["o35[t]:bv[24] = { 9 }:bv[24]"]
+    assert _said(out, SHARED_A, SHARED_B, SHARED_C) == [False, False, True]
+    owns = {"owns": [x for x, o in out["owner"].items() if o == b]}
+    assert rules_view._enforced({"implied": {"value": False}, **owns}) == "in_part"
+
+
+def test_a_rule_kept_inside_an_alternative_is_not_implied_as_a_formula():
+    """`implied` is said of the formula the engine prints. o26 = 7 follows from
+    the first alternative only, so it is not implied, and `kept_inside` says
+    where the engine keeps it; the guard rule follows from both."""
+    out, (first, guard, other), _ = _record_and_replay([ONLY_7, GUARD_3, OTHER])
+    assert _said(out, ONLY_7, GUARD_3, OTHER) == [False, True, True]
+    kept = {"kept_inside": rules_view._kept_inside(first, out["shares"])}
+    assert rules_view._enforced({"implied": {"value": False}, **kept}) == "in_part"
+
+
+def test_a_rule_sent_again_is_implied_both_times():
+    out, _, status = _record_and_replay([ONLY_7, ONLY_7])
+    assert status == ["in_force", "no_change"] and _said(out, ONLY_7) == [True]
+
+
 def _replay(recorded, rows=None, commit=None, **kw):
     return rules_view._replay(rows or recorded["rows"], commit or recorded["commit"],
                               baseline=recorded["baseline"], **kw)

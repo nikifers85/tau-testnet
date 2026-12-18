@@ -140,6 +140,26 @@ def _unwrap(res):
     return (res.value if res else None), res.report
 
 
+def _valid(session, formula) -> dict:
+    """The engine's verdict on `formula` holding on every trace: True, False,
+    or None with the engine's own reason when it gives no verdict."""
+    import time
+    if not isinstance(formula, str) or not formula.strip():
+        return {"ok": False, "phase": "valid", "error": "no formula"}
+    started = time.monotonic()
+    try:
+        res = session.tau.valid(formula)
+        verdict = getattr(res, "value", None)
+        report = getattr(res, "report", None)
+    except Exception as exc:
+        return {"ok": False, "phase": "valid", "error": f"{type(exc).__name__}: {exc}"[:300]}
+    body = {"ok": True, "value": verdict if isinstance(verdict, bool) else None,
+            "seconds": round(time.monotonic() - started, 6), **session.observe()}
+    if body["value"] is None and report is not None:
+        body["report"] = _report_summary(report)
+    return body
+
+
 def _report_summary(*reports) -> dict:
     reports = [r for r in reports if r is not None]
     return {
@@ -416,6 +436,10 @@ def _serve(session, reader, write, *, children=None, channels=()) -> int:
                 else:
                     body = {"ok": True, "text": str(session.itp.current_spec()),
                             **session.observe()}
+            elif op == "valid":
+                # Does every trace satisfy this formula? The engine's own
+                # verdict (bounty 02, #42). The interpreter is not touched.
+                body = _valid(session, req.get("formula"))
             elif op == "fork":
                 if children is None:
                     body = {"ok": False, "phase": "fork", "error": "a fork child does not fork"}
