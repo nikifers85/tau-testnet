@@ -90,6 +90,15 @@ class Rules(h.Signer):
                    "fee_limit": "100000", "operations": {"0": text}}
         return self.submit(node, self.sign(name, payload))
 
+    def policy_part(self, node, name, text, part):
+        """Set one policy part through a rule-change request that names it."""
+        seq, tip = self._envelope(node, name)
+        payload = {"tx_type": "rule_change_request", "sender_pubkey": self.pk(name),
+                   "sequence_number": seq, "expiration_time": int(time.time()) + 3600,
+                   "expire_at_height": tip + 1000, "fee_limit": "100000",
+                   "kind": 1, "part": part, "approvers": {}, "rule_text": text}
+        return self.submit(node, self.sign(name, payload))
+
 
 def rules(node, ref=None, *extra):
     t0 = time.time()
@@ -143,6 +152,13 @@ def scenario_blocks(node, sg):
           st.get(U1, (None,))[0] == "partially_displaced" and st[U1][1] == [O27_9], st.get(U1))
     check("per rule: U2 in force, owns o26 = 3",
           st.get(U2, (None,))[0] == "in_force" and st[U2][1] == [O26_3], st.get(U2))
+    said = {r["rule_text"]: ((r.get("implied") or {}).get("value"), r.get("enforced")) for r in revs}
+    check("the engine's verdict at the tip: it implies U2 as sent, and U1 only in part",
+          said.get(U2) == (True, "yes") and said.get(U1) == (False, "in_part"), said)
+    said1 = {r["rule_text"]: ((r.get("implied") or {}).get("value"), r.get("enforced")) for r in
+             (rules(node, b1["block_hash"]).get("data") or {}).get("revisions") or []}
+    check("the engine's verdict at h1: it implies U1 as sent", said1.get(U1) == (True, "yes"),
+          said1.get(U1))
     at1_revs = {r["rule_text"]: r.get("status") for r in
                 (rules(node, b1["block_hash"]).get("data") or {}).get("revisions") or []}
     check("per rule at h1: U1 fully in force", at1_revs.get(U1) == "in_force", at1_revs.get(U1))
@@ -170,6 +186,9 @@ def scenario_blocks(node, sg):
     return {"b0": h0, "b1": b1, "b2": b2, "tip": tip, "at1": at1}
 
 
+PART_TWO = ("always ( (i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? "
+            "( o5[t]:bv[24] = { #x000000 }:bv[24] ) : "
+            "( o5[t]:bv[24] = { #x000001 }:bv[24] ) ).")
 SPEND_LIMIT = ("always ( (i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? "
                "( o5[t]:bv[24] = { #x000000 }:bv[24] ) : "
                "( o5[t]:bv[24] = { #x000001 }:bv[24] ) ).")
@@ -231,8 +250,25 @@ def scenario_account(node, sg, seen):
           old.get("available") is True and old.get("source") == "folded"
           and old["chain"][0].get("rule") is None, old)
     seen["policy_block"] = node.head()
-    seen["b2"], seen["tip"] = node.head(), after
     SEEN_REG["pad1"], SEEN_REG["r0"] = pad1, (r0.get("rule") or {}).get("sha256")
+    # A second policy part (main e01457b), set through a request that names it.
+    res = sg.policy_part(node, "pad1", PART_TWO, 2)
+    check("pad1 policy part 2: admitted", ok(res), json.dumps(res)[:400])
+    check("pad1 policy part 2: mined", produce(node, node.height() + 1))
+    reg = (rules(node, None, pad1).get("data") or {}).get("registry") or {}
+    mains = {p.get("part"): p.get("clause_sha256") for p in
+             (node.rpc(f"getapprovalslots {pad1}").get("data") or {}).get("parts") or []}
+    check("getrules <pad1>: policy parts 1 and 2 with their bodies, the same clauses main's "
+          "own getapprovalslots names; a transfer passes when every part allows it",
+          [p.get("part") for p in reg.get("policy_parts") or []] == [1, 2]
+          and {p["part"]: p["sha256"] for p in reg["policy_parts"]} == mains
+          and reg.get("transfer_passes_when") == "every policy part allows it",
+          (reg.get("policy_parts"), mains))
+    one = (rules(node, seen["policy_block"]["block_hash"], pad1).get("data") or {}).get("registry") or {}
+    check("at the block before part 2: one part, folded and checked against that block's root",
+          one.get("available") is True and one.get("source") == "folded"
+          and [p.get("part") for p in one.get("policy_parts") or []] == [1], one.get("policy_parts"))
+    seen["b2"], seen["tip"] = node.head(), rules(node)
 
 
 SEEN_REG = {}
