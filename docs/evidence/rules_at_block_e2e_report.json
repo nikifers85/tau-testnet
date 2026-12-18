@@ -2,17 +2,17 @@
   "failed": [],
   "evidence": {
     "timings": {
-      "tip_first": 0.528,
-      "h1_first": 0.002,
-      "h1_cached": 0.002,
-      "replay_seconds_h1": 0.646,
+      "tip_first": 0.978,
+      "h1_first": 0.001,
+      "h1_cached": 0.001,
+      "replay_seconds_h1": 0.853,
       "replayed_entries_h1": 7,
-      "replay_seconds_tip": 0.524,
+      "replay_seconds_tip": 0.974,
       "replayed_entries_tip": 8
     },
     "pad1_registry": {
       "available": true,
-      "as_of_block": "a13e72749ada232744c5c706d0e0dc0f3f7b680337c1cc2f6aa1714650383a19",
+      "as_of_block": "a4cb94c649603b7d8dd3329b18944a02c87ed8776101f5ce37f2b835713df855",
       "source": "committed registry",
       "root": "cc22748257f8dae624af596d53077afcb702fa9f8a5afd528dc3725e74d6978f",
       "top": 0,
@@ -28,6 +28,17 @@
           "judged_by": null
         }
       ],
+      "policy_parts": [
+        {
+          "part": 1,
+          "stream": 5,
+          "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
+          "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17",
+          "judged_by": null,
+          "judge_reads_part_on": null
+        }
+      ],
+      "transfer_passes_when": "every policy part allows it",
       "other_clauses": [],
       "rule_change_requests": [],
       "note": "failure_reason of a request is node-local"
@@ -59,9 +70,9 @@
       "{ 3 }"
     ],
     "activation_timing": {
-      "first": 0.557,
+      "first": 1.495,
       "replayed_entries": 1,
-      "journal_sequence": 25
+      "journal_sequence": 26
     }
   }
 }

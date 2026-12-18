@@ -256,12 +256,12 @@ def scenario_account(node, sg, seen):
     check("pad1 policy part 2: admitted", ok(res), json.dumps(res)[:400])
     check("pad1 policy part 2: mined", produce(node, node.height() + 1))
     reg = (rules(node, None, pad1).get("data") or {}).get("registry") or {}
-    mains = {p.get("part"): p.get("clause_sha256") for p in
-             (node.rpc(f"getapprovalslots {pad1}").get("data") or {}).get("parts") or []}
-    check("getrules <pad1>: policy parts 1 and 2 with their bodies, the same clauses main's "
-          "own getapprovalslots names; a transfer passes when every part allows it",
+    mains = {p.get("part"): p.get("body") for p in
+             (node.rpc(f"getruleoffers {pad1} all").get("data") or {}).get("policy_parts") or []}
+    check("getrules <pad1>: policy parts 1 and 2, the same bodies main's own getruleoffers "
+          "lists at the tip; a transfer passes when every part allows it",
           [p.get("part") for p in reg.get("policy_parts") or []] == [1, 2]
-          and {p["part"]: p["sha256"] for p in reg["policy_parts"]} == mains
+          and {p["part"]: p["body"] for p in reg["policy_parts"]} == mains
           and reg.get("transfer_passes_when") == "every policy part allows it",
           (reg.get("policy_parts"), mains))
     one = (rules(node, seen["policy_block"]["block_hash"], pad1).get("data") or {}).get("registry") or {}
