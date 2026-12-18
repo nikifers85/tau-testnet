@@ -574,7 +574,7 @@ def test_the_question_is_the_spec_implying_the_rule_as_sent():
         "(always (a) && always (b)) -> (always ( c ))"
 
 
-def test_verdicts_are_the_engines_and_only_verdicts_are_cached():
+def test_verdicts_are_the_engines_and_a_verdict_is_kept():
     rules_view.clear_cache()
     worker = _Asked({"r1": True, "r2": False, "r3": None})
     out = rules_view._ask_implied(worker, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
@@ -596,7 +596,24 @@ def test_a_question_with_no_verdict_in_time_ends_the_asking(monkeypatch):
     out = rules_view._ask_implied(worker, "always (s)", ["always (r1).", "always (r2).", "always (r3)."])
     assert out["always (r1)."] == {"value": True}
     assert out["always (r2)."]["value"] is None and "no verdict within" in out["always (r2)."]["reason"]
-    assert out["always (r3)."] == out["always (r2)."] and len(worker.calls) == 2
+    assert "worker was lost" in out["always (r3)."]["reason"] and len(worker.calls) == 2
+    # the question that cost the worker is not asked again for a while; the one
+    # that was never asked is
+    again = _Asked({"r1": True, "r2": True, "r3": True})
+    out = rules_view._ask_implied(again, "always (s)", ["always (r2).", "always (r3)."])
+    assert out["always (r2)."]["value"] is None and out["always (r3)."] == {"value": True}
+    assert [("r3" in f) for f, _ in again.calls] == [True]
+    monkeypatch.setattr(rules_view, "IMPLIED_RETRY_S", -1)         # ... and then it is
+    rules_view.clear_cache()
+    lost = _Asked({"r2": True}, lost_on="r2")
+    rules_view._ask_implied(lost, "always (s)", ["always (r2)."])
+    assert rules_view._ask_implied(again, "always (s)", ["always (r2)."])["always (r2)."] == {"value": True}
+    rules_view.clear_cache()
+    # all the questions of one pass share a time budget
+    monkeypatch.setattr(rules_view, "IMPLIED_BUDGET_S", 0)
+    spent = rules_view._ask_implied(_Asked({"q": True}), "always (s)", ["always (q9)."])
+    assert spent["always (q9)."]["value"] is None and "were spent" in spent["always (q9)."]["reason"]
+    monkeypatch.setattr(rules_view, "IMPLIED_BUDGET_S", 10)
     # and an answer asks a bounded number of questions
     monkeypatch.setattr(rules_view, "IMPLIED_MAX_QUESTIONS", 2)
     worker = _Asked({"q": True})

@@ -42,6 +42,12 @@ FULL_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_FULL_MAX", "1000"))
 # cannot be stopped, so a question without a verdict in time costs the worker.
 IMPLIED_MAX_QUESTIONS = int(os.environ.get("TAU_RULES_VIEW_IMPLIED_MAX", "32"))
 IMPLIED_TIMEOUT_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_TIMEOUT", "5"))
+# All the questions of one pass together may take this long; the rest are not
+# asked in that answer and are asked by a later one.
+IMPLIED_BUDGET_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_BUDGET", "10"))
+# A question that got no verdict in time is not asked again on this node for
+# this long: the same spec and rule would cost the same worker again.
+IMPLIED_RETRY_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_RETRY", "600"))
 _IMPLIED_CACHE_MAX = 512
 _cache: "OrderedDict[str, dict]" = OrderedDict()
 _implied_cache: "OrderedDict[tuple, dict]" = OrderedDict()   # (spec sha, rule sha) -> verdict
@@ -187,26 +193,46 @@ def implication(spec_text, rule_text) -> str:
     return f"({_body(spec_text)}) -> ({_body(rule_text)})"
 
 
+def _cached_verdict(spec_sha, key):
+    with _cache_lock:
+        hit = _implied_cache.get((spec_sha, _sha(key)))
+        if hit is not None and hit.get("until") is not None and time.monotonic() > hit["until"]:
+            _implied_cache.pop((spec_sha, _sha(key)), None)
+            hit = None
+    return None if hit is None else {k: v for k, v in hit.items() if k != "until"}
+
+
+def _remember_verdict(spec_sha, key, verdict, *, seconds=None) -> None:
+    with _cache_lock:
+        _implied_cache[(spec_sha, _sha(key))] = dict(
+            verdict, **({"until": time.monotonic() + seconds} if seconds else {}))
+        while len(_implied_cache) > _IMPLIED_CACHE_MAX:
+            _implied_cache.popitem(last=False)
+
+
 def _ask_implied(session, spec_text, texts) -> dict:
     """Ask the engine, in `session`'s own process, whether the spec implies each
     text. Returns norm(text) -> {"value": True | False | None[, "reason"]}.
 
-    The verdict is the engine's (`valid`), never a comparison of texts. It is
-    bounded: at most IMPLIED_MAX_QUESTIONS questions, IMPLIED_TIMEOUT_S each; a
-    question with no verdict in time ends the asking, because the engine cannot
-    be stopped and the worker goes with it. Only verdicts are cached."""
+    The verdict is the engine's (`valid`), never a comparison of texts. The work
+    is bounded three ways: at most IMPLIED_MAX_QUESTIONS questions,
+    IMPLIED_TIMEOUT_S each, IMPLIED_BUDGET_S together. A question with no
+    verdict in time ends the asking, because the engine cannot be stopped and
+    the worker goes with it; it is not asked again for IMPLIED_RETRY_S. A
+    verdict is kept by the spec and the rule it was given for."""
     import tau_speculation
     out, asked, stopped = {}, 0, None
     spec_sha = _sha(spec_text)
     ask = getattr(session, "valid", None)
+    started = time.monotonic()
     for text in texts:
         key = _norm(text)
         if not key or key in out:
             continue
-        with _cache_lock:
-            hit = _implied_cache.get((spec_sha, _sha(key)))
+        hit = _cached_verdict(spec_sha, key)
+        left = IMPLIED_BUDGET_S - (time.monotonic() - started)
         if hit is not None:
-            out[key] = dict(hit)
+            out[key] = hit
         elif not _body(spec_text):
             out[key] = {"value": None, "reason": "no specification to ask about"}
         elif ask is None:
@@ -216,13 +242,19 @@ def _ask_implied(session, spec_text, texts) -> dict:
         elif asked >= IMPLIED_MAX_QUESTIONS:
             out[key] = {"value": None, "reason": f"not asked: an answer asks at most "
                                                  f"{IMPLIED_MAX_QUESTIONS} questions"}
+        elif left <= 0:
+            out[key] = {"value": None, "reason": f"not asked: the {IMPLIED_BUDGET_S:g} s an "
+                                                 f"answer has for its questions were spent"}
         else:
             asked += 1
             try:
-                value = ask(implication(spec_text, text), timeout=IMPLIED_TIMEOUT_S).get("value")
+                value = ask(implication(spec_text, text),
+                            timeout=min(IMPLIED_TIMEOUT_S, left)).get("value")
             except tau_speculation.WorkerLost:
-                stopped = f"no verdict within {IMPLIED_TIMEOUT_S:g} s"
+                stopped = f"no verdict within {min(IMPLIED_TIMEOUT_S, left):g} s"
                 out[key] = {"value": None, "reason": stopped}
+                _remember_verdict(spec_sha, key, out[key], seconds=IMPLIED_RETRY_S)
+                stopped = "not asked: the worker was lost to the question before it"
                 continue
             except Exception as exc:
                 out[key] = {"value": None,
@@ -230,10 +262,7 @@ def _ask_implied(session, spec_text, texts) -> dict:
                 continue
             if isinstance(value, bool):
                 out[key] = {"value": value}
-                with _cache_lock:
-                    _implied_cache[(spec_sha, _sha(key))] = {"value": value}
-                    while len(_implied_cache) > _IMPLIED_CACHE_MAX:
-                        _implied_cache.popitem(last=False)
+                _remember_verdict(spec_sha, key, out[key])
             else:
                 out[key] = {"value": None, "reason": "the engine gave no verdict"}
     return out
@@ -250,10 +279,9 @@ def _implied_extra(spec_text, texts, *, baseline=None, cwd=None, env=None) -> di
     out, todo = {}, []
     for text in texts:
         key = _norm(text)
-        with _cache_lock:
-            hit = _implied_cache.get((spec_sha, _sha(key)))
+        hit = _cached_verdict(spec_sha, key)
         if hit is not None:
-            out[key] = dict(hit)
+            out[key] = hit
         elif key and key not in todo:
             todo.append(key)
     if not todo:
@@ -779,7 +807,12 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     spec_text = replayed["running_spec"].get("text") or ""
     implied = dict(replayed.get("implied") or {})
     listed = [r for r in list(revisions) + list(not_taken) if r.get("rule_text")]
-    missing = [r["rule_text"] for r in listed if _norm(r["rule_text"]) not in implied]
+
+    def unasked(text):
+        said = implied.get(_norm(text))
+        return said is None or (cached and said.get("value") is None
+                                and str(said.get("reason", "")).startswith("not asked"))
+    missing = [r["rule_text"] for r in listed if unasked(r["rule_text"])]
     if missing:
         implied.update(_implied_extra(spec_text, missing, baseline=baseline, cwd=cwd, env=env))
     for r in listed:
@@ -826,8 +859,9 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         "follows from one of them only reads `implied: false`, with `kept_inside` "
         "naming where the engine keeps it",
         "`implied: null` carries its reason: no verdict from the engine, none within "
-        f"{IMPLIED_TIMEOUT_S:g} s, or the answer's bound of {IMPLIED_MAX_QUESTIONS} "
-        "questions",
+        f"{IMPLIED_TIMEOUT_S:g} s, or not asked in this answer (at most "
+        f"{IMPLIED_MAX_QUESTIONS} questions and {IMPLIED_BUDGET_S:g} s together); a later "
+        "answer asks what this one did not",
         "`refused` is the engine's recorded verdict on a rule it was asked to take; "
         "`not_taken` is a rule transaction in a canonical block with no journal entry "
         "(rejected before the engine was asked); the reason is in gettxstatus, node-locally",

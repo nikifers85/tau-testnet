@@ -59,7 +59,7 @@ def run(base, log_dir, deadline):
     keys = json.load(open(os.path.join(base, "keys.json")))
     node = rab.Producer("node1", base, keys, os.path.join(log_dir, "rab-scale-node1.log"),
                         mining=False)
-    h.assert_isolated(base, node.paths())
+    rab.assert_isolated(base, node.paths())
     if os.path.exists(node.db_path):
         raise SystemExit(f"REFUSING: {node.db_path} exists; re-provision")
     import atexit
@@ -157,7 +157,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     os.makedirs(a.log_dir, exist_ok=True)
     if a.mode == "provision":
-        return h.provision(a.dir, False)
+        return rab.provision(a.dir, False)
     h.require_native()
     return run(a.dir, a.log_dir, a.deadline)
 

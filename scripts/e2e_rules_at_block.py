@@ -50,6 +50,79 @@ h.ACTORS = ("miner", "author", "pad1", "pad2")
 
 say, check, ok, produce, wait_until = h.say, h.check, h.ok, h.produce, h.wait_until
 
+# --- where there is no git checkout (main's docker image) ----------------------
+# Top-level names a node tree does not take from this one.
+SKIP_IN_TREE = {".git", "data", "data_local", "logs", ".local", "__pycache__", ".venv", "venv",
+                "node_modules", ".pytest_cache"}
+# What main's standalone image sets for its one node; a harness node takes none
+# of it, so two nodes never share a data directory or a key file.
+IMAGE_ONLY_ENV = ("TAU_DATA_DIR", "TAU_PROGRAM_FILE", "TAU_MINER_PRIVKEY_PATH",
+                  "TAU_MINER_PUBKEY_PATH", "TAU_HOST")
+
+
+def _is_git_checkout() -> bool:
+    import subprocess
+    try:
+        probe = subprocess.run(["git", "-C", h.REPO, "rev-parse", "--is-inside-work-tree"],
+                               capture_output=True, text=True)
+    except OSError:                       # no git at all, as in main's image
+        return False
+    return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+
+def assert_isolated(root, paths):
+    """main's isolation check in a git checkout; without one, every node path
+    must still lie under the harness directory and outside this tree."""
+    if _is_git_checkout():
+        return h.assert_isolated(root, paths)
+    root, repo = os.path.realpath(root), os.path.realpath(h.REPO)
+    for label, path in paths:
+        rp = os.path.realpath(path)
+        say(f"[isolation] {label}: {rp}")
+        if not rp.startswith(root + os.sep) or rp.startswith(repo + os.sep):
+            raise SystemExit(f"REFUSING: {label} resolves to {rp}, outside {root} or inside {repo}")
+
+
+def provision(root, overlay=False):
+    """main's provisioning in a git checkout (the committed code); where there is
+    none, the files as they are, with the same keys and the same genesis."""
+    import shutil
+    import subprocess
+    if _is_git_checkout():
+        return h.provision(root, overlay)
+    root = os.path.abspath(root)
+    os.makedirs(root, exist_ok=True)
+    # tau_native looks for the engine in a tau-lang checkout beside the tree.
+    sibling, link = os.path.join(os.path.dirname(h.REPO), "tau-lang"), os.path.join(root, "tau-lang")
+    if os.path.isdir(sibling) and not os.path.lexists(link):
+        os.symlink(sibling, link)
+    keys = h.make_keys()
+    json.dump(keys, open(os.path.join(root, "keys.json"), "w"), indent=2)
+    for node in ("node1", "node2"):
+        tree = h.tree_of(root, node)
+        os.makedirs(tree, exist_ok=True)
+        say(f"Copying the tree into {tree} (not a git checkout)")
+        for name in sorted(os.listdir(h.REPO)):
+            if name in SKIP_IN_TREE:
+                continue
+            src, dst = os.path.join(h.REPO, name), os.path.join(tree, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+            else:
+                shutil.copy2(src, dst)
+        os.makedirs(os.path.join(tree, "data"), exist_ok=True)
+    cmd = [h.PYTHON, "scripts/gen_genesis.py", "--validator-privkey", keys["miner"]["sk"],
+           "--base-fee", str(h.BASE_FEE), "--network-id", h.NETWORK_ID, "--out", "data/genesis.json"]
+    for name, k in keys.items():
+        if name != "miner":
+            cmd += ["--account", f"{k['pk']}:{h.FUNDS}"]
+    subprocess.run(cmd, cwd=h.tree_of(root, "node1"), check=True)
+    shutil.copy(os.path.join(h.tree_of(root, "node1"), "data", "genesis.json"),
+                os.path.join(h.tree_of(root, "node2"), "data", "genesis.json"))
+    say(f"Provisioned {root}")
+    return 0
+
 U1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] )."
 U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
 UA = "always ( o26[t]:bv[24] = { 5 }:bv[24] )."
@@ -71,6 +144,8 @@ class Producer(h.Node):
 
     def env(self):
         env = super().env()
+        for name in IMAGE_ONLY_ENV:
+            env.pop(name, None)
         env["TAU_MINER_PRIVKEY"] = self.keys["miner"]["sk"]
         return env
 
@@ -463,7 +538,7 @@ def run(base, log_dir, deadline):
     keys = json.load(open(os.path.join(base, "keys.json")))
     node1 = Producer("node1", base, keys, os.path.join(log_dir, "rab-e2e-node1.log"), mining=False)
     node2 = Producer("node2", base, keys, os.path.join(log_dir, "rab-e2e-node2.log"), mining=False)
-    h.assert_isolated(base, node1.paths() + node2.paths())
+    assert_isolated(base, node1.paths() + node2.paths())
     for node in (node1, node2):
         if os.path.exists(node.db_path):
             raise SystemExit(f"REFUSING: {node.db_path} already exists; re-provision for a clean run")
@@ -505,7 +580,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.makedirs(args.log_dir, exist_ok=True)
     if args.mode == "provision":
-        return h.provision(args.dir, args.overlay_worktree)
+        return provision(args.dir, args.overlay_worktree)
     h.require_native()
     return run(args.dir, args.log_dir, args.deadline)
 
