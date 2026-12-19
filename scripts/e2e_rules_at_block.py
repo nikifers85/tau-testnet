@@ -369,8 +369,16 @@ def wallet_reads(author_answer, parts_answer):
     rules protect the account)."""
     import shutil
     import subprocess
-    if shutil.which("node") is None:
-        say("  (node is not installed: the web wallet check is skipped)")
+    node_bin = shutil.which("node") or shutil.which("nodejs")
+    usable = False
+    if node_bin:
+        try:
+            usable = subprocess.run([node_bin, "--version"], capture_output=True, timeout=30).returncode == 0
+        except Exception:
+            usable = False
+    if not usable:
+        say("  (node.js is not available here: the web wallet check is skipped)")
+        EVIDENCE["wallet_shows"] = "skipped: no node.js"
         return
     src = open(os.path.join(h.REPO, "web-wallet", "app.js"), encoding="utf-8").read()
     import re as _re
@@ -378,7 +386,7 @@ def wallet_reads(author_answer, parts_answer):
     script = (pick("rulesViewSummary")
               + "const v = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
               + "process.stdout.write(JSON.stringify(v.map(rulesViewSummary)));\n")
-    res = subprocess.run(["node", "-e", script], input=json.dumps([author_answer, parts_answer]).encode(),
+    res = subprocess.run([node_bin, "-e", script], input=json.dumps([author_answer, parts_answer]).encode(),
                          capture_output=True, timeout=60)
     check("the web wallet's code reads the live answers", res.returncode == 0, res.stderr[-300:])
     if res.returncode != 0:
