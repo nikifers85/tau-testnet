@@ -1,0 +1,314 @@
+{
+ "screens": {
+  "senders A, B; routed shares from C": {
+   "comparisons": 6,
+   "depth": 3,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 515,
+   "body": "( i3[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384] || i3[t]:bv[384] = { #xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }:bv[384] || ( i460[t]:bv[64] = { 5 }:bv[64] && ( i465[t]:bv[384] = { #xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }:bv[384] ) ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.188
+  },
+  "instant only": {
+   "comparisons": 9,
+   "depth": 3,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 338,
+   "body": "( ( !( i460[t]:bv[64] = { 2 }:bv[64] ) && !( i460[t]:bv[64] = { 3 }:bv[64] ) ) || ( i460[t]:bv[64] = { 2 }:bv[64] && i462[t]:bv[64] <= { 0 }:bv[64] && i463[t]:bv[64] <= { 0 }:bv[64] ) || ( i460[t]:bv[64] = { 3 }:bv[64] && i463[t]:bv[64] <= { 0 }:bv[64] ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.033
+  },
+  "held up to 10 minutes": {
+   "comparisons": 9,
+   "depth": 3,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 340,
+   "body": "( ( !( i460[t]:bv[64] = { 2 }:bv[64] ) && !( i460[t]:bv[64] = { 3 }:bv[64] ) ) || ( i460[t]:bv[64] = { 2 }:bv[64] && i462[t]:bv[64] <= { 600 }:bv[64] && i463[t]:bv[64] <= { 0 }:bv[64] ) || ( i460[t]:bv[64] = { 3 }:bv[64] && i463[t]:bv[64] <= { 0 }:bv[64] ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.036
+  },
+  "conditions: wait 1 h, return after 7 d, 50 every 3 d": {
+   "comparisons": 16,
+   "depth": 4,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 883,
+   "body": "( !( i460[t]:bv[64] = { 6 }:bv[64] ) || ( i466[t]:bv[256] = { #xd38f75643b968bd8caaa4896140709870795fe45ff480c6f012e5a0177d6cee9 }:bv[256] && ( i467[t]:bv[64] <= i461[t]:bv[64] || i467[t]:bv[64] - i461[t]:bv[64] <= { 3600 }:bv[64] ) && ( i468[t]:bv[64] >= i461[t]:bv[64] && i468[t]:bv[64] - i461[t]:bv[64] >= { 604800 }:bv[64] ) ) || ( i466[t]:bv[256] = { #x36c981d938aaa9a6cbff2efcf56c447a5397f99662836aea730617923f22b9de }:bv[256] && ( i467[t]:bv[64] <= i461[t]:bv[64] || i467[t]:bv[64] - i461[t]:bv[64] <= { 3600 }:bv[64] ) && ( i468[t]:bv[64] >= i461[t]:bv[64] && i468[t]:bv[64] - i461[t]:bv[64] >= { 604800 }:bv[64] ) && i469[t]:bv[64] >= { 1 }:bv[64] && i469[t]:bv[64] <= { 31536000 }:bv[64] && i470[t]:bv[64] >= ( ( i469[t]:bv[64] + { 259199 }:bv[64] ) / { 259200 }:bv[64] ) * { 50 }:bv[64] ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.078
+  },
+  "conditions: wait 1 h, return after 7 d, 100 a week": {
+   "comparisons": 16,
+   "depth": 4,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 884,
+   "body": "( !( i460[t]:bv[64] = { 6 }:bv[64] ) || ( i466[t]:bv[256] = { #xd38f75643b968bd8caaa4896140709870795fe45ff480c6f012e5a0177d6cee9 }:bv[256] && ( i467[t]:bv[64] <= i461[t]:bv[64] || i467[t]:bv[64] - i461[t]:bv[64] <= { 3600 }:bv[64] ) && ( i468[t]:bv[64] >= i461[t]:bv[64] && i468[t]:bv[64] - i461[t]:bv[64] >= { 604800 }:bv[64] ) ) || ( i466[t]:bv[256] = { #x36c981d938aaa9a6cbff2efcf56c447a5397f99662836aea730617923f22b9de }:bv[256] && ( i467[t]:bv[64] <= i461[t]:bv[64] || i467[t]:bv[64] - i461[t]:bv[64] <= { 3600 }:bv[64] ) && ( i468[t]:bv[64] >= i461[t]:bv[64] && i468[t]:bv[64] - i461[t]:bv[64] >= { 604800 }:bv[64] ) && i469[t]:bv[64] >= { 1 }:bv[64] && i469[t]:bv[64] <= { 31536000 }:bv[64] && i470[t]:bv[64] >= ( ( i469[t]:bv[64] + { 604799 }:bv[64] ) / { 604800 }:bv[64] ) * { 100 }:bv[64] ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.082
+  },
+  "no holdings": {
+   "comparisons": 3,
+   "depth": 2,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 120,
+   "body": "( !( i460[t]:bv[64] = { 6 }:bv[64] ) ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.017
+  },
+  "above 100 only at once": {
+   "comparisons": 6,
+   "depth": 1,
+   "screen": "within main's limits",
+   "parsed": "RuleShape",
+   "bytes": 215,
+   "body": "( i1[t]:bv[24] <= { 100 }:bv[24] || i460[t]:bv[64] = { 1 }:bv[64] || i460[t]:bv[64] = { 4 }:bv[64] || i460[t]:bv[64] = { 5 }:bv[64] ) ? ( o5[t]:bv[24] = { #x000001 }:bv[24] ) : ( o5[t]:bv[24] = { #x000000 }:bv[24] )",
+   "first_verdict_s": 0.027
+  }
+ },
+ "cases": [
+  {
+   "part": "senders A, B; routed shares from C",
+   "case": "#47.1 A pays R",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "senders A, B; routed shares from C",
+   "case": "#47.1 C pays R",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "senders A, B; routed shares from C",
+   "case": "an order of C pays R (generated)",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "senders A, B; routed shares from C",
+   "case": "S routes a share of C's payment to R",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "senders A, B; routed shares from C",
+   "case": "S routes a share of S's own payment",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "instant only",
+   "case": "#76.1 a plain transfer",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "instant only",
+   "case": "#76.1 a park released in 60 s",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "instant only",
+   "case": "#76.1 a park released at a height 5 blocks on",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "instant only",
+   "case": "an approval request (may land up to its expiry)",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "instant only",
+   "case": "a payment made by a rule",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "held up to 10 minutes",
+   "case": "#76.2 a park released in 10 minutes",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "held up to 10 minutes",
+   "case": "#76.2 a park released in 1 hour",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "a plain transfer (no condition)",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "TIMELOCK: opens in 10 min, returns in 30 d",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "TIMELOCK: opens in 2 days",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "TIMELOCK: already open, returns in 3 d",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "TIMELOCK: return time already past",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "ALLOWANCE 150 a week: 3 windows of 3 d fit a week",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "ALLOWANCE 149 a week: one short",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "ALLOWANCE 50 every 2 d: windows shorter than 3 d",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "ALLOWANCE with a window of 0 (malformed)",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "ALLOWANCE whose window would wrap the arithmetic",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 100 a week",
+   "case": "ALLOWANCE 500 per 30 d: ceil(30/7) = 5 weeks",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 100 a week",
+   "case": "ALLOWANCE 499 per 30 d",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "conditions: wait 1 h, return after 7 d, 50 every 3 d",
+   "case": "an unknown condition: ESCROW",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "no holdings",
+   "case": "a TIMELOCK holding",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "no holdings",
+   "case": "a park (judged by the hold part, not this one)",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "above 100 only at once",
+   "case": "a park of 100",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  },
+  {
+   "part": "above 100 only at once",
+   "case": "a park of 101",
+   "expected": "refuses",
+   "engine": "refuses",
+   "o5": "0",
+   "ok": true
+  },
+  {
+   "part": "above 100 only at once",
+   "case": "a plain transfer of 5000",
+   "expected": "allows",
+   "engine": "allows",
+   "o5": "1",
+   "ok": true
+  }
+ ],
+ "failures": 0,
+ "steps_ms": {
+  "median": 5.82,
+  "max": 7.12
+ }
+}
