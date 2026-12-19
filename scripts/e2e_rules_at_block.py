@@ -380,7 +380,12 @@ def wallet_reads(author_answer, parts_answer):
         say("  (node.js is not available here: the web wallet check is skipped)")
         EVIDENCE["wallet_shows"] = "skipped: no node.js"
         return
-    src = open(os.path.join(h.REPO, "web-wallet", "app.js"), encoding="utf-8").read()
+    app_js = os.path.join(h.REPO, "web-wallet", "app.js")
+    if not os.path.exists(app_js):
+        say("  (the web wallet is not in this tree: the web wallet check is skipped)")
+        EVIDENCE["wallet_shows"] = "skipped: no web-wallet/app.js"
+        return
+    src = open(app_js, encoding="utf-8").read()
     import re as _re
     pick = lambda name: _re.search(rf"^function {name}\(.*?^\}}\n", src, _re.S | _re.M).group(0)
     script = (pick("rulesViewSummary")
