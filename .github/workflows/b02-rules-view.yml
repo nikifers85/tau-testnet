@@ -128,6 +128,7 @@ jobs:
         run: >
           docker run --rm -w /app/tau-testnet tau-node:ci
           sh -c "
+          { command -v node >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs >/dev/null 2>&1; } || true; } ;
           python scripts/e2e_rules_at_block.py provision --dir /tmp/rab-e2e &&
           { python scripts/e2e_rules_at_block.py run --dir /tmp/rab-e2e --log-dir /tmp/rab-e2e-logs
           || { echo '--- node1 log, last lines'; tail -n 60 /tmp/rab-e2e-logs/rab-e2e-node1.log;
