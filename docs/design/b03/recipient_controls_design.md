@@ -147,7 +147,7 @@ Seven stock parts, generated as a wallet would, each screened by main's clause s
 
 The cases: #47 case 1 (A allowed, C refused); a payment made by an order of C refused; a share of C's payment routed by S allowed, a share of S's own refused; #76 cases 1 and 2 (a transfer allowed; parks of 60 s, of 5 blocks and an approval request refused under "instant only"; 10 minutes allowed and 1 hour refused under a cap of 600 s); TIMELOCK opening in 10 minutes allowed, in 2 days refused, returning in 3 days refused, a past deadline refused; the four allowance cases of §3 and the two malformed windows refused; ESCROW, an unknown text, refused; a held payment refused by "no held payments" while a park is left to the hold part; a park of 101 refused and a transfer of 5,000 allowed by "above 100 only at once". Steps: 5.8 ms median, 7.1 ms at most.
 
-**Level.** These are the engine's verdicts on the parts a receiver would register, on the record of §2. The record was fed by hand: no node path has run, and the generated and held routes cannot run before bounty 01 exists. The script and its output are in my fork (`design/b03-receive`, `receive_evidence.py`), and a later comment on this issue may carry them as evidence; nothing a criterion needs is only there.
+**Level.** These are the engine's verdicts on the parts a receiver would register, on the record of §2. The record was fed by hand: no node path has run, and the generated and held routes cannot run before bounty 01 exists. The script and its output are in my fork ([`design/b03-receive`](https://github.com/nikifers85/tau-testnet/tree/design/b03-receive/docs/design/b03), `receive_evidence.py`, run on main `e01457b`); nothing a criterion needs is only there.
 
 ### 9. Test plan
 
