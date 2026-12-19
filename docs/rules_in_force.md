@@ -17,11 +17,13 @@ two nodes that both have one have the same one.
 ## How the answer is computed
 
 1. **One read, by key.** Under the db lock: the block's `block_commits_v1`
-   record and the bounds of its journal slice, from the last RESET at or before
-   the record's `journal_head` to that head. A commit record exists only for a
-   block on the canonical chain (a reorganisation deletes every record and
-   rebuilds), so nothing walks the chain and the hold does not grow with the
-   chain or the journal.
+   record, through an index on the block's hash, and the bounds of its journal
+   slice, from the last RESET at or before the record's `journal_head` to that
+   head. A commit record exists only for a block on the canonical chain (a
+   reorganisation deletes every record and rebuilds), so nothing walks the
+   chain and the hold does not grow with the chain or the journal. A block
+   without a record is off the canonical chain when another block holds its
+   height with a record, and not committed when none does.
 2. **Hash links, as a stream.** The slice is read `TAU_RULES_VIEW_LINK_CHUNK`
    rows (5000) per hold of the db lock. Each entry must follow the one before
    it and carry the digest of its own content, up to `journal_head`. Nothing of
@@ -87,7 +89,9 @@ it ran to. One replay runs at a time.
   with body, sha256 and `judged_by` (`R(min(level + 1, top))`, or nothing when
   the account has no authority rule); `policy_parts` lists parts 1 to 4 with
   stream, body, sha256, `judged_by` and `judge_reads_part_on`;
-  `transfer_passes_when`; `root`; the account's rule-change requests (tip only).
+  `transfer_passes_when`; `root` (at the tip, the registry root recorded when
+  the head was committed); the account's rule-change requests (tip only). At
+  the tip the account's rows are read by key.
 - `limits`: what the answer does not establish.
 
 `status` is read from the spec the engine runs, not from the outcome:

@@ -1,26 +1,26 @@
 ## Bounty 02: the design as it stands, in one text
 
-This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 18 Dec for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage but the last one (§10): [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) at `@@COMMIT@@`.
+This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 19 Dec for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage but the last one (§10): [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) with the code at `2d0a22b`.
 
 **In one paragraph.** `getrules` answers, for any canonical block, what the engine runs and what became of every rule. The text comes from an engine: the committed journal is replayed in a separate worker, and every replayed entry must reproduce the fingerprint the node committed. Each rule gets a status read from that text, and a verdict asked of the engine itself: does the specification it runs imply the rule as it was sent? With an address, the answer adds the account's own rules outside the shared specification: its policy parts and its authority chain, at the tip or at an earlier block.
 
 **What a wallet gets.** From the two-node run of §9, `getrules <address>` for an account that sent two rules, the second replacing part of the first (abridged, hashes shortened):
 
 ```json
-{"block_hash": "83dc35a2…", "height": 4, "journal_sequence": 15,
+{"block_hash": "a38bb273…", "height": 4, "journal_sequence": 15,
  "verified": {"mode": "rules_only", "entries_replayed": 8,
               "links": {"entries_checked_now": 0, "through_seq": 15}},
  "running_spec": {"text": "always (… && o27[t]:bv[24] = { 9 }:bv[24] && o26[t]:bv[24] = { 3 }:bv[24])",
                   "text_sha256": "6395dd4d…", "spec_revision": 8, "time_point": 15},
  "revisions": [
   {"journal_seq": 7, "rule_text": "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] ).",
-   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "fa92f326…",
+   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "d369ef13…",
    "outcome": "ACCEPTED_CHANGED", "status": "partially_displaced",
    "owns": ["o27[t]:bv[24] = { 9 }:bv[24]"],
-   "displaced_by": [{"journal_seq": 10, "tx_hash": "79a64650…"}],
+   "displaced_by": [{"journal_seq": 10, "tx_hash": "bd24e7c7…"}],
    "implied": {"value": false}, "enforced": "in_part"},
   {"journal_seq": 10, "rule_text": "always ( o26[t]:bv[24] = { 3 }:bv[24] ).",
-   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "79a64650…",
+   "origin": "transaction", "submitter": "831646a4…", "tx_hash": "bd24e7c7…",
    "outcome": "ACCEPTED_CHANGED", "status": "in_force",
    "owns": ["o26[t]:bv[24] = { 3 }:bv[24]"],
    "implied": {"value": true}, "enforced": "yes"}],
@@ -56,7 +56,7 @@ and the `registry` part for another account, which set two policy parts:
 | Point | Answer |
 |---|---|
 | An answer at an earlier block | `getrules … <block_hash\|height>`: the journal as it stood at that block's commit record (§2); the registry folded to that block and checked against its root (§4). |
-| The authority rules now on main | With an address: R0 to R(top), the rule that judges a change to each, and the policy parts main added on 18 Dec (§4). |
+| The authority rules now on main | With an address: R0 to R(top), the rule that judges a change to each, and the policy parts now on main (§4). |
 | During a rebuild and after a reorganisation | No commit record: the answer held for the last committed head, or `VIEW_UNAVAILABLE`. An orphaned block: `NOT_CANONICAL`. Never stored text (§5). |
 | What `live_check` compares | It is removed. No text is compared anywhere. The checks are the semantic result fingerprint of each replayed entry and `spec_revision`, against what was committed (§2); what a rule still asks is the engine's verdict (§3). |
 | Numbers on the pin | Everything below is measured on tau-lang v0.8.6 (§8). |
@@ -68,7 +68,7 @@ getrules [<address>|all] [<block_hash>|<height>] [full]
 tau-testnet rule active [<address>] [--key NAME] [--block <hash|height>] [--full]
 ```
 
-Read-only, over the node's normal RPC (TCP and WebSocket), listed in `_EXPENSIVE_COMMANDS`. The client command sends the same line. Defaults: every rule, the canonical tip. It returns:
+Read-only, over the node's normal RPC (TCP and WebSocket), listed in `_EXPENSIVE_COMMANDS`, so main's token bucket per connection and its cap of two heavy calls at once apply. The client command sends the same line. Defaults: every rule, the canonical tip. It returns:
 
 - `block_hash`, `height`, `head_height`, `journal_head`, `journal_sequence`. `journal_head` is this node's: a link takes in the node's own allocation context, so two nodes can name different heads for one text. What nodes share is the block, the text and `spec_revision`;
 - `verified`: what was replayed and checked, and how many entries were link-checked for this answer;
@@ -85,7 +85,7 @@ Errors: `NOT_FOUND` (unknown block), `NOT_CANONICAL` (a block off the canonical 
 
 ### 2. Where the answer comes from
 
-1. **One read, by key.** Under the db lock: the block's `block_commits_v1` record and the bounds of its journal slice, from the last RESET at or before that record's `journal_head` to that head. A reorganisation rebuilds from genesis and `reset_committed_journal` deletes every record first, so a record exists only for a canonical block. A block is therefore found by key: nothing walks the chain, and the hold does not grow with the chain or with the journal.
+1. **One read, by key.** Under the db lock: the block's `block_commits_v1` record, through an index on the block's hash, and the bounds of its journal slice, from the last RESET at or before that record's `journal_head` to that head. A reorganisation rebuilds from genesis and `reset_committed_journal` deletes every record first, so a record exists only for a canonical block. A block is therefore found by key: nothing walks the chain, and the hold does not grow with the chain or with the journal. A block without a record is explained by key as well: if another block holds its height with a record, it is off the canonical chain; if none does, the records are being rebuilt and it is not committed.
 2. **Hash links, as a stream.** The slice is read 5,000 rows per hold of the db lock. Each entry must follow the one before it and carry the digest of its own content (`tau_journal.verify_entries`), up to the head the commit record names. Nothing of a STEP is kept, so memory does not grow with the journal. The entry reached is remembered with its link; before it is used again its link is read back from the journal, so a rebuilt journal is checked from its start, and a later answer checks only the entries added since.
 3. **Replay in a separate worker**, at the program baseline, never the node's evaluator. Each replayed entry's semantic result fingerprint is compared with the committed one (`tau_journal.compare`), and the replayed `spec_revision` with the commit record's. A divergence is an error, not an answer.
 4. **Canonical text.** The worker replays under the block's stored representation plan with every interned stream made plain. Nothing is interned, so the engine prints full-width text (`i3[t]:bv[384]`, not `bv[8]`) and no node's id allocation enters the answer. The fingerprints are representation-independent, and they verify under this plan.
@@ -154,7 +154,7 @@ So the units are read from the shape the engine prints: `&&` binds tighter than 
 
 ### 4. The account's own rules
 
-Policy parts and authority rules never enter the shared spec, so they are reported separately, from the committed clause registry (its root is part of the committed state):
+Policy parts and authority rules never enter the shared spec, so they are reported separately, from the committed clause registry (its root is part of the committed state). At the tip the account's clauses and requests are read by the tables' own keys, with the registry root recorded when the head was committed:
 
 - **Policy parts**, 1 to 4 (`MAX_POLICY_PARTS`): part 1 is the o5 clause at stream 5, parts 2 to 4 are at `0xFFFF0000 + part`. Each is listed with its stream, body and sha256, and the answer says `transfer_passes_when: every policy part allows it`. A change to any part is judged by R1 when the account has an authority rule; the judge reads the kind of change on `i1` and the part on `i2`, and the answer says so (`judged_by`, `judge_reads_part_on`).
 - **The authority chain**, R0 (the policy) and R1 to R4 (at `0xFFFFFFFF − (L − 1)`), each with body and sha256, and the rule that judges a change to that level, `R(min(level + 1, top))`, or nothing when the account has no authority rule.
@@ -180,10 +180,11 @@ Policy parts and authority rules never enter the shared spec, so they are report
 | Stored | Written | Size (measured) |
 |---|---|---|
 | `rule_clause_roots_v1`: the registry root of each block | one row per commit | 230 bytes a block with its index |
+| an index on `block_commits_v1` by block hash | with each commit record | 84 bytes a block |
 | `rule_clause_changes_v1`: the registry keys a block changed | one row per changed clause | 207 bytes plus the clause body |
 | two indexes on `tau_journal_v1`, by link and by kind and sequence | with each journal entry | 46 bytes an entry |
 
-For scale, main itself stores about 4,100 bytes a block of three transfers in `blocks`, 400 in `block_commits_v1`, and 580 bytes a journal entry. Nothing else is stored. None of it is read by consensus, and none enters the state hash. There is no consensus change and no restart of the testnet: an upgraded node builds the two indexes at its first start and records the registry history from its first commit; blocks committed before that answer the registry part after the node's next rebuild, and say so until then.
+So the view adds 314 bytes a block, 46 bytes a journal entry, and a row per changed clause. For scale, main itself stores about 4,100 bytes a block of three transfers in `blocks`, 400 in `block_commits_v1`, and 580 bytes a journal entry. Nothing else is stored. None of it is read by consensus, and none enters the state hash. There is no consensus change and no restart of the testnet: an upgraded node builds the three indexes at its first start and records the registry history from its first commit; blocks committed before that answer the registry part after the node's next rebuild, and say so until then.
 
 Kept in memory, all bounded: 16 replays, 512 verdicts, the rule entries of 4 slices, the rule transactions of 1,024 blocks, 64 answers held for a rebuild.
 
@@ -191,7 +192,7 @@ Kept in memory, all bounded: 16 replays, 512 verdicts, the rule entries of 4 sli
 
 - **Of main:** the commit records and the committed journal (`block_commits_v1`, `tau_journal_v1`, `tau_journal.verify_entries` and `compare`); the worker session and the representation plan (`tau_session.WorkerSession`, `tau_reconstruction.RepresentationPlan`); `ClauseRegistry`, `tau_defs.policy_part` and `authority_level`; `counts_toward_shared_budget`; `chain_state.get_committed_head_hash`.
 - **Of the engine:** tau-lang v0.8.6 as pinned. Two read-only worker operations are added to main's worker protocol: `spec` (the text the interpreter runs) and `valid` (`tau.valid` of a formula). Neither changes an interpreter, and only the view's own worker is asked. No engine change and no new Python dependency.
-- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the two indexes, the derived record); `chain_state.py` (the rebuild loop records each replayed block); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
+- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the three indexes, the derived record); `chain_state.py` (the rebuild loop records each replayed block); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
 
 ### 8. Costs, as functions of what grows
 
@@ -199,15 +200,16 @@ What grows: **E**, the journal entries since the last RESET, one per transaction
 
 | Part of an answer | Cost | When it is paid |
 |---|---|---|
-| The block's record and slice bounds | by key, under 1 ms | every answer |
-| Link check | 17 µs an entry, 5,000 rows per hold of the db lock, memory flat | once per entry: an answer pays for the entries added since the last one; the first answer after a restart pays for E |
-| Replay of the rule entries | one worker start plus 12 ms a rule entry at 10 rules, 24 ms at 40: @@REPLAY@@ on a node at r = 15 | when a rule entry was added, and after a restart |
+| The block's record and slice bounds | by key: 0.1 ms at 100,000 blocks | every answer |
+| Link check | about 20 µs an entry, 5,000 rows per hold of the db lock, memory flat | once per entry: an answer pays for the entries added since the last one; the first answer after a restart pays for E |
+| Replay of the rule entries | one worker start plus 12 ms a rule entry at 10 rules, 24 ms at 40: 0.43 s on a node at r = 15 | when a rule entry was added, and after a restart |
 | The engine's verdicts | per question, by u: see below; at most 32 questions, 5 s each, 10 s an answer | once per specification and rule |
 | The per-rule list | 6 µs a rule entry of the journal; a block is parsed once for its rule transactions | every answer |
-| Replay of every entry (`full`, or the fallback) | 13 ms an entry | refused over 1,000 entries |
-| The registry at an earlier block | the changed clauses up to the block, and one root | with an address and an earlier block |
+| Replay of every entry (`full`, or the fallback) | 12 to 14 ms an entry | refused over 1,000 entries |
+| The account's registry rows at the tip | by key | with an address |
+| The registry at an earlier block | 10 µs a clause changed up to the block, 9 of them to recompute the root: 0.1 s at 10,000, 1 s at 100,000 | with an address and an earlier block |
 
-The link check, measured on journals of steps shaped like real ones: 0.16 s at E = 10,000; 1.7 s at 100,000; 18 s at 1,000,000, in 200 reads of at most 47 ms each, with the same peak memory at every size. For comparison, main's own start-up replays those E entries on the engine, at about 13 ms each.
+The link check, measured on journals of steps shaped like real ones: 0.16 s at E = 10,000; 1.7 s at 100,000; 18 s at 1,000,000, in 200 reads of at most 47 ms each, with the same peak memory at 100,000 as at 1,000,000. For comparison, main's own start-up replays those E entries on the engine, at about 12 ms each.
 
 A question, by the units of the spec (one rule per unit, each on its own output):
 
@@ -216,17 +218,24 @@ A question, by the units of the spec (one rule per unit, each on its own output)
 | verdict `true` | 0.05 s | 0.10 s | 0.26 s | 1.0 s | 2.6 s | 10.5 s |
 | verdict `false` | 0.08 s | 0.16 s | 0.52 s | 2.8 s | 9.0 s | none in 30 s |
 
-The time grows about with the square of the units. At main's budget the spec has some 20 units and a question takes 0.1 to 0.2 s. If governance raises the budget, verdicts stop arriving within 5 s near 100 units for `false` and 150 for `true`; those rules read `implied: null` with the reason and `enforced: unknown`, and the text, units, statuses and owners are answered as before, because they are read before any question.
+The time grows about with the square of the units. In the run below, at 9 of the 10 rules of main's budget, the spec has 14 units and a question takes 0.084 s. If governance raises the budget, verdicts stop arriving within 5 s near 100 units for `false` and 150 for `true`; those rules read `implied: null` with the reason and `enforced: unknown`, and the text, units, statuses and owners are answered as before, because they are read before any question.
 
 On a live node (`scripts/scale_rules_at_block.py`: 9 user rules, then transfers, 3 per block; each transaction adds one journal entry, empty blocks add none):
 
-@@SCALE@@
+| Transfers | Journal entries | First answer at the tip | of it: link check | replay | verdicts | Again | Every entry (`full`) |
+|---|---|---|---|---|---|---|---|
+| 60 | 93 | 1.69 s | 93 entries, 2.0 ms | 15 rule entries, 0.43 s | 15 questions, 1.25 s | 1 ms | 93 entries, 1.30 s |
+| 180 | 213 | 4 ms | 120 entries, 2.4 ms | none: already made | none: kept | 1 ms | 213 entries, 2.69 s |
+| 360 | 393 | 10 ms | 180 entries, 4.2 ms | none: already made | none: kept | 1 ms | 393 entries, 4.68 s |
+| 360, after a restart | 393 | 1.74 s | 393 entries, 8.9 ms | 15 rule entries, 0.44 s | 15 questions, 1.29 s | 1 ms | |
+
+So a wallet that asks after each block pays milliseconds while no rule is sent, about 1.7 s once after a rule is sent, and the same once after the node restarts. An answer at a block halfway down the chain took 1 ms at every checkpoint. Both replays give the same text at every checkpoint.
 
 Bounds, each answered with `VIEW_UNAVAILABLE` and its reason rather than run past: a full replay over 1,000 entries; more than 1,000 rule entries since the last RESET (main's budget is 10). Storage is in §6.
 
 ### 9. Test plan
 
-Three files of tests and two scripts, all in the branch. Results: @@RESULTS@@
+Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.py` (real engine), `tests/test_rules_view_node_native.py` (the node's own block path, real engine) and `tests/test_cli_rule.py`, and two scripts on live nodes (`scripts/e2e_rules_at_block.py`, two nodes; `scripts/scale_rules_at_block.py`, one), all in the branch. Results on that code: 65 tests without the engine, 21 on the real engine, 3 on the node's block path with the real engine, and the client test, all passing; two live nodes, 94 of 94 checks; the cost run, 14 of 14. Main's own suites on the merged tree: the unit suite, 7,699 passed and 6 skipped; the 35 files of its real-Tau list, 377 passed.
 
 **Restart**
 
@@ -249,6 +258,7 @@ Three files of tests and two scripts, all in the branch. Results: @@RESULTS@@
 | `test_a_block_that_added_no_rule_is_answered_from_the_replay_already_made`; e2e `a block that adds steps and no rule` | no second replay for a block of steps; its links are checked; the replay of every entry agrees |
 | `test_a_block_whose_spec_revision_the_rules_alone_do_not_give_is_replayed_in_full`, `test_a_failed_fast_replay_falls_back_to_every_entry` | the fallback when the basis of the rules-only replay does not hold |
 | `test_the_text_is_canonical_whatever_the_recording_worker_interned` | full-width text although the recording worker interned its streams |
+| `test_every_read_of_a_block_is_by_key`, `test_at_the_tip_the_accounts_rows_are_read_by_key…` | the query plan of each read holds no table scan |
 
 **Reorganisation and rebuild**
 
@@ -259,6 +269,7 @@ Three files of tests and two scripts, all in the branch. Results: @@RESULTS@@
 | `test_a_query_while_the_node_rebuilds_from_genesis` (node path, real engine) | a query from another thread in the middle of a rebuild gets the answer held for the last committed head, and the same answer after it |
 | `test_during_a_rebuild_the_last_committed_head_keeps_its_answer`, `test_a_rebuild_leaves_nothing_to_answer_from` | a head never answered and earlier blocks are unavailable during a rebuild; nothing half-rebuilt is replayed |
 | `test_a_rebuild_records_each_replayed_block…`, `test_a_rebuild_empties_the_history_with_the_journal` | the registry history across a rebuild |
+| `test_a_block_without_a_record_is_explained_by_key` | an orphan is `not_canonical` by a lookup of its height; during a rebuild it is not committed; no walk of the chain |
 
 **Status, verdict, account**
 
@@ -282,7 +293,7 @@ Nothing on the apply path changes in any stage. Stage 7 writes one derived recor
 | # | Stage | Makes answerable | In the prototype |
 |---|---|---|---|
 | 1 | worker operations `spec` and `valid` | what spec a worker runs; whether a formula is valid on the engine | yes |
-| 2 | `committed_view_at`, `journal_rows`, `journal_link_at`, `journal_revisions_through`, two journal indexes | a block's commit record and slice bounds by key; the rows in bounded runs | yes |
+| 2 | `committed_view_at`, `journal_rows`, `journal_link_at`, `journal_revisions_through`, two journal indexes and one on the commit records | a block's commit record and slice bounds by key; the rows in bounded runs | yes |
 | 3 | the link check as a stream; verified replay in a separate worker, canonical plan, rules only with full replay on a failed check; what is kept; the bounds | the text at any canonical block; `NOT_CANONICAL`; `VIEW_UNAVAILABLE` | yes |
 | 4 | owner per unit, alternatives, `status`, `owns`, `kept_inside`, `displaced_by` | partial replacement, also under a guard | yes |
 | 5 | `implied` and `enforced` | whether what a rule asked still holds | yes |
@@ -308,13 +319,13 @@ Out of scope: a proof for a light client (it would need a committed root of the 
 
 1. **The registry at an earlier block is recorded at commit**, as §4 says: one derived record in the commit transaction, isolated by a savepoint, never read by consensus. The alternative, tip only, would leave "the account's rules at the block of a payment" unanswerable.
 2. **A rule is tied to its transaction by alignment with its block.** The journal entry does not carry the transaction hash, so nothing the apply path records changes. The price is stated: `ambiguous` for two equal texts with one entry, and no word on whether the engine was asked about a rejected rule (§11).
-3. **The hold of #207 is not widened.** During a rebuild the view returns the answers it already computed for the last committed head, the 64 most recent, and `VIEW_UNAVAILABLE` for anything else. Keeping the head's commit record and journal slice in the hold would change what a rebuild deletes; it is not needed for a wallet that already asked.
+3. **The hold of #207 is not widened.** During a rebuild the view returns the answers it already computed for the last committed head, for the 64 accounts asked most recently, and `VIEW_UNAVAILABLE` with the reason for anything else: an account that had not asked waits for the rebuild to end. Keeping the head's commit record and journal slice in the hold would change what a rebuild deletes, and that is main's recovery path, not the view's to alter.
 
 ### What changed since the text of 9 Dec
 
-- **On main `e01457b` and tau-lang v0.8.6**, merged without changing main's behaviour: main's suites pass on the tree (§9). The earlier text was on `569b09d` and engine `6ea436e8`.
+- **On main `e01457b` and tau-lang v0.8.6.** Main's unit suite and its real-Tau list pass on the merged tree (§9). The earlier text was on `569b09d` and engine `6ea436e8`.
 - **New: the engine's verdict per rule** (`implied`, `enforced`, §3), with its bounds, and the case that shows a status alone is not enough: a rule that reads `in_force` and is not implied.
-- **New: policy parts** in the account view (§4), which main added on 18 Dec, and how both sides of a payment read them (§1).
-- **Changed: the journal read.** The slice was read whole under the db lock on every call; it is now read by key, link-checked as a stream in bounded holds, and the point reached is remembered (§2). A replay is kept by its last rule entry, so a block of transfers costs no replay.
-- **Added:** the client command (§1); persistent state with measured sizes (§6); dependencies (§7); costs as functions (§8); the named test plan (§9); the stage that is not built (§10); two more bounds (§8).
+- **New: policy parts** in the account view (§4), now on main, and how both sides of a payment read them (§1).
+- **Changed: the reads.** The slice was read whole under the db lock on every call; it is now link-checked as a stream in bounded holds, and the point reached is remembered (§2). A replay is kept by its last rule entry, so a block of transfers costs no replay. The commit record was found by a scan of one row per block (13 ms at 100,000 blocks) and an orphan by a walk from the head; both are lookups now. At the tip the registry was read whole; the account's rows are read by key.
+- **Added:** the client command (§1); persistent state with measured sizes (§6); dependencies (§7); costs as functions (§8); the named test plan (§9); the stage that is not built (§10); the bound on rule entries and on the answers held for a rebuild (§8, §6).
 - **Decided:** the three questions (§12).
