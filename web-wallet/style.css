@@ -555,3 +555,14 @@ button:disabled {
     margin-bottom: 6px;
     word-break: break-all;
 }
+
+/* Rules on an Account (getrules) */
+.rv-result .rv-block { margin-bottom: 0.75rem; }
+.rv-result .rv-item { border-left: 3px solid #6c757d; padding: 0.25rem 0.5rem; margin-bottom: 0.5rem; }
+.rv-result .rv-item.rv-yes { border-left-color: #198754; }
+.rv-result .rv-item.rv-in_part { border-left-color: #fd7e14; }
+.rv-result .rv-item.rv-no { border-left-color: #dc3545; }
+.rv-result .rv-item.rv-unknown { border-left-color: #6c757d; }
+.rv-result code { white-space: pre-wrap; word-break: break-all; }
+.rv-result .rv-badge { font-weight: 600; margin-right: 0.5rem; }
+

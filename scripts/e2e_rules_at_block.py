@@ -357,8 +357,46 @@ def scenario_account(node, sg, seen):
     EVIDENCE["units_at_tip"] = len(everything.get("units") or [])
     # Two answers as a wallet gets them, kept with the evidence.
     EVIDENCE["sample_author"] = (rules(node, None, author).get("data") or {})
-    EVIDENCE["sample_pad1_registry"] = (rules(node, None, pad1).get("data") or {}).get("registry")
+    EVIDENCE["sample_pad1"] = (rules(node, None, pad1).get("data") or {})
+    EVIDENCE["sample_pad1_registry"] = EVIDENCE["sample_pad1"].get("registry")
+    wallet_reads(EVIDENCE["sample_author"], EVIDENCE["sample_pad1"])
     seen["b2"], seen["tip"] = node.head(), rules(node)
+
+
+def wallet_reads(author_answer, parts_answer):
+    """The web wallet's own code reads the live answers: what it would show a
+    user is what the node said (bounty 02: any wallet can show its user which
+    rules protect the account)."""
+    import shutil
+    import subprocess
+    if shutil.which("node") is None:
+        say("  (node is not installed: the web wallet check is skipped)")
+        return
+    src = open(os.path.join(h.REPO, "web-wallet", "app.js"), encoding="utf-8").read()
+    import re as _re
+    pick = lambda name: _re.search(rf"^function {name}\(.*?^\}}\n", src, _re.S | _re.M).group(0)
+    script = (pick("rulesViewSummary")
+              + "const v = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+              + "process.stdout.write(JSON.stringify(v.map(rulesViewSummary)));\n")
+    res = subprocess.run(["node", "-e", script], input=json.dumps([author_answer, parts_answer]).encode(),
+                         capture_output=True, timeout=60)
+    check("the web wallet's code reads the live answers", res.returncode == 0, res.stderr[-300:])
+    if res.returncode != 0:
+        return
+    shown_author, shown_parts = json.loads(res.stdout)
+    want = {"yes": "Enforced", "in_part": "Partly enforced", "no": "Not enforced", "unknown": "Unknown"}
+    check("the wallet shows each rule of the account with the node's verdict",
+          [r["label"] for r in shown_author["rules"]]
+          == [want.get(r.get("enforced"), "Unknown") for r in author_answer.get("revisions") or []
+              if r.get("outcome") != "RESET"]
+          and len(shown_author["rules"]) == 2, [r["label"] for r in shown_author["rules"]])
+    check("the wallet shows another account's two policy parts and that a transfer must pass both",
+          [p["body"] for p in shown_parts["parts"]]
+          == [p["body"] for p in (parts_answer.get("registry") or {}).get("policy_parts") or []]
+          and len(shown_parts["parts"]) == 2 and "every one of its 2 policy parts" in shown_parts["partsRule"],
+          shown_parts["partsRule"])
+    EVIDENCE["wallet_shows"] = {"author": [(r["label"], r["status"]) for r in shown_author["rules"]],
+                                "parts": shown_parts["partsRule"]}
 
 
 SEEN_REG = {}
