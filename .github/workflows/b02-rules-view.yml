@@ -126,7 +126,7 @@ jobs:
       # a governance activation, the registry at an earlier block, policy parts.
       - name: "Two node processes end to end; real Tau everywhere"
         run: >
-          docker run --rm -w /app/tau-testnet tau-node:ci
+          docker run --rm -w /app/tau-testnet -v "$PWD/web-wallet:/app/tau-testnet/web-wallet:ro" tau-node:ci
           sh -c "
           { command -v node >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs >/dev/null 2>&1; } || true; } ;
           python scripts/e2e_rules_at_block.py provision --dir /tmp/rab-e2e &&
