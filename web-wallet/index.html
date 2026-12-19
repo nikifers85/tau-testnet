@@ -145,6 +145,28 @@
             <button id="btn-refresh">Refresh Info</button>
         </section>
 
+        <section id="rules-panel" class="disabled mt-3">
+            <h2>Rules on an Account</h2>
+            <div class="form-text mb-2">What the network enforces on an account: the shared rules, the account's
+                own policy, who can change it, and what became of each rule it sent. The node works it out from
+                committed history on the Tau engine. Look up your own account, or the other side of a payment.</div>
+            <div class="mb-2">
+                <label for="rv-address" class="form-label">Account</label>
+                <input type="text" class="form-control font-monospace" id="rv-address"
+                    placeholder="96-char public key (empty: your wallet)">
+            </div>
+            <div class="mb-2">
+                <label for="rv-block" class="form-label">At block</label>
+                <input type="text" class="form-control" id="rv-block"
+                    placeholder="height or 64-char block hash (empty: the latest block)">
+            </div>
+            <div class="d-flex gap-2 mb-3">
+                <button id="btn-rv-mine" class="btn-sm">My account</button>
+                <button id="btn-rv-show" class="btn-sm btn-primary">Show rules</button>
+            </div>
+            <div id="rv-result" class="rv-result"></div>
+        </section>
+
         <section id="tx-panel" class="disabled">
             <h2>Send Transaction</h2>
             <h5 class="card-title">Sign & Send Transaction</h5>
@@ -166,6 +188,8 @@
                         </li>
                     </ul>
                 </div>
+                <button id="btn-rv-recipient" class="btn-sm mt-1" type="button"
+                    title="Show the rules on the recipient's account in the Rules panel">Rules on this account</button>
             </div>
 
             <ul class="nav nav-tabs" id="txTabs" role="tablist">

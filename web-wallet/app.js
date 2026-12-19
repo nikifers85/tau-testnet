@@ -63,7 +63,8 @@ const panels = {
     addressBook: document.getElementById('address-book-panel'),
     info: document.getElementById('info-panel'),
     tx: document.getElementById('tx-panel'),
-    policy: document.getElementById('policy-panel')
+    policy: document.getElementById('policy-panel'),
+    rules: document.getElementById('rules-panel')
 };
 
 // Address Book DOM
@@ -513,6 +514,11 @@ function handleServerResponse(msg) {
             window.dispatchEvent(new CustomEvent('ruleOfferResponse', {
                 detail: ok ? { status: 'ok', rule_text: data.rule_text || '' } : { status: 'error', error: errMsg }
             }));
+            break;
+
+        case 'getrules':
+            if (ok) renderRulesView(data);
+            else renderRulesViewError((env.error && env.error.code) || '', errMsg);
             break;
 
         case 'getapprovalrequests':
@@ -3655,12 +3661,282 @@ function checkSelectedProposalStillPending() {
 }
 
 // ==========================================
+// Rules on an Account (getrules, IDNI#42)
+// ==========================================
+// The node answers which rules are in force on an account at a block, worked
+// out from committed history on the Tau engine. The wallet only shows that
+// answer: it reads nothing from its own storage and checks nothing itself.
+
+function rulesViewCommand(address, block) {
+    const a = String(address || '').trim().toLowerCase();
+    const b = String(block || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{96}$/.test(a)) {
+        return { error: 'Enter the account as a 96-character public key, or load a wallet.' };
+    }
+    if (b && !/^([0-9a-f]{64}|[0-9]{1,19})$/.test(b)) {
+        return { error: 'The block is a height or a 64-character block hash.' };
+    }
+    return { command: `getrules ${a}${b ? ' ' + b : ''}` };
+}
+
+function rulesViewSummary(data) {
+    const d = (data && typeof data === 'object') ? data : {};
+    const short = (h) => (typeof h === 'string' && h.length > 16) ? `${h.slice(0, 8)}…${h.slice(-4)}` : (h || '');
+    const ENFORCED = {
+        yes: 'Enforced',
+        in_part: 'Partly enforced',
+        no: 'Not enforced',
+        unknown: 'Unknown',
+    };
+    const MEANING = {
+        yes: 'The rules the network runs still imply everything this rule asked.',
+        in_part: 'Part of what this rule asked still holds; the rest was replaced by later rules.',
+        no: 'Nothing of this rule is left in the rules the network runs.',
+        unknown: 'The Tau engine gave no verdict on this rule.',
+    };
+    const STATUS = {
+        in_force: 'still in force as it added it',
+        partially_displaced: 'partly replaced',
+        displaced: 'replaced',
+        no_change: 'it changed nothing when it was sent',
+        reinitialized: 'sent before a governance update re-applied the rules',
+        refused: 'refused by the engine',
+        not_taken: 'in a block, but not taken by the network',
+    };
+    const judgeText = (name, judge) => {
+        if (!judge) return 'The account can change it alone: it has no authority rule.';
+        if (judge === name) return `A change to it is judged by ${judge} itself.`;
+        return `A change needs the approval of ${judge}.`;
+    };
+    const ruleItem = (r) => {
+        const enforced = ENFORCED[r.enforced] ? r.enforced : 'unknown';
+        const implied = (r.implied && typeof r.implied === 'object') ? r.implied : {};
+        let meaning = MEANING[enforced];
+        if (enforced === 'unknown' && implied.reason) meaning += ` (${implied.reason})`;
+        return {
+            text: r.rule_text || '',
+            enforced,
+            label: ENFORCED[enforced],
+            status: STATUS[r.status] || String(r.status || ''),
+            meaning,
+            tx: r.tx_hash || '',
+            txShort: short(r.tx_hash),
+            keeps: Array.isArray(r.owns) ? r.owns.slice() : [],
+            replacedBy: (Array.isArray(r.displaced_by) ? r.displaced_by : [])
+                .map((x) => x && x.tx_hash ? short(x.tx_hash) : `journal entry ${x && x.journal_seq}`),
+        };
+    };
+
+    const spec = d.running_spec || {};
+    const verified = d.verified || {};
+    const links = verified.links || {};
+    const reg = (d.registry && typeof d.registry === 'object') ? d.registry : null;
+    const account = (d.address && d.address !== 'all') ? d.address : null;
+    const out = {
+        account,
+        accountShort: short(account),
+        block: { height: d.height, hash: d.block_hash || '', short: short(d.block_hash) },
+        checked: `Worked out by the node on the Tau engine from committed history: `
+            + `${verified.entries_replayed === undefined ? '?' : verified.entries_replayed} journal entries replayed `
+            + `(${verified.mode === 'full' ? 'every entry' : 'rule entries'}) and checked against what the node committed`
+            + `${links.entries_checked_now ? `; ${links.entries_checked_now} new entries link-checked` : ''}.`,
+        sharedRules: { revision: spec.spec_revision, sha256: spec.text_sha256 || '', text: spec.text || '' },
+        parts: [],
+        partsRule: '',
+        authority: [],
+        authorityNote: '',
+        registryNote: '',
+        rules: [],
+        notTaken: [],
+        limits: (Array.isArray(d.limits) ? d.limits : []).map((l) => String(l).replace(/`/g, '')),
+    };
+    if (account) {
+        if (!reg || reg.available === false) {
+            out.registryNote = `The account's own rules are not available at this block`
+                + `${reg && reg.reason ? ': ' + reg.reason : ''}.`;
+        } else {
+            out.parts = (reg.policy_parts || []).map((p) => ({
+                title: `Policy part ${p.part}`,
+                body: p.body || '',
+                sha256: p.sha256 || '',
+                change: judgeText(null, p.judged_by),
+            }));
+            out.partsRule = out.parts.length === 0
+                ? 'This account has no policy of its own: only the shared rules apply to its transfers.'
+                : out.parts.length === 1
+                    ? 'A transfer from this account passes only if the shared rules and its policy allow it.'
+                    : `A transfer from this account passes only if the shared rules and every one of its ${out.parts.length} policy parts allow it.`;
+            out.authority = (reg.chain || []).filter((r) => r.level > 0).map((r) => ({
+                title: `Authority rule ${r.name}`,
+                body: (r.rule && r.rule.body) || '',
+                sha256: (r.rule && r.rule.sha256) || '',
+                change: judgeText(r.name, r.judged_by),
+            }));
+            out.authorityNote = out.authority.length
+                ? 'Changes to the policy are judged by R1; each authority rule is judged by the one above it.'
+                : 'No authority rule: the account changes its policy alone.';
+        }
+    }
+    out.rules = (Array.isArray(d.revisions) ? d.revisions : [])
+        .filter((r) => r && typeof r.rule_text === 'string' && r.outcome !== 'RESET')
+        .map(ruleItem);
+    out.notTaken = (Array.isArray(d.not_taken) ? d.not_taken : [])
+        .map((r) => ruleItem(Object.assign({}, r, { status: 'not_taken' })));
+    return out;
+}
+
+function renderRulesViewError(code, message) {
+    const box = document.getElementById('rv-result');
+    if (!box) return;
+    box.textContent = '';
+    const p = document.createElement('div');
+    p.className = 'text-danger';
+    const why = {
+        NOT_FOUND: 'The node does not know that block.',
+        NOT_CANONICAL: 'That block is not on the main chain.',
+        VIEW_UNAVAILABLE: 'The node cannot answer this right now; try again in a moment.',
+    }[code] || 'The node refused the request.';
+    p.textContent = `${why} ${message || ''}`.trim();
+    box.appendChild(p);
+}
+
+function renderRulesView(data) {
+    const box = document.getElementById('rv-result');
+    if (!box) return;
+    const s = rulesViewSummary(data);
+    box.textContent = '';
+    const el = (tag, text, cls) => {
+        const e = document.createElement(tag);
+        if (text !== undefined && text !== null) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+    };
+    const codeBlock = (summary, text) => {
+        const det = el('details');
+        det.appendChild(el('summary', summary));
+        det.appendChild(el('code', text));
+        return det;
+    };
+
+    const head = el('div', null, 'rv-block');
+    head.appendChild(el('div', `Account ${s.accountShort || '(all)'} at block ${s.block.height} (${s.block.short})`, 'fw-semibold'));
+    head.appendChild(el('div', s.checked, 'small'));
+    box.appendChild(head);
+
+    if (s.registryNote) box.appendChild(el('div', s.registryNote, 'rv-block text-warning'));
+
+    if (s.account && !s.registryNote) {
+        const pass = el('div', null, 'rv-block');
+        pass.appendChild(el('h6', 'What a transfer from this account must pass'));
+        pass.appendChild(el('div', s.partsRule, 'small mb-1'));
+        for (const part of s.parts) {
+            const item = el('div', null, 'rv-item');
+            item.appendChild(el('div', part.title, 'fw-semibold'));
+            item.appendChild(el('div', part.change, 'small'));
+            item.appendChild(codeBlock('Rule text', part.body));
+            item.appendChild(el('div', `sha256 ${part.sha256}`, 'small font-monospace'));
+            pass.appendChild(item);
+        }
+        pass.appendChild(codeBlock(`The shared rules (revision ${s.sharedRules.revision})`, s.sharedRules.text));
+        box.appendChild(pass);
+
+        const who = el('div', null, 'rv-block');
+        who.appendChild(el('h6', 'Who can change the policy'));
+        who.appendChild(el('div', s.authorityNote, 'small mb-1'));
+        for (const a of s.authority) {
+            const item = el('div', null, 'rv-item');
+            item.appendChild(el('div', a.title, 'fw-semibold'));
+            item.appendChild(el('div', a.change, 'small'));
+            item.appendChild(codeBlock('Rule text', a.body));
+            who.appendChild(item);
+        }
+        box.appendChild(who);
+    }
+
+    const sent = el('div', null, 'rv-block');
+    sent.appendChild(el('h6', s.account ? 'Shared rules this account sent' : 'Shared rules'));
+    if (!s.rules.length) sent.appendChild(el('div', 'None up to this block.', 'small'));
+    const ruleBox = (r) => {
+        const item = el('div', null, `rv-item rv-${r.enforced}`);
+        const line = el('div');
+        line.appendChild(el('span', r.label, 'rv-badge'));
+        line.appendChild(el('span', r.status, 'small'));
+        item.appendChild(line);
+        item.appendChild(el('code', r.text));
+        item.appendChild(el('div', r.meaning, 'small'));
+        if (r.replacedBy.length) item.appendChild(el('div', `Replaced in part or in whole by: ${r.replacedBy.join(', ')}`, 'small'));
+        if (r.tx) item.appendChild(el('div', `Sent in transaction ${r.txShort}`, 'small font-monospace'));
+        return item;
+    };
+    for (const r of s.rules) sent.appendChild(ruleBox(r));
+    box.appendChild(sent);
+
+    if (s.notTaken.length) {
+        const nt = el('div', null, 'rv-block');
+        nt.appendChild(el('h6', 'Rule transactions in a block that the network did not take'));
+        for (const r of s.notTaken) nt.appendChild(ruleBox(r));
+        box.appendChild(nt);
+    }
+
+    const lim = el('details', null, 'rv-block small');
+    lim.appendChild(el('summary', 'What this answer does not establish'));
+    const ul = el('ul');
+    for (const l of s.limits) ul.appendChild(el('li', l));
+    lim.appendChild(ul);
+    box.appendChild(lim);
+}
+
+function requestRulesView(address) {
+    const blockInput = document.getElementById('rv-block');
+    let a = String(address || '').trim();
+    if (!a && currentKeyPair) a = bytesToHex(currentKeyPair.pub);
+    const built = rulesViewCommand(a, blockInput ? blockInput.value : '');
+    if (built.error) {
+        renderRulesViewError('', built.error);
+        return;
+    }
+    const addrInput = document.getElementById('rv-address');
+    if (addrInput && !addrInput.value.trim()) addrInput.value = a;
+    const box = document.getElementById('rv-result');
+    if (box) box.textContent = 'Asking the node…';
+    sendRpc(built.command);
+}
+
+function initRulesPanel() {
+    const addrInput = document.getElementById('rv-address');
+    const mine = document.getElementById('btn-rv-mine');
+    const show = document.getElementById('btn-rv-show');
+    const fromRecipient = document.getElementById('btn-rv-recipient');
+    if (mine) mine.addEventListener('click', () => {
+        if (!currentKeyPair) {
+            renderRulesViewError('', 'No wallet loaded.');
+            return;
+        }
+        if (addrInput) addrInput.value = bytesToHex(currentKeyPair.pub);
+        requestRulesView(addrInput ? addrInput.value : '');
+    });
+    if (show) show.addEventListener('click', () => requestRulesView(addrInput ? addrInput.value : ''));
+    if (fromRecipient) fromRecipient.addEventListener('click', () => {
+        const r = txRecipient ? txRecipient.value.trim() : '';
+        if (!r) {
+            log('Enter or pick a recipient first.', 'warn');
+            return;
+        }
+        if (addrInput) addrInput.value = r;
+        const panel = document.getElementById('rules-panel');
+        if (panel) panel.scrollIntoView({ behavior: 'smooth' });
+        requestRulesView(r);
+    });
+}
+
+// ==========================================
 
 // Call this function when the window loads
 window.addEventListener('load', () => {
     initRuleTemplates();
     initGovRuleTemplates();
     initPolicyPanel();
+    initRulesPanel();
     if (btnRefreshProposals) btnRefreshProposals.addEventListener('click', refreshGovernanceAdvisory);
     if (btnClearSelection) btnClearSelection.addEventListener('click', clearProposalSelection);
 
