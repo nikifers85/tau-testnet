@@ -2,7 +2,7 @@
 
 The order the view would land in after approval, each commit with what it makes
 answerable and what tests it. The prototype on `feat/rules-view-main` holds the
-code and the tests for commits 1 to 9. Read-cost commits come with the view (2
+code and the tests for every commit. Read-cost commits come with the view (2
 and 3), not after it. Nothing on the apply path changes in any of them; commit 7
 writes one derived record inside the commit transaction, under a savepoint.
 
@@ -17,4 +17,4 @@ writes one derived record inside the commit transaction, under a savepoint.
 | 7 | `db._record_clause_history` at commit and per replayed block in a rebuild, `db.clause_registry_at`, the fold checked against the recorded root | the account's rules at an earlier block | unit: fold, forged change, injected fault, rebuild; e2e after a reorganisation |
 | 8 | `getrules [<address>\|all] [<block>] [full]` over RPC, in `_EXPENSIVE_COMMANDS`; `tau-testnet rule active` | the answer over the normal interfaces | unit: arguments and codes; CLI test; e2e on two nodes; scale by transactions |
 | 9 | `docs/rules_in_force.md` | how to read it | none |
-| 10 | Web wallet: a "Rules on this account" panel that sends `getrules <address>` and shows policy parts, the authority chain and each shared rule with `enforced` | the answer in the wallet | `tests/test_web_wallet_examples.py` case; not in the prototype |
+| 10 | Web wallet: the "Rules on an Account" panel (`rulesViewCommand`, `rulesViewSummary`, `renderRulesView`) and a button by the recipient field | the answer in the wallet, for one's own account and the other side of a payment | `tests/test_web_wallet_rules_view.py` (node, on two answers from live nodes); e2e: the wallet's code reads the live answers |

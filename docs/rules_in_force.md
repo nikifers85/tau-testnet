@@ -14,6 +14,24 @@ The command is read-only and is listed in `_EXPENSIVE_COMMANDS`. Any node gives
 the same text and statuses for the same block; a verdict is the engine's, so
 two nodes that both have one have the same one.
 
+## In the web wallet
+
+The panel "Rules on an Account" sends `getrules <account> [<block>]` for the
+wallet's own account (button "My account") or any other, and shows:
+
+- what a transfer from the account must pass: the shared rules (collapsed, with
+  their revision) and each policy part, and that every part must allow it;
+- who can change the policy: the authority rules, and what judges each one;
+- each rule the account sent, with the node's verdict as one word (Enforced,
+  Partly enforced, Not enforced, Unknown), what became of it, and the
+  transactions that replaced it;
+- rule transactions in a block that the network did not take;
+- what the answer does not establish.
+
+The button "Rules on this account" by the recipient field opens the same panel
+on the other side of a payment. The wallet shows the node's answer as text and
+works nothing out itself.
+
 ## How the answer is computed
 
 1. **One read, by key.** Under the db lock: the block's `block_commits_v1`
@@ -214,6 +232,8 @@ alternative of a unit added in the same step stays with its owner.
   engine): another builder's block with rejected rule transactions; a query in
   the middle of a rebuild.
 - `tests/test_cli_rule.py`: `tau-testnet rule active`.
+- `tests/test_web_wallet_rules_view.py`: the wallet's panel, run in node on two
+  answers the live nodes gave.
 - `scripts/e2e_rules_at_block.py` (two nodes, real engine): earlier blocks,
   the registry at an earlier block, policy parts, the engine's verdict,
   sender and transaction, account view, restart, follower, reorganisation over

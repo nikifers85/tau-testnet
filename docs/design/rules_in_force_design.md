@@ -1,6 +1,6 @@
 ## Bounty 02: the design as it stands, in one text
 
-This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 19 Dec for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage but the last one (§10): [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) with the code at `2d0a22b`; [public run 50465043973](https://github.com/nikifers85/tau-testnet/actions/runs/50465043973) passed every step of it, in main's docker image.
+This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 19 Dec, and added the web wallet's panel the same day, for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage, the web wallet's panel included (§10): [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) with the code at `7e1cd7f`; [public run 50510322292](https://github.com/nikifers85/tau-testnet/actions/runs/50510322292) passed every step of it, in main's docker image.
 
 **In one paragraph.** `getrules` answers, for any canonical block, what the engine runs and what became of every rule. The text comes from an engine: the committed journal is replayed in a separate worker, and every replayed entry must reproduce the fingerprint the node committed. Each rule gets a status read from that text, and a verdict asked of the engine itself: does the specification it runs imply the rule as it was sent? With an address, the answer adds the account's own rules outside the shared specification: its policy parts and its authority chain, at the tip or at an earlier block.
 
@@ -44,9 +44,9 @@ and the `registry` part for another account, which set two policy parts:
 | Criterion | Answer |
 |---|---|
 | Design first | Interface §1, architecture §2 to §5, persistent state §6, dependencies §7. Approval before any pull request. |
-| Complete integration | `getrules` over the node's RPC and the client (§1), answered by the real engine in a worker (§2); run end to end on two live nodes (§9). |
+| Complete integration | `getrules` over the node's RPC, the client and the web wallet (§1), answered by the real engine in a worker (§2); run end to end on two live nodes, with the wallet's own code reading their answers (§9). |
 | Reliable operation | Named tests for restart, replay and reorganisation, and what each checks (§9); costs as functions of what grows, with measured constants (§8). |
-| Clear scope | The stages, and the one that is not built (§10); what the answer does not establish (§11). |
+| Clear scope | The stages, each built in the prototype, and what is out of scope (§10); what the answer does not establish (§11). |
 | Actual effective rules | The specification the engine runs after a block; per rule, its status and the engine's verdict; rules that changed nothing, were replaced in part or in whole, or sit in a canonical block without having been taken (§3). |
 | Authoritative results | Nothing stored is reported as the answer: a verified replay (§2), the engine's own verdict (§3), the committed registry checked against its root (§4). |
 | Useful answers | By account, at any canonical block, with status, partial replacement, the transaction that replaced, and the limits the answer states (§1, §3, §4, §11). |
@@ -81,7 +81,9 @@ Read-only, over the node's normal RPC (TCP and WebSocket), listed in `_EXPENSIVE
 
 Errors: `NOT_FOUND` (unknown block), `NOT_CANONICAL` (a block off the canonical chain), `VIEW_UNAVAILABLE` with its reason (no commit record, links that do not verify, a replay that fails or diverges, a bound of §8).
 
-**Both sides of a payment.** Main checks a transfer against the shared spec and against the sender's policy parts: it passes only if every part allows it. Both sides read those conditions with the same call, from any node, with no key: `getrules <sender address>`, at the tip or at the block of the payment. The `sha256` of a part is the `clause_sha256` main reports for it in `getapprovalslots`, so a counterparty can compare a part with the clause it expects. The answer is the state after a block; inside a block, `tx_index` orders a rule against a payment.
+**In the web wallet.** A panel, "Rules on an Account", sends `getrules <account> [<block>]` for the wallet's own account or any other. It shows what a transfer from that account must pass (the shared rules and every policy part), who can change the policy, and each rule the account sent with its `enforced` word: Enforced, Partly enforced, Not enforced or Unknown, with the reason when the engine gave no verdict. It shows the node's answer, as text, and works nothing out itself.
+
+**Both sides of a payment.** Main checks a transfer against the shared spec and against the sender's policy parts: it passes only if every part allows it. Both sides read those conditions with the same call, from any node, with no key: `getrules <sender address>`, at the tip or at the block of the payment. In the wallet, a button by the recipient field opens the same panel on the other side of the payment. The `sha256` of a part is the `clause_sha256` main reports for it in `getapprovalslots`, so a counterparty can compare a part with the clause it expects. The answer is the state after a block; inside a block, `tx_index` orders a rule against a payment.
 
 ### 2. Where the answer comes from
 
@@ -192,7 +194,7 @@ Kept in memory, all bounded: 16 replays, 512 verdicts, the rule entries of 4 sli
 
 - **Of main:** the commit records and the committed journal (`block_commits_v1`, `tau_journal_v1`, `tau_journal.verify_entries` and `compare`); the worker session and the representation plan (`tau_session.WorkerSession`, `tau_reconstruction.RepresentationPlan`); `ClauseRegistry`, `tau_defs.policy_part` and `authority_level`; `counts_toward_shared_budget`; `chain_state.get_committed_head_hash`.
 - **Of the engine:** tau-lang v0.8.6 as pinned. Two read-only worker operations are added to main's worker protocol: `spec` (the text the interpreter runs) and `valid` (`tau.valid` of a formula). Neither changes an interpreter, and only the view's own worker is asked. No engine change and no new Python dependency.
-- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the three indexes, the derived record); `chain_state.py` (the rebuild loop records each replayed block); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
+- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the three indexes, the derived record); `chain_state.py` (the rebuild loop records each replayed block); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`); `web-wallet/index.html`, `app.js` and `style.css` (the panel). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
 
 ### 8. Costs, as functions of what grows
 
@@ -235,7 +237,7 @@ Bounds, each answered with `VIEW_UNAVAILABLE` and its reason rather than run pas
 
 ### 9. Test plan
 
-Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.py` (real engine), `tests/test_rules_view_node_native.py` (the node's own block path, real engine) and `tests/test_cli_rule.py`, and two scripts on live nodes (`scripts/e2e_rules_at_block.py`, two nodes; `scripts/scale_rules_at_block.py`, one), all in the branch. Results on that code: 65 tests without the engine, 21 on the real engine, 3 on the node's block path with the real engine, and the client test, all passing; two live nodes, 94 of 94 checks; the cost run, 14 of 14. Main's own suites on the merged tree: the unit suite, 7,699 passed and 6 skipped; the 35 files of its real-Tau list, 377 passed. The same, in the public run linked above, on GitHub's runner in main's docker image: our tests 65 and 24 passed (3 mock skips), two nodes 94 of 94, the cost run 14 of 14, main's real-Tau list 377 passed, main's unit job 7,299 passed.
+Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.py` (real engine), `tests/test_rules_view_node_native.py` (the node's own block path, real engine), `tests/test_cli_rule.py` and `tests/test_web_wallet_rules_view.py` (the wallet's panel, run in node on two answers the live nodes gave), and two scripts on live nodes (`scripts/e2e_rules_at_block.py`, two nodes; `scripts/scale_rules_at_block.py`, one), all in the branch. Results on that code: 65 tests without the engine, 21 on the real engine, 3 on the node's block path with the real engine, 9 for the wallet's panel and the client test, all passing; two live nodes, 97 of 97 checks; the cost run, 14 of 14. In the public run linked above, on GitHub's runner in main's docker image: our tests 65 and 24 passed (3 mock skips), two nodes 97 of 97, the cost run 14 of 14, main's real-Tau list 377 passed, and main's unit job 7,308 passed, the 9 wallet tests among them.
 
 **Restart**
 
@@ -282,6 +284,8 @@ Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.p
 | e2e `governance activation` | A, B, B, A read `partially_displaced`, `displaced`, `no_change`, `in_force`; after the activation B's part is in force again; the block before still answers A |
 | e2e account view | an account's two rules; another account's policy parts 1 and 2 with the bodies main's own `getruleoffers` lists; one part at the block before, folded and root-checked |
 | `test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap`, `test_a_fold_that_does_not_reproduce_the_recorded_root_is_not_an_answer` | the write on the commit path is isolated; a forged change is caught by the root |
+| e2e `the web wallet's code reads the live answers` | the wallet's own functions read the live nodes' answers: each of an account's rules with the node's verdict; another account's two policy parts and that a transfer must pass both |
+| `tests/test_web_wallet_rules_view.py` | the panel on two real answers: the verdict on each rule, policy parts, who judges each change, a missing verdict with its reason, an account part the node cannot give; everything from the chain is shown as text, never as markup |
 | `tests/test_cli_rule.py::test_rule_active_calls_getrules` | the client sends the command for an account, a key, a block, `--full` |
 
 To reproduce, from the branch with the pinned engine built: `python -m pytest tests/test_rules_view.py tests/test_rules_view_native.py tests/test_rules_view_node_native.py -p no:asyncio`; `python scripts/e2e_rules_at_block.py provision --dir D && python scripts/e2e_rules_at_block.py run --dir D`; the same two steps with `scripts/scale_rules_at_block.py`.
@@ -301,7 +305,7 @@ Nothing on the apply path changes in any stage. Stage 7 writes one derived recor
 | 7 | registry changes and root recorded at commit and in a rebuild; `clause_registry_at` | the account's rules at an earlier block | yes |
 | 8 | `getrules` over RPC; `tau-testnet rule active` | the answer over the normal interfaces | yes |
 | 9 | `docs/rules_in_force.md` | how to read it | yes |
-| 10 | web wallet: a "Rules on this account" panel that sends `getrules <address>` and shows the policy parts, the authority chain and each shared rule with `enforced` | the answer in the wallet | **no**: not built |
+| 10 | web wallet: the "Rules on an Account" panel (§1) | the answer in the wallet, for one's own account and for the other side of a payment | yes |
 
 Out of scope: a proof for a light client (it would need a committed root of the journal, a consensus change); rules still in the mempool; an index of transactions by sender.
 
@@ -327,5 +331,5 @@ Out of scope: a proof for a light client (it would need a committed root of the 
 - **New: the engine's verdict per rule** (`implied`, `enforced`, §3), with its bounds, and the case that shows a status alone is not enough: a rule that reads `in_force` and is not implied.
 - **New: policy parts** in the account view (§4), now on main, and how both sides of a payment read them (§1).
 - **Changed: the reads.** The slice was read whole under the db lock on every call; it is now link-checked as a stream in bounded holds, and the point reached is remembered (§2). A replay is kept by its last rule entry, so a block of transfers costs no replay. The commit record was found by a scan of one row per block (13 ms at 100,000 blocks) and an orphan by a walk from the head; both are lookups now. At the tip the registry was read whole; the account's rows are read by key.
-- **Added:** the client command (§1); persistent state with measured sizes (§6); dependencies (§7); costs as functions (§8); the named test plan (§9); the stage that is not built (§10); the bound on rule entries and on the answers held for a rebuild (§8, §6).
+- **Added:** the client command (§1); persistent state with measured sizes (§6); dependencies (§7); costs as functions (§8); the named test plan (§9); the web wallet's panel (§1, §10); the bound on rule entries and on the answers held for a rebuild (§8, §6).
 - **Decided:** the three questions (§12).
