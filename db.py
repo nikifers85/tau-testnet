@@ -264,6 +264,10 @@ def init_db():
                     committed_at INTEGER NOT NULL
                 );
             ''')
+            # getrules (bounty 02): a block's commit record is found by the
+            # block's hash, so that read must not scan one row per block.
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_block_commits_tip '
+                         'ON block_commits_v1(tip);')
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS mempool (
                     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -941,17 +945,19 @@ def committed_view_at(ref):
     """The committed journal as it stood after one canonical block (bounty 02).
 
     `ref` is a block hash or a height (int or decimal string). Read under ONE
-    lock, so the canonical check, the block's commit record and the journal
-    slice describe the same committed state. The slice runs from the last RESET
-    at or before the block's journal head to that head -- all a replay needs
-    (`start_at_last_reset`) -- so the time the lock is held does not grow with
-    the chain, only with the entries since the last activation.
+    lock, so the canonical check, the block's commit record and the bounds of
+    the journal slice describe the same committed state. The slice runs from
+    the last RESET at or before the block's journal head to that head -- all a
+    replay needs (`start_at_last_reset`). Only its bounds are read here, by
+    key: the time the lock is held does not grow with the chain or with the
+    journal. The rows are read by `journal_rows`, a bounded run per lock hold.
 
     Returns a dict with ``status``:
 
     * ``ok`` -- ``block_hash``, ``height``, ``head_height``, ``commit``,
-      ``head_seq``, ``rows`` (the slice, each with its ``tip``) and
-      ``starts_at_reset``;
+      ``head_seq`` and ``head_tip`` (the entry the block's journal head names
+      and its block), ``first_seq`` and ``first_prev`` (where the slice starts
+      and the link before it) and ``starts_at_reset``;
     * ``unknown_block`` / ``not_canonical`` -- nothing to answer from;
     * ``not_committed`` -- canonical, but its commit record is absent (the
       journal is being rebuilt, or the chain predates the journal).
@@ -973,8 +979,11 @@ def committed_view_at(ref):
         # A commit record exists only for a block on the canonical chain: a
         # reorganisation rebuilds from genesis and deletes every record first
         # (reset_committed_journal). So the record is the canonical index, read
-        # by key, and nothing walks the chain while the lock is held. The walk
-        # runs only to explain a block WITHOUT a record.
+        # by key, and nothing walks the chain while the lock is held. A block
+        # WITHOUT a record is explained by key too: if another block holds its
+        # height with a record, it is off the canonical chain; if none does,
+        # the records of that height are not there (a rebuild, or a chain that
+        # predates the journal) and the block is not committed.
         if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit() and len(ref) < 20):
             height = int(ref)
             c = cur.execute(
@@ -997,8 +1006,10 @@ def committed_view_at(ref):
                 f'SELECT {cols} FROM block_commits_v1 c WHERE c.tip = ? '
                 'ORDER BY c.committed_at DESC, c.rowid DESC LIMIT 1', (block_hash,)).fetchone()
             if c is None:
-                canonical, head_height = _canonical_confirmation_locked(cur, block_hash, height)
-                if not canonical:
+                held = cur.execute(
+                    'SELECT 1 FROM blocks b JOIN block_commits_v1 c ON c.tip = b.block_hash '
+                    'WHERE b.block_number = ? LIMIT 1', (height,)).fetchone()
+                if held is not None or height > head_height:
                     return {"status": "not_canonical", "block_hash": block_hash,
                             "height": height, "head_height": head_height}
         missing = {"status": "not_committed", "block_hash": block_hash,
@@ -1016,24 +1027,52 @@ def committed_view_at(ref):
         r = cur.execute("SELECT MAX(seq) FROM tau_journal_v1 WHERE kind = 'reset' AND seq <= ?",
                         (head_seq,)).fetchone()
         first = int(r[0]) if r and r[0] is not None else 1
-        cur.execute(
-            'SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
-            'units, outcome, result_fp, identity, prev, link, tip FROM tau_journal_v1 '
-            'WHERE seq BETWEEN ? AND ? ORDER BY seq', (first, head_seq))
-        rows = []
-        for r in cur.fetchall():
-            rows.append({
-                "seq": int(r[0]), "kind": r[1], "phase": r[2], "rule_text": r[3],
-                "inputs": json.loads(r[4] or "{}"), "target": r[5],
-                "accumulate": bool(r[6]),
-                "units": [tuple(u) for u in json.loads(r[7] or "[]")],
-                "outcome": r[8], "result_fingerprint": r[9],
-                "identity": json.loads(r[10]) if r[10] else None,
-                "prev": r[11], "link": r[12], "tip": r[13],
-            })
+        f = cur.execute("SELECT kind, prev FROM tau_journal_v1 WHERE seq = ?", (first,)).fetchone()
+        if f is None:
+            return dict(missing, reason="the committed journal does not hold the start of the slice")
+        t = cur.execute("SELECT tip FROM tau_journal_v1 WHERE seq = ?", (head_seq,)).fetchone()
         return {"status": "ok", "block_hash": block_hash, "height": height,
                 "head_height": head_height, "commit": commit, "head_seq": head_seq,
-                "rows": rows, "starts_at_reset": first > 1 or (rows and rows[0]["kind"] == "reset")}
+                "head_tip": t[0] if t else None, "first_seq": first, "first_prev": f[1],
+                "starts_at_reset": bool(first > 1 or f[0] == "reset")}
+
+
+def journal_rows(after_seq: int, through_seq: int, limit=None) -> list:
+    """Committed journal rows with ``after_seq < seq <= through_seq``, in order,
+    at most `limit` of them, read in one lock hold (bounty 02). The caller reads
+    a long run as several bounded holds and checks that the links chain across
+    them, so a journal rebuilt between two holds is noticed, not mixed."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    sql = ('SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
+           'units, outcome, result_fp, identity, prev, link, tip FROM tau_journal_v1 '
+           'WHERE seq > ? AND seq <= ? ORDER BY seq')
+    args = [int(after_seq), int(through_seq)]
+    if limit is not None:
+        sql += ' LIMIT ?'
+        args.append(int(limit))
+    with _db_lock:
+        fetched = _db_conn.execute(sql, args).fetchall()
+    return [{
+        "seq": int(r[0]), "kind": r[1], "phase": r[2], "rule_text": r[3],
+        "inputs": json.loads(r[4] or "{}"), "target": r[5],
+        "accumulate": bool(r[6]),
+        "units": [tuple(u) for u in json.loads(r[7] or "[]")],
+        "outcome": r[8], "result_fingerprint": r[9],
+        "identity": json.loads(r[10]) if r[10] else None,
+        "prev": r[11], "link": r[12], "tip": r[13],
+    } for r in fetched]
+
+
+def journal_link_at(seq: int):
+    """The link of the committed journal entry at `seq`, or None (bounty 02)."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        r = _db_conn.execute("SELECT link FROM tau_journal_v1 WHERE seq = ?", (int(seq),)).fetchone()
+    return r[0] if r else None
 
 
 def journal_revisions_through(head_seq: int, head_link: str):
@@ -3326,6 +3365,42 @@ def load_rule_clauses() -> List[Dict]:
             }
             for row in cur.fetchall()
         ]
+
+def account_rule_clauses(acceptor_pubkey: str, block_hash: str = None) -> tuple:
+    """One account's accepted clauses, read by key, and the registry root
+    recorded for `block_hash` when one is given (bounty 02). The read does not
+    grow with the registry: `rule_clauses_v1` is keyed by account and stream,
+    and the root is the one recorded when that block was committed."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT target_stream, clause_body FROM rule_clauses_v1 '
+            'WHERE acceptor_pubkey = ? ORDER BY target_stream', (acceptor_pubkey,)).fetchall()
+        root = None
+        if block_hash:
+            r = _db_conn.execute('SELECT root FROM rule_clause_roots_v1 WHERE block_hash = ?',
+                                 (block_hash,)).fetchone()
+            root = r[0] if r else None
+    return {(acceptor_pubkey, int(stream)): body or "" for stream, body in rows}, root
+
+
+def account_rule_change_requests(sender_pubkey: str) -> list:
+    """The rule-change requests one account sent, in every status, read by the
+    index on sender (bounty 02)."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT request_id, kind, part, ready, created_height, expire_at_height, '
+            'status, failure_reason FROM rule_change_requests_v1 '
+            'WHERE sender_pubkey = ?', (sender_pubkey,)).fetchall()
+    # Ordered here, not in SQL: asked to order by id, the planner may walk the
+    # whole table in id order instead of using the index on sender.
+    return [{"request_id": r[0], "kind": int(r[1]), "part": int(r[2]), "ready": int(r[3]),
+             "created_height": int(r[4]), "expire_at_height": int(r[5]),
+             "status": int(r[6]), "failure_reason": r[7] or ""} for r in sorted(rows)]
+
 
 def load_rule_clauses_token() -> str | None:
     """Token naming the registry state the clause table currently holds."""

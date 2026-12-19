@@ -2,21 +2,34 @@
 
 ```
 getrules [<address>|all] [<block_hash>|<height>] [full]
+tau-testnet rule active [<address>] [--key NAME] [--block <hash|height>] [--full]
 ```
 
 Answers what the engine runs after a canonical block and what became of every
-rule: defaults are every rule, the canonical tip, and the rules-only replay.
-With an address, the per-rule list is narrowed to the rules that account sent,
-and its own rules outside the shared spec (o5 policy, authority chain) are added.
+rule. Defaults: every rule, the canonical tip, the rules-only replay. With an
+address, the per-rule list is narrowed to the rules that account sent, and its
+own rules outside the shared spec (policy parts, authority chain) are added.
+
+The command is read-only and is listed in `_EXPENSIVE_COMMANDS`. Any node gives
+the same text and statuses for the same block; a verdict is the engine's, so
+two nodes that both have one have the same one.
 
 ## How the answer is computed
 
 1. **One read, by key.** Under the db lock: the block's `block_commits_v1`
-   record, and the committed journal from the last RESET at or before the
-   record's `journal_head` to that head. A commit record exists only for a block
-   on the canonical chain (a reorganisation deletes every record and rebuilds),
-   so nothing walks the chain while the lock is held.
-2. **Hash links** of that slice are checked up to `journal_head`.
+   record, through an index on the block's hash, and the bounds of its journal
+   slice, from the last RESET at or before the record's `journal_head` to that
+   head. A commit record exists only for a block on the canonical chain (a
+   reorganisation deletes every record and rebuilds), so nothing walks the
+   chain and the hold does not grow with the chain or the journal. A block
+   without a record is off the canonical chain when another block holds its
+   height with a record, and not committed when none does.
+2. **Hash links, as a stream.** The slice is read `TAU_RULES_VIEW_LINK_CHUNK`
+   rows (5000) per hold of the db lock. Each entry must follow the one before
+   it and carry the digest of its own content, up to `journal_head`. Nothing of
+   a step is kept. The entry reached is remembered with its link; the link is
+   read back before it is used again, so a rebuilt journal is checked from its
+   start, and a later answer checks only the entries added since.
 3. **Replay in a separate worker** at the program baseline, in the canonical
    representation: the block's stored plan with every interned stream made
    plain, so the engine prints full-width text and no node's id allocation
@@ -24,8 +37,10 @@ and its own rules outside the shared spec (o5 policy, authority chain) are added
    compared with the committed one, and the replayed `spec_revision` with the
    commit record's. After every rule, and every unit a RESET re-applies, the
    worker's `current_spec()` is read.
-4. The worker is disposed. The live evaluator is never queried and no stored
-   text is reported as the answer.
+4. **The engine's verdict per rule.** In the same worker, for every rule of the
+   slice: is `(running spec) -> (rule as sent)` valid? The worker is then
+   disposed. The live evaluator is never queried and no stored text is reported
+   as the answer.
 
 **Rules only, by default.** Only RESET and REVISION entries are replayed. Main
 refuses any rule text that reads another step, so the spec a rule leaves does
@@ -35,34 +50,48 @@ replayed revision must reproduce its committed fingerprint, and the final
 would have advanced it). If either fails, every entry is replayed instead.
 `full` asks for that replay directly; the e2e compares the two.
 
-The replay is cached by journal head, sequence and the head entry's block. One
-replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
+**What is kept.** A rules-only replay is decided by the rule entries alone, so
+it is kept by the last of them. A block that added steps and no rule is
+answered from the replay already made, once its links are checked and its
+commit record carries the spec revision that replay reached; if it carries
+another, every entry is replayed. A replay of every entry is kept by the head
+it ran to. One replay runs at a time.
 
 ## Fields
 
 - `block_hash`, `height`, `head_height`, `journal_head`, `journal_sequence`.
-- `verified`: the replay mode, the entries replayed, and what was checked.
+- `verified`: the replay mode, the entries replayed, what was checked, and
+  `links` (entries link-checked for this answer, and the seconds it took).
+- `cached`: the replay was already made; `held`: the answer kept for a rebuild.
 - `running_spec`: `text` (canonical), `text_sha256`, `spec_revision` and
   `time_point` (the block's commit record), `mode`, `replayed_entries`,
-  `replay_seconds`, `replay_started_at_reset`.
+  `replay_seconds`, `implied_questions`, `implied_seconds`,
+  `replay_started_at_reset`.
 - `units`: each top-level conjunct of the text, with `owner_seq` (the journal
   entry after which it last appeared; 0 for the program baseline) and, for a
   unit a RESET re-applied, `reinitialized_from`.
 - `revisions`: every REVISION up to the block, with
   - `origin`: `genesis`, `transaction` or `governance_activation`;
   - `submitter`, `tx_hash`, `tx_index`, `attribution`: the transaction that
-    carried the rule, found by position in its canonical block (the k-th
-    shared-spec rule of the block is the k-th REVISION the journal records for
-    it; the texts must also be equal, else `unmatched`);
+    carried the rule, found by aligning the block's rule transactions with the
+    journal entries of that block, in order and text for text (`unmatched` when
+    none carries it, `ambiguous` when two equal texts cannot be told apart);
   - `outcome`: the engine's;
   - `status`, `owns`, `kept_inside` (conjuncts the engine keeps for the rule
     inside an alternative of a later, guarded rule), `displaced_by`;
+  - `implied`: `{"value": true | false | null, "reason"?}`, the engine's
+    verdict on the running spec implying the rule as sent;
+  - `enforced`: `yes`, `in_part`, `no` or `unknown` (below);
   and every RESET with `reinitialized_from`.
 - `not_taken`: rule transactions in canonical blocks with no journal entry
-  (apply rejected them before the engine was asked), with hash and sender.
+  (apply rejected them), with hash, sender, `implied` and `enforced`.
 - `registry` (with an address): `chain` lists R0 (the o5 policy) to R(top), each
   with body, sha256 and `judged_by` (`R(min(level + 1, top))`, or nothing when
-  the account has no authority rule), plus the account's rule-change requests.
+  the account has no authority rule); `policy_parts` lists parts 1 to 4 with
+  stream, body, sha256, `judged_by` and `judge_reads_part_on`;
+  `transfer_passes_when`; `root` (at the tip, the registry root recorded when
+  the head was committed); the account's rule-change requests (tip only). At
+  the tip the account's rows are read by key.
 - `limits`: what the answer does not establish.
 
 `status` is read from the spec the engine runs, not from the outcome:
@@ -70,17 +99,51 @@ replay runs at a time, and the command is in `_EXPENSIVE_COMMANDS`.
 | status | meaning |
 |---|---|
 | `in_force` | the rule still owns every conjunct it introduced |
-| `partially_displaced` | it owns some; `displaced_by` names the rules that removed the others |
+| `partially_displaced` | it owns some, or the engine keeps one inside an alternative; `displaced_by` names the rules that removed the others |
 | `displaced` | it owns none |
 | `no_change` | it introduced no conjunct (a resend; the engine still reports `ACCEPTED_CHANGED`) |
 | `refused` | a journal entry that carries a rejected revision; a node's committed journal has none (a rejected rule transaction leaves no entry and is under `not_taken`) |
 | `reinitialized` | it precedes the last RESET, whose units are listed |
 
+`status` says what became of the conjuncts a rule added. `implied` says whether
+the spec still implies what the rule asked. They differ in both directions:
+
+- after `o31 > 3` and `o31 < 10`, the rule `o31 = 5` leaves only `o31 = 5`: the
+  first two read `displaced` and `implied: true`;
+- after `o34 > 3`, the rule `o34 > 3 && o35 = 9` adds `o35 = 9` alone; when
+  `o34 = 2` then removes `o34 > 3`, the second rule still reads `in_force` (it
+  owns all it added) and `implied: false`.
+
+`enforced` is the one word a wallet can show:
+
+| enforced | when |
+|---|---|
+| `yes` | the engine says the running spec implies the rule as sent |
+| `in_part` | it does not, and the rule still owns a conjunct or the engine keeps one inside an alternative |
+| `no` | it does not, and nothing of the rule is left |
+| `unknown` | the engine gave no verdict; `implied.reason` says why |
+
+`implied` is said of the formula the engine prints, not of what the evaluator
+does at one step: where the spec holds alternatives, a rule that follows from
+one of them only reads `implied: false`, with `kept_inside` naming where the
+engine keeps it.
+
+## Both sides of a payment
+
+A transfer is checked against the shared spec and against the sender's policy
+parts: it passes only if every part allows it. Either side reads the same
+conditions from any node: `getrules <sender address>` gives the sender's policy
+parts and authority chain beside the shared spec, at the tip or at the block of
+the payment. The `sha256` of a part is the `clause_sha256` main reports for it
+in `getapprovalslots`, so a counterparty can compare it with the clause it
+expects. Within a block, `tx_index` orders a rule against a payment.
+
 ## Errors
 
 `NOT_FOUND` (unknown block), `NOT_CANONICAL` (a block off the canonical chain),
-`VIEW_UNAVAILABLE` (no commit record, e.g. while the journal is rebuilt; a
-replay that fails or diverges; the journal changed during the read).
+`VIEW_UNAVAILABLE` (no commit record, e.g. while the journal is rebuilt; links
+that do not verify; a replay that fails or diverges; a bound below; the journal
+changed during the read).
 
 ## Units
 
@@ -93,8 +156,23 @@ alternative of a unit added in the same step stays with its owner.
 
 ## Bounds and rebuilds
 
-- A full replay over `TAU_RULES_VIEW_FULL_MAX` entries (1000) is not run, as a
-  fallback or on request: `VIEW_UNAVAILABLE`.
+| Setting | Default | Bounds |
+|---|---|---|
+| `TAU_RULES_VIEW_FULL_MAX` | 1000 | entries a full replay runs; over it `VIEW_UNAVAILABLE`, as a fallback or on request |
+| `TAU_RULES_VIEW_RULES_MAX` | 1000 | rule entries since the last RESET a rules-only replay runs |
+| `TAU_RULES_VIEW_LINK_CHUNK` | 5000 | journal rows read per hold of the db lock |
+| `TAU_RULES_VIEW_IMPLIED_MAX` | 32 | questions one answer asks the engine |
+| `TAU_RULES_VIEW_IMPLIED_TIMEOUT` | 5 | seconds one question may take |
+| `TAU_RULES_VIEW_IMPLIED_BUDGET` | 10 | seconds all the questions of one answer may take |
+| `TAU_RULES_VIEW_IMPLIED_RETRY` | 600 | seconds before a question that got no verdict in time is asked again |
+
+- The engine cannot be stopped, so a question with no verdict in time costs the
+  worker that was asked. The text, the units and their owners are read before
+  the first question, so the answer stands; the rule reads `implied: null` with
+  the reason, and `enforced: unknown`. A later answer asks what an earlier one
+  did not. A verdict is kept by the spec and the rule it was given for.
+- Kept in memory: 16 replays, 512 verdicts, the rule entries of 4 slices, the
+  rule transactions of 1024 blocks, 64 answers held for a rebuild.
 - The tip is main's last committed head. While a rebuild runs, the view returns
   the answer it last computed for that head, marked `held`; anything else is
   `VIEW_UNAVAILABLE` until re-committed.
@@ -103,33 +181,42 @@ alternative of a unit added in the same step stays with its owner.
 
 ## Limits
 
-- Ownership is read from the engine's text. The engine can drop conjuncts a new
-  rule implies (`o31 > 3`, `o31 < 10`, then `o31 = 5` leaves `o31 = 5`); those
-  rules read `displaced` although what they asked still holds.
+- `status`, `owns` and `displaced_by` are read from the engine's text; `implied`
+  is the engine's verdict on the formula. Neither says what the evaluator does
+  at one step.
 - A rule kept inside an alternative is recognised when its conjunct appears
   there as printed before.
-- `not_taken` gives no reason, and does not say whether the engine was asked;
-  a rule refused at admission is not listed.
+- `not_taken` is found by aligning a block's rule transactions with the journal
+  entries of that block, so it covers the blocks in which at least one rule was
+  taken. It gives no reason and does not say whether the engine was asked. A
+  rule refused at admission never reaches a block and is not listed.
 - `registry` at an earlier block is folded from the changes recorded at each
   commit (`rule_clause_changes_v1`) and checked against the root recorded for
   that block (`rule_clause_roots_v1`); if the check fails, or a commit could not
   record its changes, it says it is not available. The record is written under
   a savepoint, so a fault in it never changes a commit. Rule-change requests
   are listed at the tip only.
+- The answer is per block: it is the state after the block's last transaction.
 - Computed by the node from committed history; not proven to a light client.
 
 ## Tests
 
 - `tests/test_rules_view.py` (no engine): conjuncts, status, canonical plan,
-  attribution, registry chain, the storage read, the command.
+  attribution, registry chain and policy parts, the storage read, the link
+  check as a stream, the replay kept by its rule entries, the bounds of the
+  questions, the registry history, the command.
 - `tests/test_rules_view_native.py` (real engine): rules-only equals full
-  replay, canonical text, ownership, refusals of a changed fingerprint, a wrong
-  `spec_revision`, a wrong head and a broken link.
+  replay, the rule entries alone equal the whole slice, canonical text,
+  ownership, the engine's verdict per rule, a question with no verdict in time,
+  refusals of a changed fingerprint, a wrong `spec_revision`, a wrong head and a
+  broken link.
 - `tests/test_rules_view_node_native.py` (the node's own block path, real
   engine): another builder's block with rejected rule transactions; a query in
   the middle of a rebuild.
+- `tests/test_cli_rule.py`: `tau-testnet rule active`.
 - `scripts/e2e_rules_at_block.py` (two nodes, real engine): earlier blocks,
-  the registry at an earlier block,
+  the registry at an earlier block, policy parts, the engine's verdict,
   sender and transaction, account view, restart, follower, reorganisation over
-  p2p, a resend, a refused rule, a governance activation.
-- `scripts/scale_rules_at_block.py`: cost as the journal grows.
+  p2p, a resend, a refused rule, a governance activation, a block of steps only.
+- `scripts/scale_rules_at_block.py`: cost as the journal grows, and after a
+  restart.

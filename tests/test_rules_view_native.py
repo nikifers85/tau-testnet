@@ -311,3 +311,43 @@ def test_a_broken_link_is_refused(recorded):
     rows[1]["inputs"] = dict(rows[1]["inputs"], i1="6")
     with pytest.raises(Exception):
         _replay(recorded, rows=rows, rules_only=True)
+
+
+def test_the_rule_entries_alone_give_the_same_answer_as_the_whole_slice(recorded):
+    """A node hands the replay the rule entries only, already link-checked."""
+    rule_rows = [r for r in recorded["rows"] if r["kind"] != tau_journal.STEP]
+    assert len(rule_rows) < len(recorded["rows"])
+    alone = _replay(recorded, rows=rule_rows, rules_only=True, checked=True, first_seq=1)
+    whole = _replay(recorded, rules_only=True)
+    for part in ("units", "introduced", "owner", "lost", "shares", "slice_start"):
+        assert alone[part] == whole[part], part
+    for part in ("text", "spec_revision", "mode"):
+        assert alone["running_spec"][part] == whole["running_spec"][part], part
+    assert alone["running_spec"]["replayed_entries"] == len(rule_rows)
+
+
+def test_a_changed_fingerprint_is_caught_in_the_rule_entries_alone(recorded):
+    rule_rows = [dict(r) for r in recorded["rows"] if r["kind"] != tau_journal.STEP]
+    rule_rows[-1]["result_fingerprint"] = "0" * 16
+    with pytest.raises(tau_journal.DivergenceError):
+        _replay(recorded, rows=rule_rows, rules_only=True, checked=True, first_seq=1)
+
+
+def test_a_question_with_no_verdict_in_time_costs_the_verdict_not_the_answer(recorded, monkeypatch):
+    """The engine cannot be stopped, so a question past its time costs the
+    worker. The text, the units and their owners were read before the first
+    question: the answer stands, and each rule says why it has no verdict."""
+    whole = _replay(recorded, rules_only=True)
+    rules_view.clear_cache()
+    monkeypatch.setattr(rules_view, "IMPLIED_TIMEOUT_S", 0.0005)
+    try:
+        out = _replay(recorded, rules_only=True)
+    finally:
+        rules_view.clear_cache()            # the kept "no verdict" is for this test only
+    said = list(out["implied"].values())
+    assert said[0]["value"] is None and "no verdict within" in said[0]["reason"]
+    assert said[1:] and all(v["value"] is None and v["reason"].startswith("not asked")
+                            for v in said[1:])
+    assert out["running_spec"]["text"] == whole["running_spec"]["text"]
+    assert out["owner"] == whole["owner"] and out["introduced"] == whole["introduced"]
+

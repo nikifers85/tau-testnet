@@ -343,6 +343,21 @@ def scenario_account(node, sg, seen):
     check("at the block before part 2: one part, folded and checked against that block's root",
           one.get("available") is True and one.get("source") == "folded"
           and [p.get("part") for p in one.get("policy_parts") or []] == [1], one.get("policy_parts"))
+    everything = rules(node).get("data") or {}
+    genesis = [(r.get("status"), (r.get("implied") or {}).get("value"), r.get("enforced"),
+                (r.get("implied") or {}).get("reason"))
+               for r in everything.get("revisions") or [] if r.get("origin") == "genesis"]
+    check("every genesis rule in force is implied by the spec, on the engine's word",
+          genesis and all(v is True and e == "yes" for st, v, e, _ in genesis if st == "in_force")
+          and sum(1 for st, *_ in genesis if st == "in_force") >= 5, genesis)
+    check("a rule the engine gives no verdict on says so in the engine's words, and reads unknown",
+          all(e == "unknown" and str(why or "").startswith("the engine gave no verdict: ")
+              for _, v, e, why in genesis if v is None), genesis)
+    EVIDENCE["genesis_rules"] = genesis
+    EVIDENCE["units_at_tip"] = len(everything.get("units") or [])
+    # Two answers as a wallet gets them, kept with the evidence.
+    EVIDENCE["sample_author"] = (rules(node, None, author).get("data") or {})
+    EVIDENCE["sample_pad1_registry"] = (rules(node, None, pad1).get("data") or {}).get("registry")
     seen["b2"], seen["tip"] = node.head(), rules(node)
 
 
@@ -532,6 +547,43 @@ def scenario_activation(node1, node2, sg):
                                      "journal_sequence": d.get("journal_sequence")}
 
 
+def scenario_steps_only(node, sg):
+    say("5. a block that adds steps and no rule")
+    before = rules(node)
+    res = None
+    for _ in range(20):                      # ADMISSION_UNAVAILABLE is transient
+        res = sg.transfer(node, "author", "miner", 1)
+        if (res.get("error") or {}).get("code") != "ADMISSION_UNAVAILABLE":
+            break
+        time.sleep(2.0)
+    check("a transfer is admitted", ok(res), json.dumps(res)[:300])
+    check("its block is mined", produce(node, node.height() + 1))
+    tip = node.head()
+    after = rules(node)
+    b, d = before.get("data") or {}, after.get("data") or {}
+    links = (d.get("verified") or {}).get("links") or {}
+    check("the new tip has more journal entries and the same rule entries",
+          d.get("block_hash") == tip.get("block_hash")
+          and int(d.get("journal_sequence") or 0) > int(b.get("journal_sequence") or 0)
+          and [r.get("journal_seq") for r in d.get("revisions") or []]
+          == [r.get("journal_seq") for r in b.get("revisions") or []],
+          (d.get("block_hash"), d.get("journal_sequence"), b.get("journal_sequence")))
+    check("it is answered from the replay already made, once the new entries are link-checked",
+          d.get("cached") is True and int(links.get("entries_checked_now") or 0) >= 1
+          and spec_of(after).get("text_sha256") == spec_of(before).get("text_sha256")
+          and spec_of(after).get("spec_revision") == spec_of(before).get("spec_revision"),
+          (d.get("cached"), links, spec_of(after).get("spec_revision")))
+    slow = rules(node, None, "full")
+    check("replaying every entry, the new step included, gives the same text",
+          spec_of(slow).get("mode") == "full"
+          and spec_of(slow).get("text_sha256") == spec_of(after).get("text_sha256")
+          and spec_of(slow).get("replayed_entries", 0) > spec_of(after).get("replayed_entries", 0),
+          (spec_of(slow).get("mode"), spec_of(slow).get("replayed_entries")))
+    EVIDENCE["steps_only_block"] = {"answer_seconds": after["_seconds"], "links": links,
+                                    "full_seconds": slow["_seconds"]}
+    say(f"  steps-only block: {EVIDENCE['steps_only_block']}")
+
+
 def run(base, log_dir, deadline):
     base = os.path.abspath(base)
     h.DEADLINE[0] = time.time() + deadline
@@ -556,6 +608,7 @@ def run(base, log_dir, deadline):
         scenario_reorg(node1, node2, sg, seen)
         scenario_noop_and_refused(node1, sg)
         scenario_activation(node1, node2, sg)
+        scenario_steps_only(node1, sg)
     finally:
         h.stop_all()
         json.dump({"failed": h.FAILED, "evidence": EVIDENCE},
