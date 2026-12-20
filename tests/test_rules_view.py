@@ -1129,3 +1129,71 @@ def test_blocks_with_rule_transactions_are_found_by_key(temp_database):
             "EXPLAIN QUERY PLAN SELECT DISTINCT block_hash FROM rule_carriers_v1 "
             "WHERE height <= ? ORDER BY height", (4,)))
     assert "idx_rule_carriers_height" in plan, plan
+
+
+# --- a guarded rule's own alternative, kept inside the unit that replaces it ---
+
+_A7 = "o26[t]:bv[24] = { 7 }:bv[24]"
+_P3 = "o26[t]:bv[24] = { 3 }:bv[24] || { 5 }:bv[24] !< i1[t]:bv[24]"
+_P1 = "o26[t]:bv[24] = { 1 }:bv[24] || { 8 }:bv[24] !< i1[t]:bv[24]"
+_G5, _G8 = "{ 5 }:bv[24] !< i1[t]:bv[24]", "{ 8 }:bv[24] !< i1[t]:bv[24]"
+
+
+def test_the_guard_of_a_kept_conjunct_is_its_disjuncts_that_read_no_output():
+    assert rules_view._guard_off(_P3) == [_G5]
+    assert rules_view._guard_off(_A7) == []                       # no guard: binds where its alternative does
+    assert rules_view._guard_off("o1[t]:bv[24] = 0 || o2[t]:bv[24] = 0") == []
+
+
+def test_a_rule_whose_own_alternative_is_printed_again_keeps_it():
+    """o26 = 7, then i1 > 5 -> 3 (seq 2), then i1 > 8 -> 1 (seq 3), as the engine
+    prints them: seq 2's own alternative, `o26 = 3 || 5 !< i1`, is printed again
+    inside an alternative of seq 3's unit. Seq 2 keeps it; nothing is lost."""
+    r = rules_view._Replayer.__new__(rules_view._Replayer)
+    r.owner, r.shares, r.lost, r.removed_by, r.removed_unit = {}, {}, {}, {}, {}
+    r.applying = None
+    u2 = f"always ({_A7} && {_G5}) || always ({_P3})"
+    u3 = (f"always ({_A7} && {_G5} && {_G8}) || always (({_P3}) && ({_P1})) "
+          f"|| always ({_P1})")
+    r.owner = {_A7: 1}
+    r._take({_A7}, {u2}, 2)
+    assert r.shares == {u2: {_A7: 1}}
+    r._take({u2}, {u3}, 3)
+    assert r.shares[u3] == {_A7: 1, _P3: 2}
+    assert r.lost.get(2) is None
+    status = rules_view._status(2, {2: [u2]}, r.owner, 0, None, r.shares)
+    assert status == "partially_displaced"
+
+
+class _Says:
+    """A worker that answers validity: True for the questions it is given."""
+    def __init__(self, valid_when):
+        self.valid_when, self.asked = valid_when, []
+
+    def valid(self, question, timeout=None):
+        self.asked.append(question)
+        return {"value": any(w in question for w in self.valid_when)}
+
+
+def test_a_kept_conjunct_the_engine_says_never_binds_is_dropped():
+    """Taken in the other order, i1 > 8 -> 1 is printed inside an alternative that
+    also asks o26 = 3 where i1 > 5: where i1 > 8 that alternative cannot hold.
+    The engine is asked `(alternative) -> always (guard off)`; valid drops it."""
+    rules_view.clear_cache()
+    p3_first = f"always (({_P1}) && ({_P3}))"
+    unit = f"always ({_A7} && {_G5} && {_G8}) || {p3_first} || always ({_P3})"
+    worker = _Says([f"(always ({_G8}))"])
+    kept, dead = rules_view._live_shares(worker, {unit: {_A7: 1, _P1: 2}})
+    assert kept == {unit: {_A7: 1}} and dead == {_P1: 2}
+    assert worker.asked == [f"({p3_first}) -> (always ({_G8}))"]   # one question; o26 = 7 has no guard
+    worker = _Says([])                                             # not valid: it can bind, it stays
+    rules_view.clear_cache()
+    kept, dead = rules_view._live_shares(worker, {unit: {_A7: 1, _P1: 2}})
+    assert kept == {unit: {_A7: 1, _P1: 2}} and dead == {}
+
+
+def test_with_no_verdict_a_kept_conjunct_stays():
+    rules_view.clear_cache()
+    unit = f"always ({_A7} && {_G5}) || always (({_P1}) && ({_P3}))"
+    kept, dead = rules_view._live_shares(None, {unit: {_P1: 2}})
+    assert kept == {unit: {_P1: 2}} and dead == {}
