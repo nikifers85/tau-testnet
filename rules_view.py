@@ -185,7 +185,6 @@ def canonical_plan(commit, entries=()):
     every interned stream made plain. Nothing is interned, so the engine prints
     full-width (canonical) text and no id allocation enters the answer. The
     semantic fingerprints are representation-independent, so they still verify."""
-    import json
     import tau_journal
     import tau_reconstruction
     if commit.get("plan_json"):
@@ -627,7 +626,6 @@ def _live_feed(replayer, through_seq, commit_head) -> None:
 
 
 def _live_full(view, commit, *, baseline, cwd=None, env=None, rules=()) -> dict:
-    import db
     import tau_journal
     key = (view["first_seq"], view["first_prev"], commit.get("plan_id"))
     head_seq = int(view["head_seq"])
