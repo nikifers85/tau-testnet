@@ -122,6 +122,11 @@ jobs:
           -p no:asyncio -v
           "
 
+      - name: "The guard cases: the view beside the evaluator's outputs (the table of the design's section 3)"
+        run: >
+          docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
+          sh -c "PYTHONPATH=. python tests/test_rules_view_guards_native.py"
+
       # Two real node processes on main's own e2e harness (scripts/e2e_retractable.py):
       # RPC, earlier blocks, a restart, a follower over p2p, a reorganisation,
       # a governance activation, the registry at an earlier block, policy parts.
