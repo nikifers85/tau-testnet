@@ -201,7 +201,7 @@ def test_a_rule_read_displaced_does_not_decide_any_sampled_step_alone(recorded, 
 @pytest.mark.parametrize("name", list(CASES))
 def test_every_unit_is_owned_by_a_rule_the_journal_took(recorded, name):
     rec = recorded[name]
-    taken = set(rec["seqs"])
+    taken = {r["seq"] for r in rec["rows"] if r["kind"] in (tau_journal.RESET, tau_journal.REVISION)}
     for unit in rec["out"]["units"]:
         assert unit.get("owner_seq") is None or unit["owner_seq"] in taken, unit
         for kept in unit.get("kept_inside") or []:
@@ -228,3 +228,17 @@ def test_the_order_of_two_overlapping_guards_changes_the_view_and_the_evaluator_
     assert a["outputs"][(6, 3)][26] == 3 and b["outputs"][(6, 3)][26] == 3
     assert a["status"][1] != "in_force" and a["status"][2] == "in_force"
     assert b["status"][2] == "in_force"
+
+
+if __name__ == "__main__":
+    # The table §3 of the design quotes: per case, the view's answer beside the
+    # evaluator's outputs on each side of every guard.
+    import json
+    for case, case_rules in CASES.items():
+        rec = _record(case_rules)
+        units = [{"conjunct": u["conjunct"], "owner_seq": u.get("owner_seq"),
+                  "kept_inside": u.get("kept_inside")} for u in rec["out"]["units"]
+                 if u.get("owner_seq") in rec["seqs"]]
+        print(json.dumps({"case": case, "rules": [r[0] for r in case_rules],
+                          "seqs": rec["seqs"], "units": units, **_table(rec, case_rules)},
+                         indent=1, default=str))
