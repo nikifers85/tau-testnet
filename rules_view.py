@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+import re
 import time
 from collections import OrderedDict
 
@@ -394,6 +395,64 @@ def _implied_extra(spec_text, texts, *, baseline=None, cwd=None, env=None) -> di
     return out
 
 
+_OUTPUT_REF = re.compile(r"\bo\d+\[")
+DEAD_MAX_QUESTIONS = 8
+
+
+def _guard_off(piece: str) -> list:
+    """The disjuncts of a kept conjunct that read no output: where all of them
+    are false, the conjunct binds. `o26 = 3 || 5 !< i1` gives `5 !< i1`."""
+    parts = _split_top(_strip_parens(piece), "||")
+    if len(parts) < 2:
+        return []
+    off = [p for p in parts if not _OUTPUT_REF.search(p)]
+    return off if len(off) < len(parts) else []
+
+
+def _live_shares(session, shares) -> tuple:
+    """Drop a kept conjunct the engine says can never bind in the alternative it
+    is printed in. Taken in the other order, `i1 > 5 -> o26 = 3` after
+    `i1 > 8 -> o26 = 1` leaves `o26 = 1 || 8 !< i1` inside an alternative that
+    also asks `o26 = 3 || 5 !< i1`: where i1 > 8 that alternative is
+    unsatisfiable, so the earlier rule decides nothing. The question is
+    `(alternative) -> always (the conjunct's guard is off)`, asked of the engine
+    (`valid`); valid means never binds. Bounded like the verdicts; with no
+    verdict the conjunct is kept, and says nothing more than the text does."""
+    import tau_speculation
+    ask = getattr(session, "valid", None) if session is not None else None
+    kept, dead, asked = {}, {}, 0
+    for unit, inside in shares.items():
+        alts = alternatives(unit)
+        kept[unit] = {}
+        for piece, holder in inside.items():
+            off = _guard_off(piece)
+            home = next((a for a in _split_top(_strip_parens(unit), "||")
+                         if piece in _flat(a)), None) if off else None
+            if not off or home is None or ask is None or asked >= DEAD_MAX_QUESTIONS or not alts:
+                kept[unit][piece] = holder
+                continue
+            question = f"({home}) -> (always ({' || '.join(off)}))"
+            hit = _cached_verdict("dead", question)
+            if hit is None:
+                asked += 1
+                try:
+                    said = ask(question, timeout=IMPLIED_TIMEOUT_S) or {}
+                    hit = {"value": said.get("value")}
+                except tau_speculation.WorkerLost:
+                    hit = {"value": None}
+                    _remember_verdict("dead", question, hit, seconds=IMPLIED_RETRY_S)
+                    ask = None
+                except Exception:
+                    hit = {"value": None}
+                else:
+                    _remember_verdict("dead", question, hit)
+            if hit.get("value") is True:
+                dead[piece] = holder
+            else:
+                kept[unit][piece] = holder
+    return {u: k for u, k in kept.items() if k}, dead
+
+
 def _enforced(rule) -> str:
     """What a wallet can say of one rule. The engine's verdict comes first:
     `yes` when the running spec implies the rule as sent. Otherwise `in_part`
@@ -464,14 +523,25 @@ class _Replayer:
             carried = dict(shares.pop(gone, {}))
             if not alternatives(gone) and was is not None:
                 carried[gone] = was
-            elif was:
-                lost.setdefault(was, set()).add(seq)
+            elif was is not None:
+                # The rule that owned a unit of alternatives added the
+                # alternatives that hold nothing kept from an earlier rule: what
+                # they hold is its own, and the engine may print it again inside
+                # an alternative of the unit that replaces this one.
+                for alt in alternatives(gone):
+                    if not any(c in carried for c in alt):
+                        for piece in alt:
+                            carried.setdefault(piece, was)
+            homed = set()
             for conjunct, holder in carried.items():
                 home = next((u for u, inside in homes.items() if conjunct in inside), None)
                 if home is not None:
                     shares.setdefault(home, {})[conjunct] = holder
+                    homed.add(holder)
                 elif holder:
                     lost.setdefault(holder, set()).add(seq)
+            if was and alternatives(gone) and was not in homed:
+                lost.setdefault(was, set()).add(seq)
         for conjunct in added:
             owner[conjunct] = seq
         return sorted(added)
@@ -550,7 +620,8 @@ class _Replayer:
                 f"{commit['spec_revision']}")
         text = spec.get("text") or ""
         final = conjuncts(text)
-        owner, shares, unit_owner = self.owner, self.shares, self.unit_owner
+        owner, unit_owner = self.owner, self.unit_owner
+        shares, dead = _live_shares(self.session, self.shares)
         return {
             "running_spec": {
                 "text": text,
@@ -581,6 +652,7 @@ class _Replayer:
             "removed_unit": dict(self.removed_unit),
             "slice_start": first_seq if first_seq is not None else self.first_seq,
             "implied": implied,
+            "dead_inside": [{"conjunct": c, "owner_seq": h} for c, h in sorted(dead.items())],
         }
 
     def dispose(self):
@@ -1253,6 +1325,10 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
                               replayed.get("shares"))
         r["owns"] = [c for c, o in replayed["owner"].items() if o == seq]
         r["kept_inside"] = _kept_inside(seq, replayed.get("shares"))
+        never = [d["conjunct"] for d in replayed.get("dead_inside") or [] if d["owner_seq"] == seq]
+        if never:
+            # Printed inside an alternative that the engine says never lets it bind.
+            r["printed_but_never_binds"] = never
         r["displaced_by"] = [
             {"journal_seq": s, "tx_hash": (by_seq.get(s) or {}).get("tx_hash"),
              "block_hash": (by_seq.get(s) or {}).get("block_hash")}
@@ -1325,6 +1401,10 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         "`not_taken` is a rule transaction in a canonical block with no journal entry "
         "(rejected before the engine was asked); the reason is in gettxstatus, node-locally",
         "a rule refused at admission never reaches a block and is not listed",
+        "`kept_inside` names a rule's conjunct that the engine prints inside an "
+        "alternative of a later unit; one the engine says can never bind there (its "
+        "alternative never holds with its guard on) is named under "
+        "`printed_but_never_binds` instead and keeps nothing of the rule",
         "the registry at an earlier block is folded from changes recorded at commit "
         "and checked against the rule-clause root that the block header's state_hash "
         "commits to; rule-change requests are answered at the tip only",

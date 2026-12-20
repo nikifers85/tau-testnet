@@ -219,6 +219,50 @@ def test_the_full_replay_gives_the_same_answer(recorded, name):
     assert slow["owner"] == rec["out"]["owner"] and slow["introduced"] == rec["out"]["introduced"]
 
 
+def _decides(rules, k, i1, i2, outs):
+    """Rule k decides the step: its guard holds, no later rule on its output has
+    its guard on, and the evaluator gives the value it asks for."""
+    rule = rules[k]
+    later = [r for r in rules[k + 1:] if r[2] == rule[2]]
+    return rule[1](i1, i2) and not any(r[1](i1, i2) for r in later) and _holds(rule, outs)
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_a_rule_decides_some_sampled_step_exactly_when_it_keeps_a_part(recorded, name):
+    """`displaced` and decides no step; `in_force` or `partially_displaced` and
+    decides at least one. The view's word against the evaluator's outputs."""
+    rec, rules = recorded[name], CASES[name]
+    for k, status in enumerate(rec["status"]):
+        decides = [x for x, outs in rec["outputs"].items() if _decides(rules, k, *x, outs)]
+        if status == "displaced":
+            assert not decides, (rules[k][0], decides, _table(rec, rules))
+        else:
+            assert decides, (rules[k][0], status, _table(rec, rules))
+
+
+EXPECTED = {
+    "three overlapping guards": ["partially_displaced", "partially_displaced", "in_force"],
+    "the same guards, the other order": ["partially_displaced", "displaced", "in_force"],
+    "a guard on i2 over guards on i1": ["partially_displaced", "partially_displaced", "in_force"],
+    "a guard over a disjunction unit": ["partially_displaced", "in_force"],
+}
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_what_each_guarded_rule_reads(recorded, name):
+    rec, rules = recorded[name], CASES[name]
+    assert rec["status"] == EXPECTED[name], _table(rec, rules)
+
+
+def test_a_guard_whose_alternative_can_never_let_it_bind_is_named(recorded):
+    """The other order: `i1 > 8 -> o26 = 1` is printed inside an alternative that
+    cannot hold where i1 > 8. The engine says so, and the answer names it."""
+    rec = recorded["the same guards, the other order"]
+    assert [d["owner_seq"] for d in rec["out"]["dead_inside"]] == [rec["seqs"][1]]
+    first = recorded["three overlapping guards"]
+    assert first["out"]["dead_inside"] == []
+
+
 def test_the_order_of_two_overlapping_guards_changes_the_view_and_the_evaluator_together(recorded):
     """i1 > 5 -> 3 and i1 > 8 -> 1, both orders. Where both apply (i1 = 9) the later
     one decides; the earlier one is read partly or wholly displaced, never in force."""
@@ -241,5 +285,6 @@ if __name__ == "__main__":
                   "kept_inside": u.get("kept_inside")} for u in rec["out"]["units"]
                  if u.get("owner_seq") in rec["seqs"]]
         print(json.dumps({"case": case, "rules": [r[0] for r in case_rules],
-                          "seqs": rec["seqs"], "units": units, **_table(rec, case_rules)},
+                          "seqs": rec["seqs"], "units": units,
+                          "dead_inside": rec["out"]["dead_inside"], **_table(rec, case_rules)},
                          indent=1, default=str))
