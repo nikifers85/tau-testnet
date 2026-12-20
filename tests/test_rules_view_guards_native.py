@@ -201,7 +201,8 @@ def test_a_rule_read_displaced_does_not_decide_any_sampled_step_alone(recorded, 
 @pytest.mark.parametrize("name", list(CASES))
 def test_every_unit_is_owned_by_a_rule_the_journal_took(recorded, name):
     rec = recorded[name]
-    taken = {r["seq"] for r in rec["rows"] if r["kind"] in (tau_journal.RESET, tau_journal.REVISION)}
+    # 0 is the program baseline the worker starts from; any other owner is an entry.
+    taken = {0} | {r["seq"] for r in rec["rows"] if r["kind"] in (tau_journal.RESET, tau_journal.REVISION)}
     for unit in rec["out"]["units"]:
         assert unit.get("owner_seq") is None or unit["owner_seq"] in taken, unit
         for kept in unit.get("kept_inside") or []:
