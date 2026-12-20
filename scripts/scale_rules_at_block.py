@@ -59,6 +59,39 @@ def rule(k):
     return "always ( o%d[t]:bv[24] = { %d }:bv[24] )." % (26 + k % STREAMS, k)
 
 
+# What the view stores per block, read from the node's own database (read-only):
+# the state parts the header check reads, the texts they point to (each once),
+# and the blocks recorded as carrying a rule transaction.
+VIEW_TABLES = {
+    "rule_state_parts_v1": "length(block_hash) + 8 + length(cons_sha256) + length(app_sha256)"
+                           " + length(accounts_hash) + length(meta_json)",
+    "rule_state_texts_v1": "length(sha256) + length(text)",
+    "rule_carriers_v1": "length(block_hash) + 16",
+}
+
+
+def storage(node):
+    import sqlite3
+    con = sqlite3.connect(f"file:{node.db_path}?mode=ro", uri=True, timeout=10)
+    try:
+        blocks = con.execute("SELECT COUNT(*) FROM blocks").fetchone()[0]
+        out = {"blocks": blocks}
+        for table, size in VIEW_TABLES.items():
+            rows, total = con.execute(f"SELECT COUNT(*), COALESCE(SUM({size}), 0) FROM {table}").fetchone()
+            out[table] = {"rows": rows, "payload_bytes": total}
+        try:
+            pages = dict(con.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name").fetchall())
+            out["on_disk_bytes"] = {n: pages.get(n) for n in list(VIEW_TABLES) + ["idx_rule_carriers_height", "blocks"]}
+        except sqlite3.Error as exc:     # dbstat is a compile-time option
+            out["on_disk_bytes"] = f"dbstat not available: {exc}"
+        parts = out["rule_state_parts_v1"]
+        out["parts_bytes_per_block"] = round(parts["payload_bytes"] / max(parts["rows"], 1), 1)
+        check("every block after genesis has its state parts recorded", parts["rows"] >= blocks - 1, (parts["rows"], blocks))
+        return out
+    finally:
+        con.close()
+
+
 def run(base, log_dir, deadline):
     base = os.path.abspath(base)
     h.DEADLINE[0] = time.time() + deadline
@@ -151,6 +184,8 @@ def run(base, log_dir, deadline):
             }
             results.append(row)
             say(f"  {row}")
+        results.append({"storage": storage(node)})
+        say(f"  storage: {results[-1]['storage']}")
         # A node that remembers nothing: the whole journal is link-checked, the
         # rule entries are replayed and every question is asked again.
         before = rab.answer_key(tip)
