@@ -1,6 +1,6 @@
 ## Bounty 02: the design as it stands, in one text
 
-This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 19 Dec, and added the web wallet's panel the same day, for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage, the web wallet's panel included (§10): [`feat/rules-view-main`](https://github.com/nikifers85/tau-testnet/tree/feat/rules-view-main) with the code at `7e1cd7f`; [public run 50510322292](https://github.com/nikifers85/tau-testnet/actions/runs/50510322292) passed every step of it, in main's docker image.
+This is the one text I ask you to review, and it is self-contained. It replaces my earlier posts here, which stay below as history. I rewrote it in place on 19 Dec and revised it on 20 Dec, for main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`); what changed since the text of 9 Dec, and what the revision of 20 Dec adds, is listed at the end, and the earlier wording is in the edit history. Nothing here is left for you to choose: the three questions the earlier text ended with are decided in §12. No pull request is open and none will be before approval. A prototype on my fork runs every stage, the web wallet's panel included (§10): [`improve/b02-review`](https://github.com/nikifers85/tau-testnet/tree/improve/b02-review) with the code at `{CODE}`. The results that matter for the decision are in this text (§8, §9), and the comment below it gives the test output itself, so nothing here depends on a link.
 
 **In one paragraph.** `getrules` answers, for any canonical block, what the engine runs and what became of every rule. The text comes from an engine: the committed journal is replayed in a separate worker, and every replayed entry must reproduce the fingerprint the node committed. Each rule gets a status read from that text, and a verdict asked of the engine itself: does the specification it runs imply the rule as it was sent? With an address, the answer adds the account's own rules outside the shared specification: its policy parts and its authority chain, at the tip or at an earlier block.
 
@@ -48,14 +48,14 @@ and the `registry` part for another account, which set two policy parts:
 | Reliable operation | Named tests for restart, replay and reorganisation, and what each checks (§9); costs as functions of what grows, with measured constants (§8). |
 | Clear scope | The stages, each built in the prototype, and what is out of scope (§10); what the answer does not establish (§11). |
 | Actual effective rules | The specification the engine runs after a block; per rule, its status and the engine's verdict; rules that changed nothing, were replaced in part or in whole, or sit in a canonical block without having been taken (§3). |
-| Authoritative results | Nothing stored is reported as the answer: a verified replay (§2), the engine's own verdict (§3), the committed registry checked against its root (§4). |
+| Authoritative results | Nothing stored is reported as the answer: a verified replay (§2), the engine's own verdict (§3), the registry and the governance RESET at an earlier block checked against what the block header's `state_hash` commits to (§4, §3). |
 | Useful answers | By account, at any canonical block, with status, partial replacement, the transaction that replaced, and the limits the answer states (§1, §3, §4, §11). |
 
 ### The five points of the review of 2 Dec
 
 | Point | Answer |
 |---|---|
-| An answer at an earlier block | `getrules … <block_hash\|height>`: the journal as it stood at that block's commit record (§2); the registry folded to that block and checked against its root (§4). |
+| An answer at an earlier block | `getrules … <block_hash\|height>`: the journal as it stood at that block's commit record (§2); the registry folded to that block and checked against the root its header's `state_hash` commits to (§4). |
 | The authority rules now on main | With an address: R0 to R(top), the rule that judges a change to each, and the policy parts now on main (§4). |
 | During a rebuild and after a reorganisation | No commit record: the answer held for the last committed head, or `VIEW_UNAVAILABLE`. An orphaned block: `NOT_CANONICAL`. Never stored text (§5). |
 | What `live_check` compares | It is removed. No text is compared anywhere. The checks are the semantic result fingerprint of each replayed entry and `spec_revision`, against what was committed (§2); what a rule still asks is the engine's verdict (§3). |
@@ -98,7 +98,7 @@ Main's shared rule budget admits 10 accepted rules (`SharedRuleLimits.occurrence
 
 ### 3. A status per rule, and the engine's verdict
 
-After every rule, and after every unit a RESET re-applies, the replay reads the worker's `current_spec()`. Each unit of the final text is owned by the journal entry after which it last appeared. Ownership is decided by journal position; a rule's text is never matched against the spec.
+After every rule, and after every unit a RESET re-applies, the replay reads the worker's `current_spec()`. Each unit of the final text is owned by the journal entry after which it last entered the spec and has stayed in it since: a unit removed and later brought back belongs to the rule that brought it back. Ownership is decided by journal position; a rule's text is never matched against the spec.
 
 | Status | Meaning |
 |---|---|
@@ -106,9 +106,11 @@ After every rule, and after every unit a RESET re-applies, the replay reads the 
 | `partially_displaced` | it owns some, or the engine keeps one inside an alternative; `displaced_by` names the transactions whose rules removed the others |
 | `displaced` | it owns none |
 | `no_change` | it introduced no conjunct |
-| `reinitialized` | it precedes the last RESET; the RESET lists the units the evaluator was rebuilt from, and each conjunct names its unit |
+| `same_text_as` | an earlier accepted rule already sent the same text (normalized); this one holds nothing of its own and points to that rule, which lists it in `also_sent_by` |
 
 The status is read from the spec, not from the outcome. A rule sent again when it is already in force is recorded by the engine as `ACCEPTED_CHANGED`, with `spec_revision` advancing, and the spec text is unchanged: its status is `no_change`.
+
+**The same text from two accounts.** Main stores each text once, in first-sent order, and that is what a governance RESET re-applies. So the first accepted rule with a text holds it, and a later rule with the same normalized text, from any account, reads `same_text_as` with the first one's journal entry, sender and transaction; the first lists it in `also_sent_by`. Credit never moves to the last sender, before or after a RESET.
 
 **The engine's verdict.** A status says what became of the conjuncts a rule added. It does not say whether what the rule asked still holds, and the text cannot say it. So, in the worker that replayed, the engine is asked for every rule of the slice, and for every unit a RESET re-applied, whether
 
@@ -129,11 +131,16 @@ is valid (`tau.valid`, which the pinned bindings expose). The answer is `implied
 | `o34 > 3`, then `o34 > 3 && o35 = 9`, then `o34 = 2` | `o35 = { 9 }` and `o34 = { 2 }` | the second rule added `o35 = 9` alone and still owns it: `in_force`, and `implied: false`, because the conjunct it shared is gone |
 | `o26 = 7`, then `i1 > 5 -> o26 = 3` | `always (…) && (always (o26 = { 7 } && { 5 } !< i1) \|\| always (o26 = { 3 } \|\| { 5 } !< i1))` | the later rule owns the unit of alternatives and is `implied: true`; the earlier one is `partially_displaced`, `kept_inside` names its conjunct in the first alternative, `implied: false` |
 | `i1 > 5 ? o32 = 1 : o32 = 2`, then `i2 > 8 -> o32 = 4` | the first rule's two conjuncts inside the first alternative | the first `partially_displaced`, both conjuncts `kept_inside`; the second `in_force` |
+| `o26 = 7`, then `i1 > 5 -> o26 = 3`, then `i1 > 8 -> o26 = 1`; and the two guards in the other order | {G1} | {G1R} |
+| `o26 = 7`, `i1 > 5 -> o26 = 3`, then `i2 > 8 -> o26 = 4` | {G2} | {G2R} |
+| `o36 = 1 \|\| o36 = 2`, then `i1 > 5 -> o36 = 3` | {G3} | {G3R} |
 | `o29 = 4 && o29 = 5` | unchanged | the engine refuses it; on a node it leaves no journal entry and is listed under `not_taken`, `implied: false` |
 
 So the units are read from the shape the engine prints: `&&` binds tighter than `||`, a group `always (…)` is opened, and `always (A) || always (B)` is one unit whose alternatives are listed. A conjunct that leaves the top level but is kept inside an alternative of a unit added in the same step stays with its owner.
 
 **Of the formula, not of a step.** `implied` is said of the formula the engine prints. Where the spec holds alternatives, a rule that follows from one of them only reads `implied: false`, and `kept_inside` says where the engine keeps it. Neither field claims what the evaluator does at one step with one input.
+
+**Checked against the evaluator.** For the guarded rows above the tests also step the recording worker on each side of every guard (`i1` = 2, 6, 9 and `i2` = 3, 9) and compare its outputs with the answer: a rule that reads `in_force`, or that the engine says is implied, gives its value at every step its guard allows; the last rule gives its value wherever its guard holds; a rule that keeps a part gives its value where no later guard on its output applies; a `displaced` rule never decides a step alone. With the guards in the other order, the evaluator and the view change together: at `i1 = 9` the later guard decides, and the earlier one never reads `in_force`.
 
 **When the engine gives no verdict.** The answer passes on the engine's own words. Measured on a node: of the six genesis rules, five read `in_force` and `implied: true`. The sixth is the router as genesis sends it, untyped; it adds no conjunct (`no_change`), and for its question the engine reports "transformed formula has a semantic error", so it reads `implied: null` with those words. The rule's text is never rewritten to get a verdict.
 
@@ -150,9 +157,9 @@ So the units are read from the shape the engine prints: `&&` binds tighter than 
 
 **Who sent a rule.** The journal does not hold a sender. Each rule is tied to its transaction from the canonical block alone: a block's transactions whose operation 0 is a shared-spec rule are aligned, in order and text for text, with the REVISIONs the journal records for that block. An entry with no transaction is `unmatched`, not guessed.
 
-**A rule transaction in a block that was rejected.** Apply rejects a transaction and goes on, so a block of another builder can carry a rule transaction that was rejected. Measured on the node's own block path with the real engine: the committed journal has no entry for it, whether the engine was asked and refused (`o29 = 4 && o29 = 5`) or it was rejected before the engine was asked (a wrong sequence). The alignment leaves that transaction over, and it is listed under `not_taken` with its hash and sender; the reason is in `gettxstatus`, node-locally. If the same text appears twice in the block with one entry, which one the engine took cannot be told from the block: both are marked `ambiguous`.
+**A rule transaction in a block that was rejected.** Apply rejects a transaction and goes on, so a block of another builder can carry a rule transaction that was rejected. Measured on the node's own block path with the real engine: the committed journal has no entry for it, whether the engine was asked and refused (`o29 = 4 && o29 = 5`) or it was rejected before the engine was asked (a wrong sequence). The alignment leaves that transaction over, and it is listed under `not_taken` with its hash and sender. This holds also for a block in which no rule was taken: at commit, the node records the blocks that carry a rule transaction (`rule_carriers_v1`, by height), and the alignment reads every one of them in the slice, not only the blocks with a journal entry; the reason is in `gettxstatus`, node-locally. If the same text appears twice in the block with one entry, which one the engine took cannot be told from the block: both are marked `ambiguous`.
 
-**After a governance activation.** Main re-initializes the evaluator from the stored units, each text once, in first-sent order. The replay starts at that RESET and re-applies those units one by one. So after A, B, A and an activation, the answer is what the engine runs (A, B: B's part in force again), the earlier revisions are `reinitialized`, and the block before the activation still answers A.
+**After a governance activation.** Main re-initializes the evaluator from the stored units, each text once, in first-sent order. The replay starts at that RESET and re-applies those units one by one. Before it is used, the RESET's list of units is checked against the header: the consensus and application rules the block's `state_hash` commits to (§4) are rebuilt into units with main's own `restore_plan_for`, and they must be the RESET's list, text for text; if not, the answer is `VIEW_UNAVAILABLE`. Each unit is then credited to the account that sent it first, with the same statuses as any rule, `owns`, `kept_inside`, and `displaced_by` (a unit removed by a later unit of the same RESET is marked `in_reset`); `held_since_reset` says the credit comes from the RESET. So after A, B, A and an activation, the first A reads `partially_displaced` and owns `o27 = 9`, B reads `in_force` (its part is in force again), the second A reads `same_text_as` the first, and the block before the activation still answers A.
 
 ### 4. The account's own rules
 
@@ -165,8 +172,10 @@ Policy parts and authority rules never enter the shared spec, so they are report
 **At an earlier block.** Main stores the registry for the tip only. For an earlier block the answer is folded from a record written at commit, and checked:
 
 - At each commit, in the same database transaction, the keys of the registry that changed in that block are written (`rule_clause_changes_v1`: block, account, stream, new body or removal) together with the registry root of that block (`rule_clause_roots_v1`). The plan of changes is the one main already computes to write the registry; nothing is derived from transactions.
-- A query folds those changes up to the block, recomputes the root with main's own `ClauseRegistry`, and compares it with the root recorded for that block. If they differ, or no root was recorded, the part answers that it is not available, with the reason. It never answers from an unchecked fold.
-- **This is the one write on the commit path**, and it is isolated: the record is written under a savepoint; on any fault the savepoint is rolled back, the height is noted as a gap, and the commit goes on unchanged. Blocks from a gap onwards answer "not available". A test injects the fault and checks that the state committed is the same.
+- A query folds those changes up to the block, recomputes the root with main's own `ClauseRegistry`, and compares it with the root recorded for that block.
+- **Then with the header.** A record the node wrote itself proves nothing to a reader of the chain, so the root is checked against the block. At commit the node also records the parts the block's state hash is made of (`rule_state_parts_v1`: the hashes of the consensus and application rules, whose texts are kept once each in `rule_state_texts_v1`, the accounts hash and the arguments of the consensus meta hash). A query recomputes `BLAKE3(consensus_rules ‖ application_rules ‖ accounts_hash ‖ consensus_meta_hash)` with main's own functions from those parts, and compares it with the `state_hash` of the block's header. Only if they match is the fold's root compared with the `rule_clauses_root` inside the consensus meta. The answer says what it was checked against (`checked_against: the block header's state_hash …`). A forged record that is consistent with itself is caught: the test changes the record and its root together, and the header refuses it.
+- If any check fails, or nothing was recorded, the part answers that it is not available, with the reason. It never answers from an unchecked fold.
+- **These are the only writes on the commit path**, and they are isolated: the parts and carriers are written in their own transaction that never raises, and the registry record is written under a savepoint; on any fault the savepoint is rolled back, the height is noted as a gap, and the commit goes on unchanged. Blocks from a gap onwards answer "not available". A test injects the fault and checks that the state committed is the same.
 - A rebuild from genesis commits the journal block by block but the registry once, at the end. The rebuild loop therefore records each replayed block's changes itself; after a reorganisation the history is that of the new branch. `reset_committed_journal` empties it with the journal.
 
 ### 5. Restart, rebuild and reorganisation
@@ -185,16 +194,19 @@ Policy parts and authority rules never enter the shared spec, so they are report
 | an index on `block_commits_v1` by block hash | with each commit record | 84 bytes a block |
 | `rule_clause_changes_v1`: the registry keys a block changed | one row per changed clause | 207 bytes plus the clause body |
 | two indexes on `tau_journal_v1`, by link and by kind and sequence | with each journal entry | 46 bytes an entry |
+| `rule_state_parts_v1`: the parts of each block's state hash | one row per commit | {PARTS} bytes a block |
+| `rule_state_texts_v1`: each consensus or application rule text, once | when a new text appears | the text, once |
+| `rule_carriers_v1`: the blocks that carry a rule transaction | one row per rule transaction | {CARRIER} bytes a row with its index |
 
-So the view adds 314 bytes a block, 46 bytes a journal entry, and a row per changed clause. For scale, main itself stores about 4,100 bytes a block of three transfers in `blocks`, 400 in `block_commits_v1`, and 580 bytes a journal entry. Nothing else is stored. None of it is read by consensus, and none enters the state hash. There is no consensus change and no restart of the testnet: an upgraded node builds the three indexes at its first start and records the registry history from its first commit; blocks committed before that answer the registry part after the node's next rebuild, and say so until then.
+So the view adds {TOTAL} bytes a block, 46 bytes a journal entry, a row per changed clause and one per rule transaction. For scale, main itself stores about 4,100 bytes a block of three transfers in `blocks`, 400 in `block_commits_v1`, and 580 bytes a journal entry. Nothing else is stored. None of it is read by consensus, and none enters the state hash. There is no consensus change and no restart of the testnet: an upgraded node builds the three indexes at its first start and records the registry history, the state parts and the carriers from its first commit; blocks committed before that answer the registry part after the node's next rebuild, and say so until then, and `verified.not_taken_scope` counts the blocks read without a carrier record.
 
-Kept in memory, all bounded: 16 replays, 512 verdicts, the rule entries of 4 slices, the rule transactions of 1,024 blocks, 64 answers held for a rebuild.
+Kept in memory, all bounded: 16 replays, 512 verdicts, the rule entries of 4 slices, the rule transactions of 1,024 blocks, 64 answers held for a rebuild, and one replay of every entry kept for long slices (§8).
 
 ### 7. Dependencies
 
 - **Of main:** the commit records and the committed journal (`block_commits_v1`, `tau_journal_v1`, `tau_journal.verify_entries` and `compare`); the worker session and the representation plan (`tau_session.WorkerSession`, `tau_reconstruction.RepresentationPlan`); `ClauseRegistry`, `tau_defs.policy_part` and `authority_level`; `counts_toward_shared_budget`; `chain_state.get_committed_head_hash`.
 - **Of the engine:** tau-lang v0.8.6 as pinned. Two read-only worker operations are added to main's worker protocol: `spec` (the text the interpreter runs) and `valid` (`tau.valid` of a formula). Neither changes an interpreter, and only the view's own worker is asked. No engine change and no new Python dependency.
-- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the three indexes, the derived record); `chain_state.py` (the rebuild loop records each replayed block); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`); `web-wallet/index.html`, `app.js` and `style.css` (the panel). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
+- **Files of main that change:** `tau_speculation_worker.py`, `tau_speculation.py`, `tau_session.py` (the two operations); `db.py` (the readers, the three indexes, the derived records); `chain_state.py` (each committed block, live or rebuilt, records its registry changes, state parts and carriers); `consensus/governance.py` (the arguments of the consensus meta hash, returned by a function of their own; the hash is unchanged); `server.py` and `app/container.py` (the command); `tau_testnet_cli/cli.py` (`rule active`); `web-wallet/index.html`, `app.js` and `style.css` (the panel). New files: `rules_view.py`, `commands/getrules.py`, the tests and scripts of §9, `docs/rules_in_force.md`.
 
 ### 8. Costs, as functions of what grows
 
@@ -207,7 +219,7 @@ What grows: **E**, the journal entries since the last RESET, one per transaction
 | Replay of the rule entries | one worker start plus 12 ms a rule entry at 10 rules, 24 ms at 40: 0.43 s on a node at r = 15 | when a rule entry was added, and after a restart |
 | The engine's verdicts | per question, by u: see below; at most 32 questions, 5 s each, 10 s an answer | once per specification and rule |
 | The per-rule list | 6 µs a rule entry of the journal; a block is parsed once for its rule transactions | every answer |
-| Replay of every entry (`full`, or the fallback) | 12 to 14 ms an entry | refused over 1,000 entries |
+| Replay of every entry (`full`, or the fallback) | 12 to 14 ms an entry; over 1,000 entries, one replay is kept and fed only the entries added since | up to 1,000 entries: when asked; over that, once in the background, then per new entry |
 | The account's registry rows at the tip | by key | with an address |
 | The registry at an earlier block | 10 µs a clause changed up to the block, 9 of them to recompute the root: 0.1 s at 10,000, 1 s at 100,000 | with an address and an earlier block |
 
@@ -233,11 +245,13 @@ On a live node (`scripts/scale_rules_at_block.py`: 9 user rules, then transfers,
 
 So a wallet that asks after each block pays milliseconds while no rule is sent, about 1.7 s once after a rule is sent, and the same once after the node restarts. An answer at a block halfway down the chain took 1 ms at every checkpoint. Both replays give the same text at every checkpoint.
 
-Bounds, each answered with `VIEW_UNAVAILABLE` and its reason rather than run past: a full replay over 1,000 entries; more than 1,000 rule entries since the last RESET (main's budget is 10). Storage is in §6.
+**A long chain.** A slice of more than 1,000 entries is not refused. The first `full` answer starts one replay of every entry in a background worker and answers `VIEW_UNAVAILABLE` with `retry: true` and its progress; once built, the replay is kept, keyed by where the slice starts and its plan, and each later answer feeds it only the entries added since, checked link by link, and must end at the block's journal head. A block older than the point the kept replay reached is refused with that reason. A new RESET starts a new slice and a new replay. The rules-only answer, the default, is unaffected: it never replays steps.
+
+Bound, answered with `VIEW_UNAVAILABLE` and its reason rather than run past: more than 1,000 rule entries since the last RESET (main's budget is 10). Storage is in §6.
 
 ### 9. Test plan
 
-Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.py` (real engine), `tests/test_rules_view_node_native.py` (the node's own block path, real engine), `tests/test_cli_rule.py` and `tests/test_web_wallet_rules_view.py` (the wallet's panel, run in node on two answers the live nodes gave), and two scripts on live nodes (`scripts/e2e_rules_at_block.py`, two nodes; `scripts/scale_rules_at_block.py`, one), all in the branch. Results on that code: 65 tests without the engine, 21 on the real engine, 3 on the node's block path with the real engine, 9 for the wallet's panel and the client test, all passing; two live nodes, 97 of 97 checks; the cost run, 14 of 14. In the public run linked above, on GitHub's runner in main's docker image: our tests 65 and 24 passed (3 mock skips), two nodes 97 of 97, the cost run 14 of 14, main's real-Tau list 377 passed, and main's unit job 7,308 passed, the 9 wallet tests among them.
+Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.py` and `tests/test_rules_view_guards_native.py` (real engine), `tests/test_rules_view_node_native.py` (the node's own block path, real engine), `tests/test_cli_rule.py` and `tests/test_web_wallet_rules_view.py` (the wallet's panel, run in node on two answers the live nodes gave), and two scripts on live nodes (`scripts/e2e_rules_at_block.py`, two nodes; `scripts/scale_rules_at_block.py`, one), all in the branch. Results on that code: 65 tests without the engine, 21 on the real engine, 3 on the node's block path with the real engine, 9 for the wallet's panel and the client test, all passing; two live nodes, 97 of 97 checks; the cost run, 14 of 14. In the public run linked above, on GitHub's runner in main's docker image: our tests 65 and 24 passed (3 mock skips), two nodes 97 of 97, the cost run 14 of 14, main's real-Tau list 377 passed, and main's unit job 7,308 passed, the 9 wallet tests among them.
 
 **Restart**
 
@@ -267,7 +281,7 @@ Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.p
 | Test | Checks |
 |---|---|
 | e2e `reorganisation over p2p` | the orphaned block answers `NOT_CANONICAL`; the tip runs the new branch's rule and not the orphaned one; the journal holds the new branch's rule only; the answer at the common ancestor is unchanged; both nodes agree |
-| e2e registry history `after the reorg` and `on node2, which followed over p2p` | the registry at an earlier block is folded and root-checked on the node that rebuilt from genesis and on the follower |
+| e2e registry history `after the reorg` and `on node2, which followed over p2p` | the registry at an earlier block is folded and checked against the header's `state_hash` on the node that rebuilt from genesis and on the follower |
 | `test_a_query_while_the_node_rebuilds_from_genesis` (node path, real engine) | a query from another thread in the middle of a rebuild gets the answer held for the last committed head, and the same answer after it |
 | `test_during_a_rebuild_the_last_committed_head_keeps_its_answer`, `test_a_rebuild_leaves_nothing_to_answer_from` | a head never answered and earlier blocks are unavailable during a rebuild; nothing half-rebuilt is replayed |
 | `test_a_rebuild_records_each_replayed_block…`, `test_a_rebuild_empties_the_history_with_the_journal` | the registry history across a rebuild |
@@ -281,11 +295,17 @@ Tests in `tests/test_rules_view.py` (no engine), `tests/test_rules_view_native.p
 | `test_a_question_with_no_verdict_in_time_costs_the_verdict_not_the_answer` (real engine) | a question past its time loses the worker; the text, units and owners stand; each rule says why it has no verdict |
 | `test_a_question_with_no_verdict_in_time_ends_the_asking` | the limits of 32 questions, 5 s and 10 s, and the 10 minutes before a retry |
 | `test_a_block_of_another_builder_with_rejected_rule_transactions` (node path, real engine) | the valid rule is `in_force` with its transaction; both rejected ones are `not_taken`; the journal has no entry for either |
-| e2e `governance activation` | A, B, B, A read `partially_displaced`, `displaced`, `no_change`, `in_force`; after the activation B's part is in force again; the block before still answers A |
+| e2e `governance activation` | before it, the second sendings read `same_text_as` the first; after it, the first A owns `o27 = 9` (`partially_displaced`, `displaced_by … in_reset`), B is `in_force` with `held_since_reset`, later sendings point to the first; the block before still answers A |
 | e2e account view | an account's two rules; another account's policy parts 1 and 2 with the bodies main's own `getruleoffers` lists; one part at the block before, folded and root-checked |
 | `test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap`, `test_a_fold_that_does_not_reproduce_the_recorded_root_is_not_an_answer` | the write on the commit path is isolated; a forged change is caught by the root |
 | e2e `the web wallet's code reads the live answers` | the wallet's own functions read the live nodes' answers: each of an account's rules with the node's verdict; another account's two policy parts and that a transfer must pass both |
 | `tests/test_web_wallet_rules_view.py` | the panel on two real answers: the verdict on each rule, policy parts, who judges each change, a missing verdict with its reason, an account part the node cannot give; everything from the chain is shown as text, never as markup |
+| `test_an_earlier_block_is_checked_against_its_header_not_a_record_of_this_node`, `test_recorded_state_parts_that_do_not_reproduce_the_header_are_not_used`, `test_the_state_parts_round_trip_and_a_rebuild_empties_them` | a record and root changed together are refused by the header; parts that do not give the header's `state_hash` are not used; a rebuild empties the parts with the journal |
+| `test_the_reset_is_checked_against_the_rules_its_block_commits_to`; e2e `governance activation` (`verified.reset_units.ok`) | the RESET's units must be the rules the header commits to, rebuilt by main's `restore_plan_for` |
+| `test_the_earliest_sender_holds_a_text_and_later_senders_point_to_it`, `test_after_an_activation_each_unit_is_credited_to_its_first_sender`, `test_a_refused_rule_holds_no_text` | `same_text_as` and `also_sent_by`; after a RESET each unit's first sender, its status and `displaced_by … in_reset`; a refused rule holds no text |
+| `test_a_rejected_rule_in_a_block_where_no_rule_was_taken_is_listed`, `test_blocks_with_rule_transactions_are_found_by_key` | `not_taken` in a block with no journal entry, found by the carrier index, not a scan |
+| `test_a_full_replay_over_the_bound_is_kept_and_fed_only_new_entries`, `test_a_failed_fast_replay_over_the_bound_goes_to_the_kept_full_replay` | over 1,000 entries: `retry` while the kept replay is built, then only new entries are fed; an earlier block than the kept point is refused |
+| `tests/test_rules_view_guards_native.py` (real engine), 4 cases | overlapping guards in both orders, a guard on `i2`, a guard over a disjunction: the answer against the evaluator's outputs on each side of every guard (§3); rules-only and full replay agree |
 | `tests/test_cli_rule.py::test_rule_active_calls_getrules` | the client sends the command for an account, a key, a block, `--full` |
 
 To reproduce, from the branch with the pinned engine built: `python -m pytest tests/test_rules_view.py tests/test_rules_view_native.py tests/test_rules_view_node_native.py -p no:asyncio`; `python scripts/e2e_rules_at_block.py provision --dir D && python scripts/e2e_rules_at_block.py run --dir D`; the same two steps with `scripts/scale_rules_at_block.py`.
@@ -314,8 +334,9 @@ Out of scope: a proof for a light client (it would need a committed root of the 
 - `status`, `owns` and `displaced_by` are read from the engine's text; `implied` is the engine's verdict on the formula. Neither says what the evaluator does at one step (§3).
 - `implied: null` is not a verdict. Its reason says whether the engine gave none, gave none in time, or was not asked in this answer.
 - A rule kept inside an alternative is recognised when its conjunct appears there as the engine printed it before. If the engine rewrites it inside the alternative, the rule reads `displaced`; its `implied` is unaffected.
-- `not_taken` is found by aligning a block's rule transactions with that block's journal entries, so it covers the blocks in which at least one rule was taken. It gives no reason, and does not say whether the engine was asked: the committed journal holds no entry either way. A rule refused at admission never reaches a block and is not listed.
-- The registry at an earlier block exists from the first commit that recorded it (§6). Rule-change requests are tip only (§4).
+- `not_taken` is found by aligning a block's rule transactions with that block's journal entries, in every block recorded as carrying one; blocks committed before the record existed are counted, not read. It gives no reason, and does not say whether the engine was asked: the committed journal holds no entry either way. A rule refused at admission never reaches a block and is not listed.
+- The registry at an earlier block exists from the first commit that recorded it (§6), and is answered only when the header's `state_hash` confirms it.
+- A width that main or the engine refuses: refused by main's width screens at admission, the rule never reaches a block; refused when the block is applied, it leaves the spec as it was and reads `refused`, or `not_taken` on a node. Every unit is read from the text the engine prints, so no unit reads a width the engine did not commit.
 - The answer is the state after a block, not between two transactions of it.
 - The answer is computed by the node from committed history. Every node with the same chain gives the same text and statuses, and the same verdict where it has one, but it is not proven to a light client.
 
@@ -333,3 +354,13 @@ Out of scope: a proof for a light client (it would need a committed root of the 
 - **Changed: the reads.** The slice was read whole under the db lock on every call; it is now link-checked as a stream in bounded holds, and the point reached is remembered (§2). A replay is kept by its last rule entry, so a block of transfers costs no replay. The commit record was found by a scan of one row per block (13 ms at 100,000 blocks) and an orphan by a walk from the head; both are lookups now. At the tip the registry was read whole; the account's rows are read by key.
 - **Added:** the client command (§1); persistent state with measured sizes (§6); dependencies (§7); costs as functions (§8); the named test plan (§9); the web wallet's panel (§1, §10); the bound on rule entries and on the answers held for a rebuild (§8, §6).
 - **Decided:** the three questions (§12).
+
+### What the revision of 20 Dec adds
+
+- **Checked against the header.** The registry and the RESET at an earlier block were checked against what the node itself recorded; they are now checked against the parts the block header's `state_hash` commits to (§3, §4). A record forged consistently with itself is refused.
+- **Who holds a text.** The same text from two accounts, and the units a RESET re-applies, are credited to the first sender, as main stores them (`same_text_as`, `also_sent_by`, `held_since_reset`, §3). Rules before a RESET no longer read a bare `reinitialized`.
+- **`not_taken` in any block,** not only in blocks where a rule was taken (§3, §11).
+- **Long chains.** `full` over 1,000 entries was refused; it is now served from one kept replay fed only new entries (§8).
+- **More cases on the engine,** checked against the evaluator's own outputs on each side of every guard: overlapping guards in both orders, a guard on `i2`, a guard over a disjunction (§3, §9).
+- **Wording.** Ownership is by the entry after which a unit last entered the spec (§3); what a refused width reads (§11).
+
