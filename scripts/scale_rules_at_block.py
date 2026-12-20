@@ -64,7 +64,7 @@ def rule(k):
 # and the blocks recorded as carrying a rule transaction.
 VIEW_TABLES = {
     "rule_state_parts_v1": "length(block_hash) + 8 + length(cons_sha256) + length(app_sha256)"
-                           " + length(accounts_hash) + length(meta_json)",
+                           " + length(accounts_hash) + length(meta_sha256)",
     "rule_state_texts_v1": "length(sha256) + length(text)",
     "rule_carriers_v1": "length(block_hash) + 16",
 }
