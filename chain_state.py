@@ -1205,6 +1205,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
+            _note_view_state(block.block_hash, block.header.block_number, next_snapshot, block)
 
             # Governance activation just changed the active consensus rule: rebuild
             # the live interpreter to that single revision (matching a restart)
@@ -1270,6 +1271,28 @@ def _note_rebuilt_clauses(block_hash, height, manager) -> None:
         db.record_clause_history(block_hash, height, changes, registry.root().hex())
     except Exception as e:
         print(f"[WARN][chain_state] clause history not recorded for block #{height}: {e}")
+
+
+def _note_view_state(block_hash, height, snapshot, block=None) -> None:
+    """Record the four parts a committed block's state hash is computed from
+    (the rules-in-force view checks an answer at an earlier block against that
+    block's header). Read-only on consensus state; after the commit; never
+    raises."""
+    try:
+        import rules_view
+        meta = snapshot.metadata or {}
+        manager = meta.get("lifecycle_manager")
+        db.record_state_parts(
+            block_hash, height,
+            meta.get("consensus_rules_state") or "",
+            (snapshot.tau_bytes or b"").decode("utf-8", errors="ignore"),
+            compute_accounts_hash(meta.get("balances") or {}, meta.get("sequence_numbers") or {}),
+            manager.consensus_meta_args(),
+            carriers=([c["index"] for c in rules_view.carriers_of(block.to_dict())]
+                      if block is not None else ()),
+        )
+    except Exception as e:
+        print(f"[WARN][chain_state] state parts not recorded for block #{height}: {e}")
 
 
 def _replay_chain(start_block, path_hashes):
@@ -1528,6 +1551,7 @@ def _replay_chain(start_block, path_hashes):
                                       reason="state_hash invariant mismatch")
 
             _record_retractable_events(block, next_snapshot)
+            _note_view_state(block.block_hash, block.header.block_number, next_snapshot, block)
 
             if _enabled:
                 # The block's evaluator history becomes durable exactly as a live

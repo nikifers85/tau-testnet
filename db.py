@@ -418,6 +418,37 @@ def init_db():
                     root       TEXT NOT NULL
                 );
             ''')
+            # Rules-in-force view (bounty 02): the four parts each block's state
+            # hash is computed from, recorded after the commit so that an
+            # answer at an earlier block is checked against the block header
+            # every node agreed on, not against a record of this node. Texts
+            # are kept once, by their sha256. Nothing in consensus reads them.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_state_texts_v1 (
+                    sha256 TEXT PRIMARY KEY,
+                    text   TEXT NOT NULL
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_carriers_v1 (
+                    block_hash TEXT NOT NULL,
+                    height     INTEGER NOT NULL,
+                    tx_index   INTEGER NOT NULL,
+                    PRIMARY KEY (block_hash, tx_index)
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_rule_carriers_height '
+                         'ON rule_carriers_v1(height);')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_state_parts_v1 (
+                    block_hash    TEXT PRIMARY KEY,
+                    height        INTEGER NOT NULL,
+                    cons_sha256   TEXT NOT NULL,
+                    app_sha256    TEXT NOT NULL,
+                    accounts_hash TEXT NOT NULL,
+                    meta_json     TEXT NOT NULL
+                );
+            ''')
             # Co-signature approval requests: parked transfers awaiting votes.
             # The book root (including which approvers have voted) is bound into
             # consensus_meta_hash, so this must be written in the same
@@ -1147,6 +1178,8 @@ def reset_committed_journal() -> None:
             # The registry history is re-derived by the same replay.
             _db_conn.execute('DELETE FROM rule_clause_changes_v1')
             _db_conn.execute('DELETE FROM rule_clause_roots_v1')
+            _db_conn.execute('DELETE FROM rule_state_parts_v1')
+            _db_conn.execute('DELETE FROM rule_carriers_v1')
             _db_conn.execute('DELETE FROM chain_state WHERE key = ?', (_CLAUSE_HISTORY_GAP_KEY,))
 
 
@@ -2803,6 +2836,102 @@ def record_clause_history(block_hash: str, height: int, changes, root: str) -> N
         except Exception:
             pass
         logger.warning("rule clause history not recorded at height %s: %s", height, exc)
+
+
+def _meta_to_json(value):
+    if isinstance(value, (bytes, bytearray)):
+        return {"__b": bytes(value).hex()}
+    if isinstance(value, dict):
+        return {"__d": [[_meta_to_json(k), _meta_to_json(v)] for k, v in value.items()]}
+    if isinstance(value, (list, tuple)):
+        return {"__t" if isinstance(value, tuple) else "__l": [_meta_to_json(v) for v in value]}
+    return value
+
+
+def _meta_from_json(value):
+    if isinstance(value, dict):
+        if "__b" in value:
+            return bytes.fromhex(value["__b"])
+        if "__d" in value:
+            return {_meta_from_json(k): _meta_from_json(v) for k, v in value["__d"]}
+        if "__t" in value:
+            return tuple(_meta_from_json(v) for v in value["__t"])
+        if "__l" in value:
+            return [_meta_from_json(v) for v in value["__l"]]
+    return value
+
+
+def record_state_parts(block_hash: str, height: int, consensus_rules: str,
+                       application_rules: str, accounts_hash, meta_args: dict,
+                       carriers=()) -> None:
+    """Record, after a block is committed, the four parts its state hash is
+    computed from (bounty 02): the consensus and application rule texts (kept
+    once, by sha256), the accounts hash and the arguments of the consensus meta
+    hash; and the positions of the block's rule transactions (`carriers`), so
+    a rule transaction in a block where no rule was taken is found by key.
+    Its own transaction, after the commit: it never fails or changes a
+    commit, and never raises. A block without parts answers "not available" for
+    what rests on them; nothing is answered from an unchecked record."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    try:
+        cons = consensus_rules or ""
+        app = application_rules or ""
+        acc = accounts_hash.hex() if isinstance(accounts_hash, (bytes, bytearray)) else str(accounts_hash)
+        cs = hashlib.sha256(cons.encode("utf-8")).hexdigest()
+        as_ = hashlib.sha256(app.encode("utf-8")).hexdigest()
+        meta = json.dumps(_meta_to_json(meta_args), sort_keys=True, separators=(",", ":"))
+        with _db_lock:
+            with _db_conn:
+                for sha, text in ((cs, cons), (as_, app)):
+                    _db_conn.execute('INSERT OR IGNORE INTO rule_state_texts_v1 (sha256, text) '
+                                     'VALUES (?, ?)', (sha, text))
+                for index in carriers or ():
+                    _db_conn.execute('INSERT OR IGNORE INTO rule_carriers_v1 '
+                                     '(block_hash, height, tx_index) VALUES (?, ?, ?)',
+                                     (block_hash, int(height), int(index)))
+                _db_conn.execute(
+                    'INSERT OR REPLACE INTO rule_state_parts_v1 '
+                    '(block_hash, height, cons_sha256, app_sha256, accounts_hash, meta_json) '
+                    'VALUES (?, ?, ?, ?, ?, ?)', (block_hash, int(height), cs, as_, acc, meta))
+    except Exception as exc:
+        logger.warning("state parts not recorded for block %s: %s", str(block_hash)[:12], exc)
+
+
+def carrier_blocks_through(height: int) -> dict:
+    """The canonical blocks up to `height` recorded as carrying a shared-spec
+    rule transaction, by the height index, and how many blocks in that range
+    have no record (their rule transactions are not looked for)."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        blocks = [r[0] for r in _db_conn.execute(
+            'SELECT DISTINCT block_hash FROM rule_carriers_v1 WHERE height <= ? '
+            'ORDER BY height', (int(height),))]
+        recorded = _db_conn.execute(
+            'SELECT COUNT(*) FROM rule_state_parts_v1 WHERE height BETWEEN 1 AND ?',
+            (int(height),)).fetchone()[0]
+    return {"blocks": blocks, "unrecorded": max(0, int(height) - int(recorded))}
+
+
+def state_parts_at(block_hash: str):
+    """The recorded state parts of one block, or None:
+    ``(consensus_rules, application_rules, accounts_hash_bytes, meta_args)``."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        row = _db_conn.execute(
+            'SELECT p.accounts_hash, p.meta_json, c.text, a.text FROM rule_state_parts_v1 p '
+            'JOIN rule_state_texts_v1 c ON c.sha256 = p.cons_sha256 '
+            'JOIN rule_state_texts_v1 a ON a.sha256 = p.app_sha256 '
+            'WHERE p.block_hash = ?', (block_hash,)).fetchone()
+    if row is None:
+        return None
+    acc, meta, cons, app = row
+    return cons, app, bytes.fromhex(acc), _meta_from_json(json.loads(meta))
 
 
 def clause_registry_at(block_hash: str, height: int):

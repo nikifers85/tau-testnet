@@ -583,21 +583,14 @@ class ConsensusLifecycleManager:
             self.approval_threshold = max(1, (2 * n_validators + 2) // 3)
         return self.approval_threshold
 
-    def consensus_meta_hash(self) -> bytes:
-        """Canonical BLAKE3 digest of this manager's consensus metadata.
-
-        Single source of truth for every state-hash call site (chain_state,
-        engine, createblock). Binds the active validator set, pending/scheduled
-        governance, votes, AND the resolved quorum policy, so none of those
-        fields can drift between code paths or between nodes without surfacing
-        as a state-hash mismatch.
-        """
-        from consensus.state import compute_consensus_meta_hash
+    def consensus_meta_args(self) -> Dict[str, Any]:
+        """The arguments of `compute_consensus_meta_hash` for this manager's
+        state. `consensus_meta_hash` is exactly that function over them; the
+        rules-in-force view records them per block to check them against the
+        block's state hash."""
         vote_records = [
             (uid, voter) for uid, voters in self.votes.items() for voter in voters
         ]
-        # Shared with scripts/gen_genesis.py so the two cannot drift apart; the
-        # non-default gating lives there (hash-compat).
         # Shared with scripts/gen_genesis.py so the two cannot drift apart; the
         # non-default gating lives there (hash-compat).
         empty_book = self.rule_offers.is_empty()
@@ -619,7 +612,7 @@ class ConsensusLifecycleManager:
             shared_rule_count=self.shared_rule_count,
             shared_rule_nodes=self.shared_rule_nodes,
         )
-        return compute_consensus_meta_hash(
+        return dict(
             host_contract={},
             active_validators=list(self.active_validators),
             pending_updates=list(self.pending_updates),
@@ -628,6 +621,18 @@ class ConsensusLifecycleManager:
             checkpoint_references=[],
             mechanism_specific_metadata=mech,
         )
+
+    def consensus_meta_hash(self) -> bytes:
+        """Canonical BLAKE3 digest of this manager's consensus metadata.
+
+        Single source of truth for every state-hash call site (chain_state,
+        engine, createblock). Binds the active validator set, pending/scheduled
+        governance, votes, AND the resolved quorum policy, so none of those
+        fields can drift between code paths or between nodes without surfacing
+        as a state-hash mismatch.
+        """
+        from consensus.state import compute_consensus_meta_hash
+        return compute_consensus_meta_hash(**self.consensus_meta_args())
 
     def preview_validator_patch(self, patch: Optional[Dict[str, Any]]) -> set[str]:
         """Return the validator set that would result if this host patch activated.

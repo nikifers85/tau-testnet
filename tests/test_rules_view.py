@@ -219,22 +219,92 @@ def _save(head, height, registry):
     plan.confirm()
 
 
+_HEADERS = {}
+
+
+def _meta_args(clauses_root):
+    mech = {"vote_quorum": "2/3"}
+    if clauses_root:
+        mech.update(rule_offers_root="ab" * 32, rule_clauses_root=clauses_root)
+    return dict(host_contract={}, active_validators=[b"\x01" * 48], pending_updates=[],
+                vote_records=[], activation_schedule=[], checkpoint_references=[],
+                mechanism_specific_metadata=mech)
+
+
+def _header(head, registry, record=True):
+    """The block's header commits to the four state parts; the node records
+    them after the commit."""
+    from consensus.state import compute_consensus_meta_hash, compute_consensus_state_hash
+    root = registry.root().hex() if len(registry) else ""
+    meta, acc = _meta_args(root), b"\x07" * 32
+    _HEADERS[head] = compute_consensus_state_hash(
+        b"cons", b"app", acc, compute_consensus_meta_hash(**meta))
+    if record:
+        db.record_state_parts(head, int(head[1:]), "cons", "app", acc, meta)
+
+
 @pytest.fixture
-def history(temp_database):
+def history(temp_database, monkeypatch):
     from consensus.clause_registry import ClauseRegistry
+    _HEADERS.clear()
+    monkeypatch.setattr(db, "get_block_by_hash",
+                        lambda h: {"header": {"state_hash": _HEADERS[h]}} if h in _HEADERS else None)
     reg = ClauseRegistry()
-    _save("b0", 0, reg)
+    _save("b0", 0, reg); _header("b0", reg)
     reg[(A, 5)] = "policy v1"
-    _save("b1", 1, reg)
-    _save("b2", 2, reg)                                   # a block that changes nothing
+    _save("b1", 1, reg); _header("b1", reg)
+    _save("b2", 2, reg); _header("b2", reg)              # a block that changes nothing
     reg[(A, 5)] = "policy v2"
     reg[(A, 0xFFFFFFFF)] = "guard"
     reg[(B, 5)] = "other"
-    _save("b3", 3, reg)
+    _save("b3", 3, reg); _header("b3", reg)
     del reg[(B, 5)]
-    _save("b4", 4, reg)
+    _save("b4", 4, reg); _header("b4", reg)
     db.set_chain_state_value("canonical_head_hash", "b4")
     return reg
+
+
+def test_an_earlier_block_is_checked_against_its_header_not_a_record_of_this_node(
+        history, monkeypatch):
+    """Forge the history consistently: the changes and the root this node
+    recorded for b2 agree with each other, so a check against the node's own
+    record would pass. The header's state hash commits to another root."""
+    from consensus.clause_registry import ClauseRegistry
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
+    forged = ClauseRegistry({(A, 5): "forged"}).root().hex()
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("UPDATE rule_clause_changes_v1 SET clause_body = 'forged' "
+                            "WHERE height = 1")
+        db._db_conn.execute("UPDATE rule_clause_roots_v1 SET root = ? WHERE height IN (1, 2)",
+                            (forged,))
+    out = rules_view._registry(A, "b2", 2)
+    assert out["available"] is False and "state hash commits to" in out["reason"]
+    good = rules_view._registry(A, "b3", 3)
+    assert good["available"] and good["checked_against"].endswith(_HEADERS["b3"])
+
+
+def test_recorded_state_parts_that_do_not_reproduce_the_header_are_not_used(history, monkeypatch):
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
+    assert rules_view.state_in_header("b3")["ok"]
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("UPDATE rule_state_parts_v1 SET accounts_hash = ? "
+                            "WHERE block_hash = 'b3'", ("08" * 32,))
+    got = rules_view.state_in_header("b3")
+    assert got == {"ok": False, "reason": "the recorded state parts do not reproduce the "
+                                          "block header's state hash"}
+    assert rules_view._registry(A, "b3", 3)["available"] is False
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("DELETE FROM rule_state_parts_v1 WHERE block_hash = 'b1'")
+    assert "not recorded" in rules_view._registry(A, "b1", 1)["reason"]
+
+
+def test_the_state_parts_round_trip_and_a_rebuild_empties_them(history):
+    cons, app, acc, meta = db.state_parts_at("b4")
+    assert (cons, app, acc) == ("cons", "app", b"\x07" * 32)
+    assert meta["active_validators"] == [b"\x01" * 48]
+    assert meta["mechanism_specific_metadata"]["rule_clauses_root"] == history.root().hex()
+    db.reset_committed_journal()
+    assert db.state_parts_at("b4") is None
 
 
 def test_each_commit_records_its_changes_and_the_root_after_it(history):
@@ -312,6 +382,8 @@ def test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap(history
         db._write_rule_clauses(plan)                         # the commit's own write
     plan.confirm()
     monkeypatch.undo()
+    monkeypatch.setattr(db, "get_block_by_hash",
+                        lambda h: {"header": {"state_hash": _HEADERS[h]}} if h in _HEADERS else None)
     rows = {(r["acceptor_pubkey"], r["target_stream"]): r["clause_body"]
             for r in db.load_rule_clauses()}
     assert rows[(B, 5)] == "back"                            # the commit landed whole
@@ -546,19 +618,79 @@ def _fake_replay(monkeypatch, calls=None):
     rules_view.clear_cache()
 
 
-def test_a_full_replay_over_the_bound_is_refused_not_run(chain, monkeypatch):
-    calls = []
-    _fake_replay(monkeypatch, calls)
-    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 2)
-    out = rules_view.rules_at(chain["h1"], full=True)            # 3 entries
-    assert out["status"] == rules_view.VIEW_UNAVAILABLE and "bound" in out["reason"]
-    assert calls == []
-    assert rules_view.rules_at(chain["h1"])["status"] == "ok"    # rules only still answers
+class _FakeReplayer:
+    made = []
+
+    def __init__(self, commit, entries, **kw):
+        self.fed, self.first_seq, self.first_prev = [], None, None
+        self.last_seq = self.last_link = None
+        self.started, self.replayed, self.disposed = False, 0, False
+        _FakeReplayer.made.append(self)
+
+    def feed(self, entries, fingerprints, rules_only=False):
+        for e in entries:
+            self.fed.append(e.seq)
+            self.last_seq, self.last_link = e.seq, e.link
+            self.replayed += 1
+
+    def result(self, commit, rules_only=False, first_seq=None):
+        return {"running_spec": {"text": "always (a).", "replayed_entries": self.replayed,
+                                 "mode": "full"},
+                "units": [], "introduced": {}, "lost": {}, "owner": {}, "slice_start": first_seq}
+
+    def dispose(self):
+        self.disposed = True
 
 
-def test_a_failed_fast_replay_over_the_bound_does_not_fall_back(chain, monkeypatch):
+def _wait_live():
+    t = rules_view._live["thread"]
+    if t is not None:
+        t.join(5)
+
+
+def test_a_full_replay_over_the_bound_is_kept_and_fed_only_new_entries(chain, monkeypatch):
+    """Past the bound a full replay does not run inside an answer: it is built
+    once in the background and kept, and a later block feeds it only the
+    entries committed since."""
     _fake_replay(monkeypatch)
-    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 2)
+    _FakeReplayer.made = []
+    monkeypatch.setattr(rules_view, "_Replayer", _FakeReplayer)
+    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 1)
+    rules_view._live.update(key=None, replayer=None, thread=None, error=None)
+    first = rules_view.rules_at(chain["h1"], full=True)              # 3 entries
+    assert first["status"] == rules_view.VIEW_UNAVAILABLE and first["retry"] is True
+    assert "background" in first["reason"]
+    _wait_live()
+    again = rules_view.rules_at(chain["h1"], full=True)
+    assert again["status"] == "ok" and again["running_spec"]["kept_full_replay"] is True
+    built = _FakeReplayer.made[0]
+    assert built.fed == [1, 2, 3]
+    # another slice (after the activation of block 2): the kept replay is replaced
+    h4 = _block(4, chain["h3"])
+    _commit(h4, chain["h3"], [_entry(6, "step"), _entry(7, "step")], 5)
+    db.set_chain_state_value("canonical_head_hash", h4)
+    rules_view.clear_cache()
+    assert rules_view.rules_at(chain["h3"], full=True)["status"] == rules_view.VIEW_UNAVAILABLE
+    _wait_live()
+    assert rules_view.rules_at(chain["h3"], full=True)["status"] == "ok"
+    kept = _FakeReplayer.made[1]
+    assert kept.fed == [4, 5] and built.disposed
+    # a later block of the same slice: only the entries committed since are fed
+    rules_view.clear_cache()
+    out = rules_view.rules_at(h4, full=True)
+    assert out["status"] == "ok" and kept.fed == [4, 5, 6, 7] and len(_FakeReplayer.made) == 2
+    # a block before the point the kept replay reached is not answered from it
+    rules_view.clear_cache()
+    back = rules_view.rules_at(chain["h3"], full=True)
+    assert back["status"] == rules_view.VIEW_UNAVAILABLE and "past this block" in back["reason"]
+
+
+def test_a_failed_fast_replay_over_the_bound_goes_to_the_kept_full_replay(chain, monkeypatch):
+    _fake_replay(monkeypatch)
+    _FakeReplayer.made = []
+    monkeypatch.setattr(rules_view, "_Replayer", _FakeReplayer)
+    monkeypatch.setattr(rules_view, "FULL_REPLAY_MAX_ENTRIES", 1)
+    rules_view._live.update(key=None, replayer=None, thread=None, error=None)
     calls = []
 
     def replay(rows, commit, *, rules_only=False, **kw):
@@ -567,7 +699,12 @@ def test_a_failed_fast_replay_over_the_bound_does_not_fall_back(chain, monkeypat
     monkeypatch.setattr(rules_view, "_replay", replay)
     out = rules_view.rules_at(chain["h1"])
     assert out["status"] == rules_view.VIEW_UNAVAILABLE and calls == [True]
-    assert "diverged" in out["reason"] and "bound" in out["reason"]
+    assert "background" in out["reason"]
+    _wait_live()
+    out = rules_view.rules_at(chain["h1"])
+    assert out["status"] == "ok"
+    assert "diverged" in out["running_spec"]["rules_only_failed"]
+    assert _FakeReplayer.made[0].fed == [1, 2, 3]
 
 
 def test_during_a_rebuild_the_last_committed_head_keeps_its_answer(chain, monkeypatch):
@@ -895,3 +1032,100 @@ def test_a_block_whose_spec_revision_the_rules_alone_do_not_give_is_replayed_in_
     assert out["status"] == "ok" and calls == [(True, 2), (False, 9)]
     assert "spec_revision 7" in out["running_spec"]["rules_only_failed"]
     assert rules_view.rules_at(heads[2])["cached"] and len(calls) == 2
+
+
+# --- one text sent more than once, and the units a RESET re-applied ------------
+
+def _acc(seq, text, who, tx):
+    return {"journal_seq": seq, "rule_text": text, "outcome": "ACCEPTED_CHANGED",
+            "submitter": who, "tx_hash": tx, "block_hash": "b%d" % seq}
+
+
+def test_the_earliest_sender_holds_a_text_and_later_senders_point_to_it():
+    """Two accounts send one exact text: the engine's text does not change for
+    the second, main stores the text once at its first position, so the first
+    holds it and the second reads `same_text_as` (before any reset)."""
+    revs = [_acc(7, "always ( o26[t] = 7 ).", A, "t7"), _acc(9, "always  ( o26[t] = 7 ).", B, "t9")]
+    replayed = {"slice_start": 1, "owner": {}, "unit_intro": {}}
+    rules_view._credit_same_text(revs, replayed)
+    assert revs[1]["same_text_as"] == {"journal_seq": 7, "submitter": A, "tx_hash": "t7"}
+    assert revs[0]["also_sent_by"] == [{"journal_seq": 9, "submitter": B, "tx_hash": "t9"}]
+    assert "same_text_as" not in revs[0]
+
+
+def test_after_an_activation_each_unit_is_credited_to_its_first_sender():
+    """A, B, A, then an activation: main re-applies A and B once each, in
+    first-sent order. B's part is in force again; A's first sender holds A, with
+    what it owns now and the unit that removed the rest; A's second sending
+    points to the first."""
+    a, b = "always ( o26[t] = 7 && o27[t] = 9 ).", "always ( o26[t] = 3 )."
+    revs = [_acc(7, a, A, "t7"), _acc(10, b, A, "t10"), _acc(12, a, B, "t12"),
+            {"journal_seq": 20, "outcome": "RESET", "block_hash": "b20",
+             "reinitialized_from": [a, b]}]
+    replayed = {
+        "slice_start": 20,
+        "unit_intro": {rules_view._norm(a): ["o26 = 7", "o27 = 9"], rules_view._norm(b): ["o26 = 3"]},
+        "owner": {"o27 = 9": 20, "o26 = 3": 20},
+        "unit_of": {"o27 = 9": rules_view._norm(a), "o26 = 3": rules_view._norm(b)},
+        "removed_by": {"o26 = 7": 20}, "removed_unit": {"o26 = 7": rules_view._norm(b)},
+        "shares": {}}
+    rules_view._credit_same_text(revs, replayed)
+    first_a, first_b, second_a = revs[0], revs[1], revs[2]
+    assert first_a["status"] == "partially_displaced" and first_a["owns"] == ["o27 = 9"]
+    assert first_a["displaced_by"] == [{"journal_seq": 10, "tx_hash": "t10", "block_hash": "b10",
+                                        "in_reset": 20}]
+    assert first_a["held_since_reset"] == {"journal_seq": 20, "block_hash": "b20"}
+    assert first_b["status"] == "in_force" and first_b["owns"] == ["o26 = 3"]
+    assert second_a["same_text_as"]["journal_seq"] == 7 and "held_since_reset" not in second_a
+    assert first_a["also_sent_by"][0]["submitter"] == B
+
+
+def test_a_refused_rule_holds_no_text():
+    revs = [dict(_acc(7, "always ( o29[t] = 4 && o29[t] = 5 ).", A, "t7"), outcome="REJECTED_RULE"),
+            _acc(9, "always ( o29[t] = 4 && o29[t] = 5 ).", B, "t9")]
+    rules_view._credit_same_text(revs, {"slice_start": 1})
+    assert "same_text_as" not in revs[1] and "also_sent_by" not in revs[0]
+
+
+def test_the_reset_is_checked_against_the_rules_its_block_commits_to(temp_database, monkeypatch):
+    """Main re-initializes from restore_plan_for(consensus rules, application
+    rules) of the activation block; both are parts of its state hash."""
+    import chain_state
+    from consensus.state import compute_consensus_meta_hash, compute_consensus_state_hash
+    meta, acc = _meta_args(""), b"\x07" * 32
+    state = compute_consensus_state_hash(b"always (o1[t] = 0).", b"always ( o26[t] = 7 ).", acc,
+                                         compute_consensus_meta_hash(**meta))
+    monkeypatch.setattr(db, "get_block_by_hash", lambda h: {"header": {"state_hash": state}})
+    db.record_state_parts("b9", 9, "always (o1[t] = 0).", "always ( o26[t] = 7 ).", acc, meta)
+    units = [u["text"] for u in chain_state.restore_plan_for("always (o1[t] = 0).",
+                                                            "always ( o26[t] = 7 ).")]
+    revs = [{"journal_seq": 30, "outcome": "RESET", "block_hash": "b9", "reinitialized_from": units}]
+    assert rules_view._reset_against_header(revs, 30)["ok"] is True
+    revs[0]["reinitialized_from"] = units[:-1]
+    assert rules_view._reset_against_header(revs, 30)["ok"] is False
+    assert rules_view._reset_against_header(revs, 31)["checked"] is False
+
+
+def test_a_rejected_rule_in_a_block_where_no_rule_was_taken_is_listed(monkeypatch):
+    """The block carries one rule transaction and the journal has no entry for
+    it, so no revision points at that block: it is read because it is recorded
+    as carrying a rule transaction."""
+    _blocks(monkeypatch, {"b5": {"tx_ids": ["t0", "t1"], "transactions": [
+        {"sender_pubkey": A, "operations": {"1": "transfer"}},
+        {"sender_pubkey": B, "operations": {"0": "always ( o29[t] = 4 && o29[t] = 5 )."}}]}})
+    assert rules_view._attribute([], None) == []
+    got = rules_view._attribute([], None, ["b5"])
+    assert [(r["tx_hash"], r["submitter"], r["status"]) for r in got] == [("t1", B, "not_taken")]
+
+
+def test_blocks_with_rule_transactions_are_found_by_key(temp_database):
+    db.record_state_parts("b1", 1, "", "", b"\x00" * 32, _meta_args(""), carriers=[])
+    db.record_state_parts("b2", 2, "", "", b"\x00" * 32, _meta_args(""), carriers=[1, 3])
+    db.record_state_parts("b4", 4, "", "", b"\x00" * 32, _meta_args(""), carriers=[0])
+    assert db.carrier_blocks_through(3) == {"blocks": ["b2"], "unrecorded": 1}
+    assert db.carrier_blocks_through(4) == {"blocks": ["b2", "b4"], "unrecorded": 1}
+    with db._db_lock:
+        plan = " ; ".join(r[3] for r in db._db_conn.execute(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT block_hash FROM rule_carriers_v1 "
+            "WHERE height <= ? ORDER BY height", (4,)))
+    assert "idx_rule_carriers_height" in plan, plan

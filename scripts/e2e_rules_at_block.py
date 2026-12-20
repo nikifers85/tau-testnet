@@ -421,7 +421,8 @@ def check_registry_history(node, seen, label):
            or {}).get("registry") or {}
     check(f"{label}: pad1's R0 at the block that set it, folded and root-checked",
           reg.get("available") is True and reg.get("source") == "folded"
-          and ((reg.get("chain") or [{}])[0].get("rule") or {}).get("sha256") == SEEN_REG["r0"],
+          and ((reg.get("chain") or [{}])[0].get("rule") or {}).get("sha256") == SEEN_REG["r0"]
+          and str(reg.get("checked_against", "")).startswith("the block header's state_hash "),
           reg)
     before = (rules(node, seen["b1"]["block_hash"], SEEN_REG["pad1"]).get("data")
               or {}).get("registry") or {}
@@ -542,6 +543,12 @@ def scenario_activation(node1, node2, sg):
     check("per rule before the activation: U1, U2, U2, U1 = partially displaced, displaced, "
           "no_change, in force",
           [x[1] for x in bst] == ["partially_displaced", "displaced", "no_change", "in_force"], bst)
+    brs = [r for r in (before.get("data") or {}).get("revisions") or []
+           if r.get("rule_text") in (U1, U2)]
+    check("before the activation: the second sendings of A and B point to the first",
+          len(brs) == 4 and (brs[2].get("same_text_as") or {}).get("journal_seq") == brs[1]["journal_seq"]
+          and (brs[3].get("same_text_as") or {}).get("journal_seq") == brs[0]["journal_seq"],
+          [(r.get("status"), r.get("same_text_as")) for r in brs])
     gov = (node1.rpc("getgovernance").get("data") or {})
     activate_at = int(gov.get("min_activation_height_for_next_update") or node1.height() + 2) + 3
     upd = sg.gov(node1, {"rule_revisions": [GOV], "activate_at_height": activate_at},
@@ -567,10 +574,26 @@ def scenario_activation(node1, node2, sg):
         EVIDENCE["reset_units"] = units
         idx = [i for i, t in enumerate(units) if "o26" in t]
         say(f"  RESET units with o26, in order: {[units[i] for i in idx]}")
-    ast = [(r.get("rule_text"), r.get("status")) for r in d.get("revisions") or []
-           if r.get("rule_text") in (U1, U2)]
-    check("per rule after the activation: every earlier rule is 'reinitialized'",
-          ast and all(x[1] == "reinitialized" for x in ast), ast)
+    mine = [r for r in d.get("revisions") or [] if r.get("rule_text") in (U1, U2)]
+    ast = [(r.get("rule_text"), r.get("status"), bool(r.get("held_since_reset")),
+            (r.get("same_text_as") or {}).get("journal_seq")) for r in mine]
+    EVIDENCE["after_activation_per_rule"] = ast
+    # A, B, A, then the activation re-applies A and B once each, in first-sent
+    # order. The first A holds A: o26 = 7 is gone (B's unit took o26), o27 = 9
+    # stays. The first B holds B, in force again. The second sendings point to
+    # the first.
+    check("per rule after the activation: each unit held by its first sender, the later "
+          "sendings point to it",
+          len(mine) == 4 and [x[1] for x in ast[:2]] == ["partially_displaced", "in_force"]
+          and ast[0][2] and ast[1][2]
+          and ast[2][3] == mine[1]["journal_seq"] and ast[3][3] == mine[0]["journal_seq"], ast)
+    check("the first A owns o27 = 9 after the activation and names B's unit as what took o26",
+          mine and mine[0].get("owns") == [O27_9]
+          and any(x.get("in_reset") for x in mine[0].get("displaced_by") or []),
+          mine[0] if mine else None)
+    check("the RESET's units are the rules the activation block's state hash commits to",
+          ((d.get("verified") or {}).get("reset_units") or {}).get("ok") is True,
+          (d.get("verified") or {}).get("reset_units"))
     by_unit = {u["conjunct"]: u.get("reinitialized_from") for u in d.get("units") or []}
     check("the unit o26 = 3 is attributed to U2 inside the RESET", by_unit.get(O26_3) == U2,
           by_unit.get(O26_3))
