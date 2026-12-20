@@ -446,7 +446,7 @@ def init_db():
                     cons_sha256   TEXT NOT NULL,
                     app_sha256    TEXT NOT NULL,
                     accounts_hash TEXT NOT NULL,
-                    meta_json     TEXT NOT NULL
+                    meta_sha256   TEXT NOT NULL
                 );
             ''')
             # Co-signature approval requests: parked transfers awaiting votes.
@@ -2865,9 +2865,9 @@ def record_state_parts(block_hash: str, height: int, consensus_rules: str,
                        application_rules: str, accounts_hash, meta_args: dict,
                        carriers=()) -> None:
     """Record, after a block is committed, the four parts its state hash is
-    computed from (bounty 02): the consensus and application rule texts (kept
-    once, by sha256), the accounts hash and the arguments of the consensus meta
-    hash; and the positions of the block's rule transactions (`carriers`), so
+    computed from (bounty 02): the consensus and application rule texts and
+    the arguments of the consensus meta hash (each kept once, by sha256), and
+    the accounts hash; and the positions of the block's rule transactions (`carriers`), so
     a rule transaction in a block where no rule was taken is found by key.
     Its own transaction, after the commit: it never fails or changes a
     commit, and never raises. A block without parts answers "not available" for
@@ -2882,9 +2882,12 @@ def record_state_parts(block_hash: str, height: int, consensus_rules: str,
         cs = hashlib.sha256(cons.encode("utf-8")).hexdigest()
         as_ = hashlib.sha256(app.encode("utf-8")).hexdigest()
         meta = json.dumps(_meta_to_json(meta_args), sort_keys=True, separators=(",", ":"))
+        ms = hashlib.sha256(meta.encode("utf-8")).hexdigest()
         with _db_lock:
             with _db_conn:
-                for sha, text in ((cs, cons), (as_, app)):
+                # The rule texts and the meta arguments change only with
+                # governance: each is kept once, by sha256.
+                for sha, text in ((cs, cons), (as_, app), (ms, meta)):
                     _db_conn.execute('INSERT OR IGNORE INTO rule_state_texts_v1 (sha256, text) '
                                      'VALUES (?, ?)', (sha, text))
                 for index in carriers or ():
@@ -2893,8 +2896,8 @@ def record_state_parts(block_hash: str, height: int, consensus_rules: str,
                                      (block_hash, int(height), int(index)))
                 _db_conn.execute(
                     'INSERT OR REPLACE INTO rule_state_parts_v1 '
-                    '(block_hash, height, cons_sha256, app_sha256, accounts_hash, meta_json) '
-                    'VALUES (?, ?, ?, ?, ?, ?)', (block_hash, int(height), cs, as_, acc, meta))
+                    '(block_hash, height, cons_sha256, app_sha256, accounts_hash, meta_sha256) '
+                    'VALUES (?, ?, ?, ?, ?, ?)', (block_hash, int(height), cs, as_, acc, ms))
     except Exception as exc:
         logger.warning("state parts not recorded for block %s: %s", str(block_hash)[:12], exc)
 
@@ -2924,7 +2927,8 @@ def state_parts_at(block_hash: str):
         init_db()
     with _db_lock:
         row = _db_conn.execute(
-            'SELECT p.accounts_hash, p.meta_json, c.text, a.text FROM rule_state_parts_v1 p '
+            'SELECT p.accounts_hash, m.text, c.text, a.text FROM rule_state_parts_v1 p '
+            'JOIN rule_state_texts_v1 m ON m.sha256 = p.meta_sha256 '
             'JOIN rule_state_texts_v1 c ON c.sha256 = p.cons_sha256 '
             'JOIN rule_state_texts_v1 a ON a.sha256 = p.app_sha256 '
             'WHERE p.block_hash = ?', (block_hash,)).fetchone()
