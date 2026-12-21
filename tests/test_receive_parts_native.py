@@ -121,10 +121,15 @@ def test_the_cap_is_found_by_asking_the_engine(real, name, field, refused, cap):
     assert sender_policy.hold_cap(PARTS[name], values, field, refused, pool="apply") == cap
 
 
-def test_instant_only_has_no_cap(real):
+def test_instant_only_is_a_cap_of_zero(real):
     values = _values(2, hold_s=60, recall=1)
     assert sender_policy.hold_cap(PARTS["instant only"], values, HOLD_S, 60,
-                                  pool="apply") is None
+                                  pool="apply") == 0
+
+
+def test_a_sender_list_has_no_cap(real):
+    values = _values(2, payer=C, hold_s=60, recall=1)
+    assert sender_policy.hold_cap(PARTS["senders A"], values, HOLD_S, 60, pool="apply") is None
 
 
 # --- the node -----------------------------------------------------------------------
@@ -155,7 +160,8 @@ def set_part(name, part, text):
     p = cli_tx.build_rule_change_request_tx(
         sender_pubkey=PK[name], sequence_number=seq(name),
         expiration_time=int(time.time()) + 3600, expire_at_height=head() + 50,
-        kind=1, rule_text=text, approvers={}, fee_limit="1000", part=part)
+        kind=1, rule_text=text, approvers={}, fee_limit="1000")
+    p["part"] = part        # main's CLI builder stops at 4; the node decides 5..8
     return res_of(sendtx.queue_transaction(json.dumps(sign(name, p)), propagate=False))
 
 def pay(name, outputs, offset=0):
@@ -345,10 +351,13 @@ def test_the_sealed_balances_move_only_for_what_was_admitted(chain):
 
 def test_76_case_1_instant_only(chain):
     assert chain["x_transfer"]["ok"] is True
+    # Instant only is a cap of 0: the refusal says no hold at all is accepted.
     park = chain["x_park_blocks"]
-    assert park["ok"] is False and park["code"] == "RECIPIENT_POLICY_BLOCK"
+    assert park["ok"] is False and park["code"] == "RECIPIENT_MAX_HOLD", park
+    assert park["details"]["max_hold_blocks"] == 0
     req = chain["x_request"]
-    assert req["ok"] is False and req["code"] == "RECIPIENT_POLICY_BLOCK", req
+    assert req["ok"] is False and req["code"] == "RECIPIENT_MAX_HOLD", req
+    assert req["details"]["max_hold_blocks"] == 0
 
 
 def test_76_case_2_and_4_a_park_within_the_cap_parks(chain):

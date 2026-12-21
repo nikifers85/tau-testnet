@@ -264,9 +264,14 @@ def scenario_76(node, sg):
     t0 = node.balance(sg.pk("t"))
     check("#76.1 c -> x transfer admitted", ok(sg.pay(node, "c", [("x", 30)])))
     check("sealed", seal(node))
-    refused("#76.1 a park to x", sg.park_for(node, "c", "x", 30, blocks=5), "RECIPIENT_POLICY_BLOCK")
-    refused("#76.1 an approval request to x", sg.request(node, "a", "x", 500),
-            "RECIPIENT_POLICY_BLOCK")
+    res = sg.park_for(node, "c", "x", 30, blocks=5)
+    refused("#76.1 a park to x", res, "RECIPIENT_MAX_HOLD")
+    check("#76.1 instant only is a cap of 0 blocks", details(res).get("max_hold_blocks") == 0,
+          details(res))
+    res = sg.request(node, "a", "x", 500)
+    refused("#76.1 an approval request to x", res, "RECIPIENT_MAX_HOLD")
+    check("#76.1 the request's refusal: 0 blocks", details(res).get("max_hold_blocks") == 0,
+          details(res))
     res = sg.park_for(node, "c", "t", 40, seconds=40)
     check("#76.2 a 40 s park to t admitted", ok(res), json.dumps(res)[:300])
     check("sealed", seal(node))
