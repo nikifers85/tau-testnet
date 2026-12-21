@@ -184,16 +184,21 @@ alternative of a unit added in the same step stays with its owner.
 | `TAU_RULES_VIEW_IMPLIED_BUDGET` | 10 | seconds all the questions of one answer may take |
 | `TAU_RULES_VIEW_IMPLIED_RETRY` | 600 | seconds before a question that got no verdict in time is asked again |
 
+A value that is not a number stops the node with one line that names the
+setting, as for main's own `TAU_*` values.
+
 - The engine cannot be stopped, so a question with no verdict in time costs the
   worker that was asked. The text, the units and their owners are read before
   the first question, so the answer stands; the rule reads `implied: null` with
   the reason, and `enforced: unknown`. A later answer asks what an earlier one
   did not. A verdict is kept by the spec and the rule it was given for.
 - Kept in memory: 16 replays, 512 verdicts, the rule entries of 4 slices, the
-  rule transactions of 1024 blocks, 64 answers held for a rebuild.
-- The tip is main's last committed head. While a rebuild runs, the view returns
-  the answer it last computed for that head, marked `held`; anything else is
-  `VIEW_UNAVAILABLE` until re-committed.
+  rule transactions of 1024 blocks.
+- The tip is main's last committed head. While a rebuild or a reorganisation
+  replays the chain, main keeps the stored records of that head until one
+  transaction swaps the replay in, so the view answers as usual. Just after the
+  swap, until main names the new head, a question about the old head answers
+  `VIEW_UNAVAILABLE` with `retry: true`.
 - `journal_head` is the node's own; nodes share the block, the text and
   `spec_revision`.
 

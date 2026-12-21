@@ -28,7 +28,6 @@ read from the canonical block itself.
 from __future__ import annotations
 
 import hashlib
-import os
 import threading
 import re
 import time
@@ -37,29 +36,36 @@ from collections import OrderedDict
 VIEW_UNAVAILABLE = "VIEW_UNAVAILABLE"
 
 _CACHE_MAX = 16
+def _setting(name, caster, default):
+    """A TAU_RULES_VIEW_* value through main's own coercion: a bad value stops
+    the node with one line that names it (config.env_value)."""
+    import config
+    return config.env_value(name, caster, default)
+
+
 # A full replay costs about 14 ms an entry on the pinned engine: the bound keeps
 # it near 15 s. Past it the view answers VIEW_UNAVAILABLE rather than run on.
-FULL_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_FULL_MAX", "1000"))
+FULL_REPLAY_MAX_ENTRIES = _setting("TAU_RULES_VIEW_FULL_MAX", int, 1000)
 # The rules-only replay runs the rule entries since the last RESET; the same
 # bound holds for it. Main's budget keeps the accumulating rules at 10, so only
 # rules sent again and again can reach it.
-RULES_REPLAY_MAX_ENTRIES = int(os.environ.get("TAU_RULES_VIEW_RULES_MAX", "1000"))
+RULES_REPLAY_MAX_ENTRIES = _setting("TAU_RULES_VIEW_RULES_MAX", int, 1000)
 # The journal is link-checked as a stream: this many rows per hold of the db
 # lock (about 6 us a row under the lock, 17 us a row in all).
-LINK_CHUNK = int(os.environ.get("TAU_RULES_VIEW_LINK_CHUNK", "5000"))
+LINK_CHUNK = _setting("TAU_RULES_VIEW_LINK_CHUNK", int, 5000)
 _SLICES_MAX = 4
 _CARRIERS_MAX = 1024
 # The engine is asked whether the running spec implies each rule. An answer asks
 # at most this many questions, and each may take at most this long: the engine
 # cannot be stopped, so a question without a verdict in time costs the worker.
-IMPLIED_MAX_QUESTIONS = int(os.environ.get("TAU_RULES_VIEW_IMPLIED_MAX", "32"))
-IMPLIED_TIMEOUT_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_TIMEOUT", "5"))
+IMPLIED_MAX_QUESTIONS = _setting("TAU_RULES_VIEW_IMPLIED_MAX", int, 32)
+IMPLIED_TIMEOUT_S = _setting("TAU_RULES_VIEW_IMPLIED_TIMEOUT", float, 5.0)
 # All the questions of one pass together may take this long; the rest are not
 # asked in that answer and are asked by a later one.
-IMPLIED_BUDGET_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_BUDGET", "10"))
+IMPLIED_BUDGET_S = _setting("TAU_RULES_VIEW_IMPLIED_BUDGET", float, 10.0)
 # A question that got no verdict in time is not asked again on this node for
 # this long: the same spec and rule would cost the same worker again.
-IMPLIED_RETRY_S = float(os.environ.get("TAU_RULES_VIEW_IMPLIED_RETRY", "600"))
+IMPLIED_RETRY_S = _setting("TAU_RULES_VIEW_IMPLIED_RETRY", float, 600.0)
 _IMPLIED_CACHE_MAX = 512
 _cache: "OrderedDict[str, dict]" = OrderedDict()
 _implied_cache: "OrderedDict[tuple, dict]" = OrderedDict()   # (spec sha, rule sha) -> verdict
