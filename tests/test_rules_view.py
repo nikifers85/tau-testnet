@@ -988,6 +988,19 @@ def test_the_policy_parts_of_an_account_and_who_judges_a_change():
     assert [p["part"] for p in rules_view._chain_of(other, clauses)["policy_parts"]] == [2]
 
 
+def test_a_bad_view_setting_stops_with_one_line_that_names_it():
+    """The TAU_RULES_VIEW_* values go through main's own coercion (#304)."""
+    import os
+    import subprocess
+    import sys
+    env = dict(os.environ, TAU_RULES_VIEW_LINK_CHUNK="many")
+    out = subprocess.run([sys.executable, "-c", "import rules_view"], env=env,
+                         capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert out.returncode != 0
+    assert "TAU_RULES_VIEW_LINK_CHUNK" in out.stderr.strip().splitlines()[-1]
+
+
 # --- the link check, as a stream, on a journal with real links -----------------
 
 def _linked_chain(steps_per_block=(3, 0, 4), rules=("A", "B")):
