@@ -16,11 +16,13 @@ from typing import Any, Callable
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logging.getLogger().setLevel(logging.WARNING)
 
+from errors import ConfigurationError
 from tau_testnet_cli import __version__
 from tau_testnet_cli import docker as docker_mod
 from tau_testnet_cli import keys as keys_mod
 from tau_testnet_cli import rpc as rpc_mod
 from tau_testnet_cli import tx as tx_mod
+from tau_testnet_cli.entry import report_config_error
 from tau_testnet_cli.formatting import (
     parse_json_response,
     print_error,
@@ -932,6 +934,41 @@ def cmd_rule_check(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleconflict {args.offer_id}")
 
 
+# The verdicts of commands/getruleconflict.py. The CLI does not import that
+# module, because it loads the node state.
+_VERDICT_CLEAN = "clean"
+_CONFLICT_VERDICTS = (_VERDICT_CLEAN, "warn", "conflict")
+
+
+class _NoConflictVerdict(Exception):
+    """The conflict check gave no verdict that the CLI can trust."""
+
+
+def _rule_conflict_report(response: str) -> tuple[str, list]:
+    """The verdict and the layers of a `getruleconflict` answer."""
+    try:
+        report = tx_mod._ok_answer_data("getruleconflict", response)
+    except RuntimeError as exc:
+        raise _NoConflictVerdict(str(exc)) from None
+    verdict = report.get("verdict")
+    if verdict is None:
+        raise _NoConflictVerdict("the answer has no verdict")
+    if not isinstance(verdict, str):
+        raise _NoConflictVerdict(f"the verdict is not text ({type(verdict).__name__})")
+    if verdict not in _CONFLICT_VERDICTS:
+        raise _NoConflictVerdict(f"unknown verdict '{tx_mod._printable(verdict)}'")
+    layers = report.get("layers", [])
+    if not isinstance(layers, list) or not all(
+        isinstance(layer, dict)
+        and isinstance(layer.get("layer"), str)
+        and isinstance(layer.get("status"), str)
+        and isinstance(layer.get("detail", ""), (str, type(None)))
+        for layer in layers
+    ):
+        raise _NoConflictVerdict("unreadable layers")
+    return verdict, layers
+
+
 def cmd_rule_accept(args: argparse.Namespace) -> int:
     """Accept an offer, after showing its conflict report.
 
@@ -963,27 +1000,28 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
             print_error(str(exc))
             return EXIT_LOCAL
 
-    verdict = None
-    conflict_raw = _send(args, f"getruleconflict {args.offer_id}")
-    if not rpc_mod.is_error_response(conflict_raw):
-        try:
-            report = parse_json_response(conflict_raw)["data"]
-            verdict = report.get("verdict")
-            if not args.json:
-                print(f"conflict check: {verdict}")
-                for layer in report.get("layers", []):
-                    line = f"  {layer['layer']}: {layer['status']}"
-                    if layer.get("detail"):
-                        line += f" -- {layer['detail']}"
-                    print(line)
-        except Exception:
-            verdict = None
-
-    if verdict in ("warn", "conflict") and not args.yes:
-        print_error(
-            f"conflict check returned '{verdict}'; re-run with --yes to accept anyway"
-        )
-        return EXIT_APP_ERROR
+    try:
+        verdict, layers = _rule_conflict_report(_send(args, f"getruleconflict {args.offer_id}"))
+    except _NoConflictVerdict as exc:
+        if not args.yes:
+            print_error(
+                f"conflict check gave no verdict ({exc}); re-run with --yes to accept anyway"
+            )
+            return EXIT_APP_ERROR
+        print_error(f"conflict check gave no verdict ({exc}); accepting because of --yes")
+    else:
+        if not args.json:
+            print(f"conflict check: {verdict}")
+            for layer in layers:
+                line = f"  {layer['layer']}: {layer['status']}"
+                if layer.get("detail"):
+                    line += f" -- {layer['detail']}"
+                print(line)
+        if verdict != _VERDICT_CLEAN and not args.yes:
+            print_error(
+                f"conflict check returned '{verdict}'; re-run with --yes to accept anyway"
+            )
+            return EXIT_APP_ERROR
 
     return _submit_rule_tx(
         args,
@@ -2936,7 +2974,7 @@ def _add_rule_subparsers(sub) -> None:
     )
     p_accept.add_argument(
         "--yes", action="store_true",
-        help="Accept even when the conflict check reports warn or conflict",
+        help="Accept even when the conflict check reports warn or conflict, or gives no verdict",
     )
     _tx_flags(p_accept)
     p_accept.set_defaults(func=cmd_rule_accept)
@@ -3048,6 +3086,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             raise
         return EXIT_NETWORK
+    except ConfigurationError as exc:
+        if args.verbose:
+            raise
+        return report_config_error(exc)
     except FileNotFoundError as exc:
         print_error(f"file not found: {exc}")
         if args.verbose:
