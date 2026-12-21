@@ -298,13 +298,21 @@ def test_recorded_state_parts_that_do_not_reproduce_the_header_are_not_used(hist
     assert "not recorded" in rules_view._registry(A, "b1", 1)["reason"]
 
 
-def test_the_state_parts_round_trip_and_a_rebuild_empties_them(history):
+def test_the_state_parts_round_trip_and_a_swap_replaces_them(history):
     cons, app, acc, meta = db.state_parts_at("b4")
     assert (cons, app, acc) == ("cons", "app", b"\x07" * 32)
     assert meta["active_validators"] == [b"\x01" * 48]
     assert meta["mechanism_specific_metadata"]["rule_clauses_root"] == history.root().hex()
-    db.reset_committed_journal()
+    # a replay of another branch keeps its parts for the swap: nothing is written yet
+    rows = db.new_view_rows(0)
+    db.record_state_parts("c4", 4, "cons2", "app2", b"\x09" * 32, _meta_args(""), carriers=[2],
+                          sink=rows)
+    assert db.state_parts_at("c4") is None and db.state_parts_at("b4") is not None
+    with db._db_lock, db._db_conn:                       # the swap's transaction
+        db._publish_view_rows(db._db_conn.cursor(), rows)
     assert db.state_parts_at("b4") is None
+    assert db.state_parts_at("c4")[:3] == ("cons2", "app2", b"\x09" * 32)
+    assert db.carrier_blocks_through(4)["blocks"] == ["c4"]
 
 
 def test_each_commit_records_its_changes_and_the_root_after_it(history):
@@ -394,31 +402,34 @@ def test_a_fault_in_the_record_leaves_the_commit_whole_and_marks_the_gap(history
     assert db.clause_registry_at("b4", 4)[2] == 5
 
 
-def test_a_rebuild_records_each_replayed_block_and_its_final_save_adds_nothing(temp_database):
-    """A rebuild commits blocks journal-only and saves the canonical rows once.
-    The history is written per replayed block; the final save finds the head
-    already recorded and records nothing more."""
+class _Offers:
+    def __init__(self, reg):
+        self._accepted_clauses = reg
+
+
+class _Manager:
+    def __init__(self, reg):
+        self.rule_offers = _Offers(reg)
+
+
+def _replay_four_blocks(state):
+    """What a replay records for four blocks: v1; then v2 and other; then other removed."""
     import chain_state
     from consensus.clause_registry import ClauseRegistry
-
-    class Offers:
-        def __init__(self, reg):
-            self._accepted_clauses = reg
-
-    class Manager:
-        def __init__(self, reg):
-            self.rule_offers = Offers(reg)
-    chain_state._clause_history_prev.clear()
     reg = ClauseRegistry()
-    chain_state._note_rebuilt_clauses("b0", 0, Manager(reg))
+    chain_state._note_rebuilt_clauses("b0", 0, _Manager(reg), state)
     reg[(A, 5)] = "policy v1"
-    chain_state._note_rebuilt_clauses("b1", 1, Manager(reg))
+    chain_state._note_rebuilt_clauses("b1", 1, _Manager(reg), state)
     reg[(A, 5)] = "policy v2"
     reg[(B, 5)] = "other"
-    chain_state._note_rebuilt_clauses("b2", 2, Manager(reg))
+    chain_state._note_rebuilt_clauses("b2", 2, _Manager(reg), state)
     del reg[(B, 5)]
-    chain_state._note_rebuilt_clauses("b3", 3, Manager(reg))
-    _save("b3", 3, reg)                                   # the rebuild's one canonical save
+    chain_state._note_rebuilt_clauses("b3", 3, _Manager(reg), state)
+    return reg
+
+
+def _assert_four_blocks():
+    from consensus.clause_registry import ClauseRegistry
     for head, height, want in (("b1", 1, {(A, 5): "policy v1"}),
                                ("b2", 2, {(A, 5): "policy v2", (B, 5): "other"}),
                                ("b3", 3, {(A, 5): "policy v2"})):
@@ -429,9 +440,76 @@ def test_a_rebuild_records_each_replayed_block_and_its_final_save_adds_nothing(t
     assert count == 4                                     # v1, v2, other, other removed
 
 
-def test_a_rebuild_empties_the_history_with_the_journal(history):
-    db.reset_committed_journal()
-    assert db.clause_registry_at("b3", 3) == ({}, None, None)
+def test_a_replay_records_each_replayed_block_and_its_final_save_adds_nothing(temp_database):
+    """A replay that is not staged writes the history per replayed block; its
+    one canonical save finds the head already recorded and records nothing more."""
+    import chain_state
+    state = chain_state._ReplayState()
+    reg = _replay_four_blocks(state)
+    _save("b3", 3, reg)                                   # the replay's one canonical save
+    _assert_four_blocks()
+
+
+def test_a_staged_replay_writes_its_history_only_in_the_swap(temp_database):
+    """A reorganisation, or a rebuild with worker-backed authority, replays on a
+    staged store: the history waits on the store and is written in the swap's
+    transaction, before the canonical rows, whose save then records nothing."""
+    import chain_state
+    import tau_staging
+    state = chain_state._ReplayState()
+    state.staged = tau_staging.StagedStore()
+    reg = _replay_four_blocks(state)
+    assert db.clause_registry_at("b3", 3) == ({}, None, None)      # nothing written yet
+    plan = reg.storage_plan()
+    with db._db_lock, db._db_conn:                                  # the swap's transaction
+        db._publish_view_rows(db._db_conn.cursor(), state.staged.view_rows)
+        db._record_clause_history("b3", 3, plan)                    # inside the canonical rows
+        db._write_rule_clauses(plan)
+    plan.confirm()
+    _assert_four_blocks()
+
+
+def test_the_swap_writes_the_view_rows_in_its_one_transaction(history, monkeypatch):
+    """The swap writes the view's rows with the journal, the commit records and
+    the canonical rows, in one transaction: a swap that fails writes none of
+    them and the prior head's rows stay; a swap that commits replaces them."""
+    import chain_state
+    import tau_staging
+    from consensus.clause_registry import ClauseRegistry
+
+    def replay_another_branch():
+        state = chain_state._ReplayState()
+        state.staged = tau_staging.StagedStore()
+        reg = ClauseRegistry()
+        chain_state._note_rebuilt_clauses("c0", 0, _Manager(reg), state)
+        reg[(A, 5)] = "the other branch"
+        chain_state._note_rebuilt_clauses("c1", 1, _Manager(reg), state)
+        db.record_state_parts("c1", 1, "cons", "app", b"\x07" * 32, _meta_args(reg.root().hex()),
+                              carriers=[0], sink=chain_state._view_sink(state))
+        return state.staged
+
+    before = [db.clause_registry_at(f"b{n}", n) for n in range(5)]
+    failing = replay_another_branch()
+
+    def canonical_rows_fail(**kw):
+        raise RuntimeError("the canonical rows could not be written")
+    monkeypatch.setattr(db, "_write_canonical_state_rows", canonical_rows_fail)
+    with pytest.raises(RuntimeError):
+        failing.swap({}, has_owner=False)
+    assert [db.clause_registry_at(f"b{n}", n) for n in range(5)] == before
+    assert db.state_parts_at("b4") is not None and db.state_parts_at("c1") is None
+    assert db.clause_registry_at("c1", 1)[1] is None                 # no root recorded for c1
+
+    good = replay_another_branch()
+    monkeypatch.setattr(db, "_write_canonical_state_rows", lambda **kw: None)
+    good.swap({}, has_owner=False)
+    assert all(db.clause_registry_at(f"b{n}", n)[1] is None for n in range(5))   # old roots gone
+    assert db.clause_registry_at("c1", 3)[0] == {(A, 5): "the other branch"}       # the fold is c's
+    clauses, root, gap = db.clause_registry_at("c1", 1)
+    assert clauses == {(A, 5): "the other branch"} and gap is None
+    assert root == ClauseRegistry(clauses).root().hex()
+    assert db.state_parts_at("c1") is not None and db.state_parts_at("b4") is None
+    assert db.carrier_blocks_through(4)["blocks"] == ["c1"]
 
 
 # --- one read of committed storage --------------------------------------------
@@ -508,10 +586,19 @@ def test_blocks_off_the_chain_and_unknown_blocks(chain):
     assert db.committed_view_at(9)["status"] == "unknown_block"
 
 
-def test_a_rebuild_leaves_nothing_to_answer_from(chain):
-    db.reset_committed_journal()
-    assert db.committed_view_at(chain["h1"])["status"] == "not_committed"
-    assert db.committed_view_at(1)["status"] == "not_committed"
+def test_while_a_replay_runs_the_stored_records_still_answer(chain):
+    """A replay keeps its journal and commit records on a staged store until
+    the swap: the stored records stay the last committed head's all along."""
+    import tau_staging
+    staged = tau_staging.StagedStore()
+    staged.commit_prepared_block(
+        execution_id="x-g1", tip="g1", parent=chain["h0"], journal_entries=[_entry(1, rule="G")],
+        expected_journal_seq=0, allocation_delta={}, expected_epoch=staged.shrink_mapping_epoch(),
+        journal_head="L1", allocator_digest="d", plan_id="p", spec_revision=1, time_point=0)
+    assert db.committed_view_at(chain["h1"])["status"] == "ok"
+    assert db.committed_view_at(1)["block_hash"] == chain["h1"]
+    assert db.committed_view_at(chain["h3"])["head_seq"] == 5
+    assert db.committed_view_at("g1")["status"] == "unknown_block"
 
 
 def test_every_read_of_a_block_is_by_key(chain):
@@ -537,7 +624,8 @@ def test_every_read_of_a_block_is_by_key(chain):
 def test_a_block_without_a_record_is_explained_by_key(chain):
     # another block holds its height with a record: off the canonical chain
     assert db.committed_view_at(chain["orphan"])["status"] == "not_canonical"
-    db.reset_committed_journal()            # a rebuild begins: no height has a record
+    with db._db_lock, db._db_conn:          # a chain that predates the journal: no height has a record
+        db._db_conn.execute("DELETE FROM block_commits_v1")
     assert db.committed_view_at(chain["orphan"])["status"] == "not_committed"
     assert db.committed_view_at(chain["h2"])["status"] == "not_committed"
 
@@ -707,22 +795,34 @@ def test_a_failed_fast_replay_over_the_bound_goes_to_the_kept_full_replay(chain,
     assert _FakeReplayer.made[0].fed == [1, 2, 3]
 
 
-def test_during_a_rebuild_the_last_committed_head_keeps_its_answer(chain, monkeypatch):
-    """Main answers its reads for the last committed head while a rebuild runs.
-    The view returns what it last computed for that head; it never replays a
-    half-rebuilt journal, and a head it never answered is unavailable."""
+def test_during_a_replay_the_last_committed_head_answers_as_before(chain, monkeypatch):
+    """Main answers its reads for the last committed head while a replay runs,
+    and the stored records stay that head's until the swap: the view answers as
+    usual, for the head and for earlier blocks. Between the swap and main
+    publishing the new head, the head main still names has no record: the
+    answer asks to retry."""
+    import tau_staging
     _fake_replay(monkeypatch)
     monkeypatch.setattr(rules_view, "_committed_head", lambda: chain["h3"])
     before = rules_view.rules_at()
     assert before["status"] == "ok" and before["block_hash"] == chain["h3"]
-    db.reset_committed_journal()                                  # the rebuild begins
-    during = rules_view.rules_at()
-    assert during["status"] == "ok" and during["block_hash"] == chain["h3"]
-    assert during["held"]["during"] == "rebuild" and during["running_spec"] == before["running_spec"]
-    assert rules_view.rules_at(chain["h3"])["held"]["during"] == "rebuild"
-    assert rules_view.rules_at(chain["h1"])["status"] == rules_view.VIEW_UNAVAILABLE
+    tau_staging.StagedStore()                                       # a replay begins
     rules_view.clear_cache()
-    assert rules_view.rules_at()["status"] == rules_view.VIEW_UNAVAILABLE
+    during = rules_view.rules_at()
+    assert during["status"] == "ok" and during["running_spec"] == before["running_spec"]
+    assert "held" not in during and during["cached"] is False      # computed again, from storage
+    assert rules_view.rules_at(chain["h1"])["status"] == "ok"
+    # The swap committed a branch with another block 3; main still names h3.
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("DELETE FROM block_commits_v1 WHERE tip = ?", (chain["h3"],))
+        db._db_conn.execute("INSERT INTO blocks VALUES (?,?,?,?,?)",
+                            ("h3y", 3, chain["h2"], 0, json.dumps({"block_hash": "h3y"})))
+    _commit("h3y", chain["h2"], [], 5, head="L5")
+    rules_view.clear_cache()
+    for switching in (rules_view.rules_at(), rules_view.rules_at(chain["h3"])):
+        assert switching["status"] == rules_view.VIEW_UNAVAILABLE and switching["retry"] is True
+        assert "switching" in switching["reason"]
+    assert rules_view.rules_at("h3y")["status"] == "ok"
 
 
 # --- the command --------------------------------------------------------------
@@ -886,18 +986,6 @@ def test_the_policy_parts_of_an_account_and_who_judges_a_change():
     assert [(p["part"], p["judged_by"], p["judge_reads_part_on"]) for p in guarded["policy_parts"]] == [
         (1, "R1", "i2"), (3, "R1", "i2")]
     assert [p["part"] for p in rules_view._chain_of(other, clauses)["policy_parts"]] == [2]
-
-
-def test_the_answers_held_for_a_rebuild_are_bounded():
-    rules_view.clear_cache()
-    for n in range(rules_view._HELD_TIP_MAX + 5):
-        rules_view._hold_tip("%096x" % n, False, {"block_hash": "h", "n": n})
-    assert len(rules_view._held_tip) == rules_view._HELD_TIP_MAX
-    assert rules_view._held_answer("%096x" % 0, False, "h", "rebuild") is None           # the oldest left
-    assert rules_view._held_answer("%096x" % (rules_view._HELD_TIP_MAX + 4), False, "h", "rebuild")["n"] \
-        == rules_view._HELD_TIP_MAX + 4
-    rules_view.clear_cache()
-
 
 
 # --- the link check, as a stream, on a journal with real links -----------------

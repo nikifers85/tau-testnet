@@ -76,7 +76,6 @@ def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
         _implied_cache.clear()
-        _held_tip.clear()
         _carriers_cache.clear()
     with _links_lock:
         _slices.clear()
@@ -1197,18 +1196,20 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
     view = db.committed_view_at(ref)
     status = view.get("status")
     if status != "ok" and ref_was_tip:
-        # The last committed head has no record only while a rebuild runs.
-        held = _held_answer(address, full, committed_head,
-                            view.get("reason") or "the commit records are being rebuilt")
-        if held is not None:
-            return held
+        # A replay never deletes the stored records: they stay the last
+        # committed head's until one transaction swaps the replay in. Between
+        # that swap and main publishing the new head to memory, the head main
+        # still names is off the new chain: ask again.
+        return {"status": VIEW_UNAVAILABLE, "retry": True,
+                "reason": "the last committed head has no commit record: the node is "
+                          "switching to a replayed chain, or the records are absent",
+                "block_hash": committed_head}
     if status in ("unknown_block", "not_canonical"):
         return {k: view[k] for k in ("status", "block_hash", "height", "head_height")
                 if k in view}
     if status != "ok":
         return {"status": VIEW_UNAVAILABLE,
-                "reason": view.get("reason") or
-                "the block has no commit record (journal rebuilding or absent)",
+                "reason": view.get("reason") or "the block has no commit record",
                 **{k: view[k] for k in ("block_hash", "height") if k in view}}
     commit = view["commit"]
     where = {"block_hash": view["block_hash"], "height": view["height"]}
@@ -1419,31 +1420,6 @@ def rules_at(ref=None, *, address=None, full=False, baseline=None, cwd=None, env
         "keeps and feeds only new entries; while it is first built the answer is "
         "VIEW_UNAVAILABLE with `retry: true` and its progress",
     ]
-    if ref_was_tip:
-        _hold_tip(address, full, result)
     return result
 
 
-# (address, full) -> the last tip answer, kept for a rebuild. Bounded: the
-# answers of the accounts asked for most recently.
-_HELD_TIP_MAX = 64
-_held_tip: "OrderedDict[tuple, dict]" = OrderedDict()
-
-
-def _hold_tip(address, full, result) -> None:
-    with _cache_lock:
-        _held_tip[(address or "all", bool(full))] = result
-        _held_tip.move_to_end((address or "all", bool(full)))
-        while len(_held_tip) > _HELD_TIP_MAX:
-            _held_tip.popitem(last=False)
-
-
-def _held_answer(address, full, block_hash, reason):
-    """During a rebuild main answers its reads for the last committed head. The
-    journal and the commit records are deleted while it runs, so the view cannot
-    replay; it can return the answer it last computed for that same head."""
-    with _cache_lock:
-        held = _held_tip.get((address or "all", bool(full)))
-    if held is None or held.get("block_hash") != block_hash:
-        return None
-    return dict(held, cached=True, held={"during": "rebuild", "why": reason})

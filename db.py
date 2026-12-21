@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config
 import block as block_module
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
+from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
 
 
@@ -1008,13 +1009,14 @@ def committed_view_at(ref):
         except (TypeError, ValueError):
             head_height = -1
         # A commit record exists only for a block on the canonical chain: a
-        # reorganisation rebuilds from genesis and deletes every record first
-        # (reset_committed_journal). So the record is the canonical index, read
-        # by key, and nothing walks the chain while the lock is held. A block
-        # WITHOUT a record is explained by key too: if another block holds its
-        # height with a record, it is off the canonical chain; if none does,
-        # the records of that height are not there (a rebuild, or a chain that
-        # predates the journal) and the block is not committed.
+        # reorganisation or a rebuild replays the chain on a staged store, and
+        # one transaction replaces the journal and every commit record with
+        # the replay's (tau_staging.StagedStore.swap). So the record is the
+        # canonical index, read by key, and nothing walks the chain while the
+        # lock is held. A block WITHOUT a record is explained by key too: if
+        # another block holds its height with a record, it is off the canonical
+        # chain; if none does, the records of that height are not there (a
+        # chain that predates the journal) and the block is not committed.
         if isinstance(ref, int) or (isinstance(ref, str) and ref.isdigit() and len(ref) < 20):
             height = int(ref)
             c = cur.execute(
@@ -1158,29 +1160,6 @@ def latest_block_commit():
 def current_tip():
     """The canonical head hash, or None. Named for the commit protocol."""
     return get_chain_state_value("canonical_head_hash", "") or None
-
-
-def reset_committed_journal() -> None:
-    """Forget the committed journal and its commit records, in one transaction.
-
-    For a full rebuild from genesis only: the journal is about to be re-derived
-    by replaying the stored blocks through the commit protocol. The allocator's
-    exact-id bindings are deliberately KEPT -- an id is never recycled, and a
-    replay that needs a value finds it bound where it always was.
-    """
-    global _db_conn
-    if _db_conn is None:
-        init_db()
-    with _db_lock:
-        with _db_conn:
-            _db_conn.execute('DELETE FROM tau_journal_v1')
-            _db_conn.execute('DELETE FROM block_commits_v1')
-            # The registry history is re-derived by the same replay.
-            _db_conn.execute('DELETE FROM rule_clause_changes_v1')
-            _db_conn.execute('DELETE FROM rule_clause_roots_v1')
-            _db_conn.execute('DELETE FROM rule_state_parts_v1')
-            _db_conn.execute('DELETE FROM rule_carriers_v1')
-            _db_conn.execute('DELETE FROM chain_state WHERE key = ?', (_CLAUSE_HISTORY_GAP_KEY,))
 
 
 def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
@@ -2603,7 +2582,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
     sequences: Dict[str, int] = {}
     application_rules = ""
     consensus_rules = ""
-    active_consensus_id = ""
+    active_consensus_id = GENESIS_CONSENSUS_ID
     canonical_head_hash = ""
     pending_updates: List[Dict] = []
     votes: List[Dict] = []
@@ -2623,7 +2602,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
         entries = dict(cur.fetchall())
         application_rules = entries.get('application_rules', entries.get('current_rules', ''))
         consensus_rules = entries.get('consensus_rules', '')
-        active_consensus_id = entries.get('active_consensus_id', 'tau_poa_v1')
+        active_consensus_id = entries.get('active_consensus_id', GENESIS_CONSENSUS_ID)
         canonical_head_hash = entries.get('canonical_head_hash', '')
         
         try:
@@ -2761,8 +2740,9 @@ def _record_clause_history(head_hash, head_num, rule_clauses) -> None:
     if head_hash is None or head_num is None:
         return
     try:
-        # A rebuild records each block as it replays it (record_clause_history);
-        # its one canonical save at the end must not record that head again.
+        # A replay records each block as it replays it (record_clause_history);
+        # its one canonical save at the end must not record that head again
+        # (a staged replay's rows are written first, in the same swap).
         if _db_conn.execute('SELECT 1 FROM rule_clause_roots_v1 WHERE block_hash = ?',
                             (head_hash,)).fetchone():
             return
@@ -2804,13 +2784,49 @@ def _record_clause_history(head_hash, head_num, rule_clauses) -> None:
         logger.warning("rule clause history not recorded at height %s: %s", head_num, exc)
 
 
-def record_clause_history(block_hash: str, height: int, changes, root: str) -> None:
-    """Record one replayed block's registry changes and root, during a rebuild.
+def new_view_rows(from_height: int = 0) -> dict:
+    """The rules-in-force view's rows a staged replay keeps for its swap
+    (bounty 02): the registry history, the state parts and the carriers of the
+    replayed blocks, and the first height whose history could not be recorded.
+    `from_height` is the replay's first block: the swap replaces the view's
+    rows from there on."""
+    return {"from_height": int(from_height or 0), "clause_changes": [], "clause_roots": [],
+            "texts": {}, "state_parts": [], "carriers": [], "gap": None}
 
-    A rebuild commits each block journal-only and writes the canonical rows
-    once at the end, so the per-block history is written here, in a transaction
-    of its own. It never raises: a fault marks a gap and the rebuild goes on.
+
+def note_clause_history_gap(height: int, sink=None) -> None:
+    """Mark the first height whose registry history is missing; never raises."""
+    try:
+        if sink is not None:
+            sink["gap"] = int(height) if sink["gap"] is None else min(sink["gap"], int(height))
+            return
+        global _db_conn
+        if _db_conn is None:
+            init_db()
+        with _db_lock:
+            with _db_conn:
+                _db_conn.execute(
+                    'INSERT OR IGNORE INTO chain_state (key, value) VALUES (?, ?)',
+                    (_CLAUSE_HISTORY_GAP_KEY, str(int(height))))
+    except Exception:
+        pass
+
+
+def record_clause_history(block_hash: str, height: int, changes, root: str, sink=None) -> None:
+    """Record one replayed block's registry changes and root.
+
+    A replay commits each block journal-only and writes the canonical rows
+    once at the end. A staged replay (a reorganisation, or a rebuild with
+    worker-backed authority) keeps the rows in `sink` for the swap, which writes
+    them with the journal (`_publish_view_rows`). Another replay writes them
+    here, in a transaction of its own. It never raises: a fault marks a gap and
+    the replay goes on.
     """
+    if sink is not None:
+        for acceptor, stream, body in changes:
+            sink["clause_changes"].append((int(height), block_hash, acceptor, int(stream), body))
+        sink["clause_roots"].append((block_hash, int(height), root))
+        return
     global _db_conn
     if _db_conn is None:
         init_db()
@@ -2827,15 +2843,39 @@ def record_clause_history(block_hash: str, height: int, changes, root: str) -> N
                     'INSERT OR REPLACE INTO rule_clause_roots_v1 (block_hash, height, root) '
                     'VALUES (?, ?, ?)', (block_hash, int(height), root))
     except Exception as exc:
-        try:
-            with _db_lock:
-                with _db_conn:
-                    _db_conn.execute(
-                        'INSERT OR IGNORE INTO chain_state (key, value) VALUES (?, ?)',
-                        (_CLAUSE_HISTORY_GAP_KEY, str(int(height))))
-        except Exception:
-            pass
+        note_clause_history_gap(height)
         logger.warning("rule clause history not recorded at height %s: %s", height, exc)
+
+
+def _publish_view_rows(cur, rows) -> None:
+    """Write a staged replay's view rows inside the swap's transaction
+    (tau_staging.StagedStore.swap), before the canonical rows: the rows from
+    the replay's first block on are replaced by the replay's, as the journal
+    and the commit records are. Nothing else writes them during a replay, so
+    an aborted replay leaves the rows of the prior head."""
+    start = int(rows.get("from_height") or 0)
+    for table in ("rule_clause_changes_v1", "rule_clause_roots_v1",
+                  "rule_state_parts_v1", "rule_carriers_v1"):
+        cur.execute(f'DELETE FROM {table} WHERE height >= ?', (start,))
+    gap = cur.execute('SELECT value FROM chain_state WHERE key = ?',
+                      (_CLAUSE_HISTORY_GAP_KEY,)).fetchone()
+    if gap is not None and int(gap[0]) >= start:
+        cur.execute('DELETE FROM chain_state WHERE key = ?', (_CLAUSE_HISTORY_GAP_KEY,))
+    cur.executemany('INSERT OR IGNORE INTO rule_state_texts_v1 (sha256, text) VALUES (?, ?)',
+                    sorted(rows["texts"].items()))
+    cur.executemany('INSERT INTO rule_clause_changes_v1 '
+                    '(height, block_hash, acceptor_pubkey, target_stream, clause_body) '
+                    'VALUES (?, ?, ?, ?, ?)', rows["clause_changes"])
+    cur.executemany('INSERT OR REPLACE INTO rule_clause_roots_v1 (block_hash, height, root) '
+                    'VALUES (?, ?, ?)', rows["clause_roots"])
+    cur.executemany('INSERT OR IGNORE INTO rule_carriers_v1 (block_hash, height, tx_index) '
+                    'VALUES (?, ?, ?)', rows["carriers"])
+    cur.executemany('INSERT OR REPLACE INTO rule_state_parts_v1 '
+                    '(block_hash, height, cons_sha256, app_sha256, accounts_hash, meta_sha256) '
+                    'VALUES (?, ?, ?, ?, ?, ?)', rows["state_parts"])
+    if rows.get("gap") is not None:
+        cur.execute('INSERT OR IGNORE INTO chain_state (key, value) VALUES (?, ?)',
+                    (_CLAUSE_HISTORY_GAP_KEY, str(int(rows["gap"]))))
 
 
 def _meta_to_json(value):
@@ -2863,7 +2903,7 @@ def _meta_from_json(value):
 
 def record_state_parts(block_hash: str, height: int, consensus_rules: str,
                        application_rules: str, accounts_hash, meta_args: dict,
-                       carriers=()) -> None:
+                       carriers=(), sink=None) -> None:
     """Record, after a block is committed, the four parts its state hash is
     computed from (bounty 02): the consensus and application rule texts and
     the arguments of the consensus meta hash (each kept once, by sha256), and
@@ -2871,7 +2911,8 @@ def record_state_parts(block_hash: str, height: int, consensus_rules: str,
     a rule transaction in a block where no rule was taken is found by key.
     Its own transaction, after the commit: it never fails or changes a
     commit, and never raises. A block without parts answers "not available" for
-    what rests on them; nothing is answered from an unchecked record."""
+    what rests on them; nothing is answered from an unchecked record. A staged
+    replay keeps the rows in `sink` for its swap (`_publish_view_rows`)."""
     global _db_conn
     if _db_conn is None:
         init_db()
@@ -2883,6 +2924,13 @@ def record_state_parts(block_hash: str, height: int, consensus_rules: str,
         as_ = hashlib.sha256(app.encode("utf-8")).hexdigest()
         meta = json.dumps(_meta_to_json(meta_args), sort_keys=True, separators=(",", ":"))
         ms = hashlib.sha256(meta.encode("utf-8")).hexdigest()
+        if sink is not None:
+            for sha, text in ((cs, cons), (as_, app), (ms, meta)):
+                sink["texts"][sha] = text
+            for index in carriers or ():
+                sink["carriers"].append((block_hash, int(height), int(index)))
+            sink["state_parts"].append((block_hash, int(height), cs, as_, acc, ms))
+            return
         with _db_lock:
             with _db_conn:
                 # The rule texts and the meta arguments change only with
@@ -2946,7 +2994,8 @@ def clause_registry_at(block_hash: str, height: int):
     to body; `recorded_root` is None when no root was recorded for the block;
     `gap` is the first height whose changes could not be recorded, if any. The
     caller recomputes the root with main's ClauseRegistry and compares. The
-    tables hold canonical blocks only: a rebuild from genesis empties them.
+    tables hold canonical blocks only: a reorganisation's swap replaces them
+    with the replay's, in the transaction that replaces the journal.
     """
     global _db_conn
     if _db_conn is None:
