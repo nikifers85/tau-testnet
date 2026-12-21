@@ -4,6 +4,7 @@ Constants for Tau Interaction using Bitvectors
 This module is simplified to reflect the new boolean validation model.
 """
 
+import os
 from typing import Optional
 
 # --- Generic Logical Values ----
@@ -240,6 +241,79 @@ def policy_part_indices() -> list:
     return [policy_part_index(p) for p in range(DEFAULT_POLICY_PART, MAX_POLICY_PARTS + 1)]
 
 
+# --- Receive parts (bounty 03, #47 and #76) ---------------------------------
+# An account may register up to four RECEIVE parts, parts 5..8, beside its send
+# parts 1..4. They are clauses of the same form on o5, asked when money lands on
+# the account instead of when it leaves. Off until switched on, as i16 and the
+# approval slots were: the switch reserves the receive record's inputs.
+# Prototype: the switch is read from TAU_RECEIVE_PARTS at start; the design puts
+# it in governance state.
+RECEIVE_PARTS_ACTIVE = os.environ.get("TAU_RECEIVE_PARTS", "") == "1"
+RECEIVE_PART_FIRST = 5
+RECEIVE_PART_LAST = 8
+RECEIVE_PARTS_INACTIVE_REASON = "receive parts are not active on this network"
+
+# The receive record: the facts of one payment, fed to the receiver's parts only.
+RECEIVE_KIND_INPUT = 460        # 1 transfer, 2 retractable park, 3 approval request
+RECEIVE_TIME_INPUT = 461        # admission: its clock for parks; block: its timestamp
+RECEIVE_HOLD_SECONDS_INPUT = 462
+RECEIVE_HOLD_BLOCKS_INPUT = 463
+RECEIVE_RECALL_INPUT = 464      # 1 when the payer can take it back before it lands
+RECEIVE_RECORD_FIRST = 460
+RECEIVE_RECORD_LAST = 479       # 465..479: bounty 01's facts (origin, text, registers)
+RECEIVE_RECORD_BV_WIDTH = 64
+RECEIVE_RECORD_WIDTHS = {**{i: 64 for i in range(460, 480)},
+                         465: 384, 466: 256, 475: 384, 476: 384, 477: 256, 478: 256}
+RECEIVE_KIND_TRANSFER = 1
+RECEIVE_KIND_PARK = 2
+RECEIVE_KIND_REQUEST = 3
+# What a receive part may read besides the record: the amount, the payer, the payee.
+RECEIVE_TRANSFER_INPUTS = {1: 24, 3: 384, 4: 384}
+# Receive part steps one transaction may need; more is refused before any runs.
+MAX_RECEIVE_CHECKS_PER_TX = 32
+
+
+def receive_record_indices() -> tuple:
+    return tuple(range(RECEIVE_RECORD_FIRST, RECEIVE_RECORD_LAST + 1))
+
+
+def is_receive_part(part) -> bool:
+    return (not isinstance(part, bool) and isinstance(part, int)
+            and RECEIVE_PART_FIRST <= part <= RECEIVE_PART_LAST)
+
+
+def receive_part_index(part: int) -> int:
+    if not is_receive_part(part):
+        raise ValueError(f"receive part must be {RECEIVE_PART_FIRST}..{RECEIVE_PART_LAST}")
+    return POLICY_PART_INDEX_BASE + part
+
+
+def receive_part(index: int) -> Optional[int]:
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+    part = index - POLICY_PART_INDEX_BASE
+    return part if is_receive_part(part) else None
+
+
+def max_part(receive_active: Optional[bool] = None) -> int:
+    """The highest part a rule-change request may name."""
+    active = RECEIVE_PARTS_ACTIVE if receive_active is None else receive_active
+    return RECEIVE_PART_LAST if active else MAX_POLICY_PARTS
+
+
+def any_part_index(part: int, receive_active: Optional[bool] = None) -> int:
+    """Registry index of a send part (1..4) or, once active, a receive part (5..8)."""
+    active = RECEIVE_PARTS_ACTIVE if receive_active is None else receive_active
+    if active and is_receive_part(part):
+        return receive_part_index(part)
+    return policy_part_index(part)
+
+
+def any_part(index: int) -> Optional[int]:
+    """The send or receive part stored at registry `index`, or None."""
+    return policy_part(index) or receive_part(index)
+
+
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000
 
@@ -448,6 +522,9 @@ def reserved_operation_keys(
         # Reserved exactly when the node starts feeding them, mirroring the i13
         # and i16 precedents.
         keys = keys + approval_slot_indices()
+    if RECEIVE_PARTS_ACTIVE:
+        # The receive record: fed by the node to receive parts only.
+        keys = keys + receive_record_indices()
     return keys
 
 

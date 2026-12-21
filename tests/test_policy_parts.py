@@ -481,14 +481,22 @@ def test_revoking_a_registered_part_is_allowed():
 
 
 def test_part_five_is_refused_with_the_same_text():
+    # Parts 5..8 are receive parts (bounty 03): before activation they are
+    # refused with the reason, the same text at admission and in the block.
     tx = _tx(_request(part=5))
     admitted = _admit(tx, _lm())
     result, post, _ = _apply(tx)
-    message = "part must be an integer 1..4"
+    message = "receive parts are not active on this network"
     assert not admitted.is_valid and message in admitted.error
     assert message in _logs(result)
     assert tx["tx_id"] not in result.accepted_tx_ids
     assert post.approval_requests.rule_change_requests == {}
+
+
+def test_part_nine_is_refused_as_out_of_range():
+    tx = _tx(_request(part=9))
+    admitted = _admit(tx, _lm())
+    assert not admitted.is_valid and "part must be an integer 1..4" in admitted.error
 
 
 def test_the_state_check_refuses_a_part_above_the_cap():

@@ -552,6 +552,77 @@ def _sender_clause_blocks(tip_view, sender_pubkey, values, budget):
     ))
 
 
+def _receive_legs(tx_type, sender_pubkey, transfers, data, tip_view, admission_ts):
+    """(recipient, amount, record) for every payment this transaction makes
+    land on an account, with the receive record admission judges it on."""
+    height = tip_view.next_block_height
+    if tx_type == TX_TYPE_RETRACTABLE_TRANSFER:
+        return [(data["recipient_pubkey"], int(data["amount"]),
+                 sender_policy.park_record(int(data["release_kind"]),
+                                           int(data["release_at"]),
+                                           height, admission_ts))]
+    if tx_type == TX_TYPE_APPROVAL_REQUEST:
+        return [(data["recipient_pubkey"], int(data["amount"]),
+                 sender_policy.request_record(int(data["expire_at_height"]),
+                                              height, admission_ts))]
+    record = sender_policy.receive_record(tau_defs.RECEIVE_KIND_TRANSFER, admission_ts)
+    return [(to_addr, int(amount), record) for _from, to_addr, amount in transfers]
+
+
+def _receive_refusal(tip_view, sender_pubkey, legs, budget):
+    """The rejection envelope when a receiver's part refuses a payment of this
+    transaction, or None. Every part is counted before any runs."""
+    asked = [(i, to_addr, amount, record,
+              sender_policy.receive_parts(tip_view.clause_for, to_addr))
+             for i, (to_addr, amount, record) in enumerate(legs)]
+    steps = sum(len(parts) for *_rest, parts in asked)
+    if steps > tau_defs.MAX_RECEIVE_CHECKS_PER_TX:
+        return _qt_err(
+            sender_policy.RECEIVE_CHECKS_OVER_LIMIT,
+            (f"This transaction needs {steps} receive part checks; at most "
+             f"{tau_defs.MAX_RECEIVE_CHECKS_PER_TX} are allowed. Split it."),
+            checks=steps, limit=tau_defs.MAX_RECEIVE_CHECKS_PER_TX,
+        )
+    for i, to_addr, amount, record, parts in asked:
+        if not parts:
+            continue
+        values = sender_policy.receive_values({
+            1: str(amount),
+            3: "{ #x" + sender_pubkey + " }:bv[384]",
+            4: "{ #x" + to_addr + " }:bv[384]",
+        }, record)
+        refusal = _policy_call(lambda: sender_policy.receive_blocks(
+            parts, to_addr, values, pool="admission", timeout=budget))
+        if refusal is None:
+            continue
+        details = sender_policy.refusal_details(refusal, i + 1)
+        kind = int(record[tau_defs.RECEIVE_KIND_INPUT])
+        held = {field: int(record[field]) for field in (
+            tau_defs.RECEIVE_HOLD_SECONDS_INPUT, tau_defs.RECEIVE_HOLD_BLOCKS_INPUT)}
+        field = next((f for f, v in held.items() if v > 0), None)
+        if kind != tau_defs.RECEIVE_KIND_TRANSFER and field is not None:
+            body = dict(parts)[refusal.part]
+            cap = _policy_call(lambda: sender_policy.hold_cap(
+                body, values, field, held[field], pool="admission", timeout=budget))
+            if cap is not None:
+                unit = ("max_hold_seconds" if field == tau_defs.RECEIVE_HOLD_SECONDS_INPUT
+                        else "max_hold_blocks")
+                return _qt_err(
+                    sender_policy.RECIPIENT_MAX_HOLD,
+                    (f"The recipient's receive part {refusal.part} refuses this hold; "
+                     f"it allows at most {cap} "
+                     f"{'seconds' if unit == 'max_hold_seconds' else 'blocks'}."),
+                    **details, **{unit: cap},
+                )
+        return _qt_err(
+            sender_policy.RECIPIENT_POLICY_BLOCK,
+            (f"The recipient's receive part {refusal.part} refused payment "
+             f"#{i + 1} ({to_addr[:10]}..., {amount})."),
+            **details,
+        )
+    return None
+
+
 def _clause_build_refusal(body, budget):
     """The rejection envelope when `body` does not build as a clause, or None."""
     ok, error = _policy_call(lambda: sender_policy.clause_builds(
@@ -1453,6 +1524,19 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     "Fee-query estimation failed; estimate stays %s (engine is authoritative).",
                     estimated_fee_total, exc_info=True,
                 )
+
+        # Step 3c: the receivers' own parts (5..8), after the sender's. Run on
+        # the policy evaluator, so also under TAU_FORCE_TEST (its mock).
+        if tau_defs.RECEIVE_PARTS_ACTIVE and not skip_tau_eval and (
+                all_validated_transfers or tx_type == TX_TYPE_APPROVAL_REQUEST):
+            refusal = _receive_refusal(
+                tip_view, sender_pubkey,
+                _receive_legs(tx_type, sender_pubkey, all_validated_transfers,
+                              admission_eval.data or {}, tip_view, admission_ts),
+                admission_tau.budget,
+            )
+            if refusal is not None:
+                return refusal
 
         # Evaluation is over; the context goes before anything is queued.
         admission_tau.close()

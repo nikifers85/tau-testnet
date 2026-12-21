@@ -569,7 +569,7 @@ class RuleOfferLifecycleManager:
         Returns the registry index an accept wrote to (the policy part's), or
         None when the offer was rejected or unknown.
         """
-        index = tau_defs.policy_part_index(part)
+        index = tau_defs.any_part_index(part)
         entry = self.offered.pop(decision.offer_id, None)
         if entry is None:
             return None

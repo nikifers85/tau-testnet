@@ -135,15 +135,15 @@ def execute(raw_command: str, container):
         }
         for clause in own
         if not tau_defs.is_authority_index(int(clause["target_stream"]))
-        and tau_defs.policy_part(int(clause["target_stream"]))
+        and tau_defs.any_part(int(clause["target_stream"]))
         in (None, tau_defs.DEFAULT_POLICY_PART)
     ]
     policy_parts = sorted(
         (
-            {"part": tau_defs.policy_part(int(c["target_stream"])),
+            {"part": tau_defs.any_part(int(c["target_stream"])),
              "body": c["clause_body"]}
             for c in own
-            if tau_defs.policy_part(int(c["target_stream"])) is not None
+            if tau_defs.any_part(int(c["target_stream"])) is not None
         ),
         key=lambda entry: entry["part"],
     )

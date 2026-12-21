@@ -136,7 +136,7 @@ def rule_change_state_error(clause_for, sender: str, kind: int, part: int):
     target, op = tau_defs.kind_target(kind)
     if target == 0:
         try:
-            index = tau_defs.policy_part_index(part)
+            index = tau_defs.any_part_index(part)
         except ValueError as exc:
             return str(exc)
         if op == "revoke" and not clause_for(sender, index):
@@ -215,3 +215,131 @@ def clause_builds(body, *, pool: str, timeout=_SESSION_DEFAULT) -> tuple[bool, s
     """
     result = evaluator(pool).validate(body, timeout=timeout)
     return result.ok, result.error
+
+
+# --- Receive parts (bounty 03) ------------------------------------------------
+
+RECIPIENT_POLICY_BLOCK = "RECIPIENT_POLICY_BLOCK"
+RECIPIENT_MAX_HOLD = "RECIPIENT_MAX_HOLD"
+RECEIVE_CHECKS_OVER_LIMIT = "RECEIVE_CHECKS_OVER_LIMIT"
+# Bisection steps to find a hold cap: 2^26 s is about two years, beyond any
+# release window main admits.
+MAX_HOLD_CAP_STEPS = 26
+
+
+class ReceiveRefusal(NamedTuple):
+    """A receive part that blocked one payment."""
+
+    recipient: str
+    part: int
+    part_sha256: str
+    detail: str
+
+
+def receive_parts(clause_for, recipient: str) -> list:
+    """The recipient's registered receive parts as ascending (part, body) pairs;
+    at most four direct lookups, none when receive parts are off."""
+    if not tau_defs.RECEIVE_PARTS_ACTIVE:
+        return []
+    parts = []
+    for part in range(tau_defs.RECEIVE_PART_FIRST, tau_defs.RECEIVE_PART_LAST + 1):
+        body = clause_for(recipient, tau_defs.receive_part_index(part))
+        if isinstance(body, str) and body:
+            parts.append((part, body))
+    return parts
+
+
+def receive_record(kind: int, timestamp: int, *, hold_seconds: int = 0,
+                   hold_blocks: int = 0, recall: int = 0) -> dict:
+    """The receive record i460..i479 of one payment. Facts this node has no
+    source for yet (bounty 01's origin, text and registers) are fed as 0."""
+    record = {idx: "0" for idx in tau_defs.receive_record_indices()}
+    record[tau_defs.RECEIVE_KIND_INPUT] = str(int(kind))
+    record[tau_defs.RECEIVE_TIME_INPUT] = str(max(0, int(timestamp)))
+    record[tau_defs.RECEIVE_HOLD_SECONDS_INPUT] = str(max(0, int(hold_seconds)))
+    record[tau_defs.RECEIVE_HOLD_BLOCKS_INPUT] = str(max(0, int(hold_blocks)))
+    record[tau_defs.RECEIVE_RECALL_INPUT] = str(1 if recall else 0)
+    return record
+
+
+def park_record(release_kind: int, release_at: int, height: int,
+                timestamp: int) -> dict:
+    """Record of a retractable park: held to its release, recallable."""
+    from consensus.retractable import KIND_HEIGHT
+    if release_kind == KIND_HEIGHT:
+        return receive_record(tau_defs.RECEIVE_KIND_PARK, timestamp,
+                              hold_blocks=int(release_at) - int(height), recall=1)
+    return receive_record(tau_defs.RECEIVE_KIND_PARK, timestamp,
+                          hold_seconds=int(release_at) - int(timestamp), recall=1)
+
+
+def request_record(expire_at_height: int, height: int, timestamp: int) -> dict:
+    """Record of an approval request: it may land at any block up to its expiry."""
+    return receive_record(tau_defs.RECEIVE_KIND_REQUEST, timestamp,
+                          hold_blocks=int(expire_at_height) - int(height))
+
+
+def receive_values(transfer_values: dict, record: dict) -> dict:
+    """What a receive part is fed: the amount, payer and payee from the
+    transfer's own input map, then the record. Nothing the sender chooses
+    (custom inputs, approval slots) and nothing that differs between admission
+    and apply (i2) is passed, whatever the part's text names."""
+    values = {idx: transfer_values[idx]
+              for idx in tau_defs.RECEIVE_TRANSFER_INPUTS if idx in transfer_values}
+    values.update(record)
+    return values
+
+
+def _body_sha256(body: str) -> str:
+    import hashlib
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def receive_blocks(parts, recipient: str, values: dict, *, pool: str,
+                   timeout=_SESSION_DEFAULT):
+    """The first receive part that blocks, as a ReceiveRefusal, or None.
+    Ascending, stopping at the first block, as policy_blocks does."""
+    for part, body in parts:
+        blocked, detail = clause_blocks(body, values, pool=pool, timeout=timeout)
+        if blocked:
+            return ReceiveRefusal(recipient, part, _body_sha256(body), detail)
+    return None
+
+
+def hold_cap(body: str, values: dict, field: int, refused: int, *, pool: str,
+             timeout=_SESSION_DEFAULT):
+    """The longest hold in `field` (seconds or blocks) that `body` allows for
+    this payment, or None when it refuses even no hold at all.
+
+    Asks the engine, never the text: first the same record with no hold, then
+    a bisection between 0 and the refused hold. Assumes the part allows a hold
+    whenever it allows a longer one, which a cap is; a part that is not
+    monotonic in the hold gets a cap that is allowed but not necessarily the
+    largest. At most MAX_HOLD_CAP_STEPS + 1 steps.
+    """
+    def allows(hold):
+        probe = dict(values)
+        probe[field] = str(hold)
+        return not clause_blocks(body, probe, pool=pool, timeout=timeout)[0]
+
+    if not allows(0):
+        return None
+    lo, hi = 0, int(refused)
+    steps = 0
+    while hi - lo > 1 and steps < MAX_HOLD_CAP_STEPS:
+        mid = (lo + hi) // 2
+        if allows(mid):
+            lo = mid
+        else:
+            hi = mid
+        steps += 1
+    return lo
+
+
+def refusal_details(refusal: ReceiveRefusal, transfer_index: int) -> dict:
+    return {
+        "recipient": refusal.recipient,
+        "part": refusal.part,
+        "part_sha256": refusal.part_sha256,
+        "transfer": transfer_index,
+    }

@@ -189,6 +189,8 @@ class TransactionOutcome:
     status: str # "applied", "skipped", "invalid"
     reason: Optional[str] = None
     receipt_logs: List[str] = None
+    # A receive part's refusal: recipient, part, part_sha256, transfer.
+    details: Optional[Dict[str, Any]] = None
 
 @dataclass
 class ApplyBlockResult:
@@ -276,18 +278,24 @@ RULE_FRAGMENT_REASON = "rule_fragment"
 RULE_CHANGE_NEEDS_APPROVAL_REASON = "rule_change_needs_approval"
 
 
-def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tuple[str, str]]:
+def _clause_domain_rejection(body: str, *, guard: bool = False,
+                             receive: bool = False) -> Optional[Tuple[str, str]]:
     """(error, receipt reason) when admission would refuse this clause body."""
     # Lazy: consensus.admission imports chain_state, which imports this module.
     from consensus.admission import (
         _screen_clause_domains,
         _screen_guard_domains,
+        _screen_receive_domains,
         _width_mismatch_details,
         is_rule_fragment_error,
         is_temporal_reference_error,
     )
 
-    error = (_screen_guard_domains if guard else _screen_clause_domains)(body)
+    if receive:
+        screen = _screen_receive_domains
+    else:
+        screen = _screen_guard_domains if guard else _screen_clause_domains
+    error = screen(body)
     if error is None:
         return None
     if is_temporal_reference_error(error):
@@ -346,14 +354,16 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
     except ValueError:
         return f"unknown kind {kind}"
     try:
-        stream = (tau_defs.policy_part_index(entry.part) if target == 0
+        stream = (tau_defs.any_part_index(entry.part) if target == 0
                   else tau_defs.authority_index(target))
     except ValueError as exc:
         return str(exc)
     key = (sender, stream)
 
+    receiving = target == 0 and tau_defs.is_receive_part(entry.part)
+
     def _screen_and_build(body, *, guard=False):
-        rejection = _clause_domain_rejection(body, guard=guard)
+        rejection = _clause_domain_rejection(body, guard=guard, receive=receiving)
         if rejection:
             return rejection[0]
         builds, build_error = sender_policy.clause_builds(
@@ -975,7 +985,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             elif id(tx) in rejected_obj:
                 status = "invalid"
                 receipt = exec_result.receipts.get(tx_id, {})
-                outcomes.append(TransactionOutcome(tx_id=tx_id, status=status, reason=receipt.get("reason"), receipt_logs=receipt.get("logs", [])))
+                outcomes.append(TransactionOutcome(tx_id=tx_id, status=status, reason=receipt.get("reason"), receipt_logs=receipt.get("logs", []), details=receipt.get("recipient_policy")))
                 invalid_ids.append(tx_id)
 
         retractable_events = []
@@ -1938,9 +1948,48 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
                 return allows, fee
 
+            def _receive_refusal(from_addr, to_addr, amount, record):
+                """The recipient's receive part that refuses this payment, or
+                None. Fed the amount, payer and payee and the record only."""
+                if record is None:
+                    return None
+                parts = sender_policy.receive_parts(
+                    lifecycle_mgr.rule_offers.clause_for, to_addr)
+                if not parts:
+                    return None
+                values = sender_policy.receive_values({
+                    1: str(amount),
+                    3: "{ #x" + str(from_addr) + " }:bv[384]",
+                    4: "{ #x" + str(to_addr) + " }:bv[384]",
+                }, record)
+                return sender_policy.receive_blocks(
+                    parts, to_addr, values, pool="apply",
+                    timeout=getattr(_session, "request_budget", None),
+                )
+
+            def _reject_for_receiver(refusal, index):
+                nonlocal accepted_in_block, hard_reject, execution_success
+                logger.info(
+                    "Payment rejected by the recipient's receive part %s of %s",
+                    refusal.part, refusal.recipient[:10],
+                )
+                accepted_in_block = False
+                hard_reject = True
+                execution_success = False
+                tx_receipt["reason"] = "recipient_policy_block"
+                tx_receipt["recipient_policy"] = sender_policy.refusal_details(
+                    refusal, index)
+                tx_receipt["logs"].append(
+                    f"Payment rejected by receive part {refusal.part} of "
+                    f"{refusal.recipient} (part_sha256={refusal.part_sha256}, "
+                    f"transfer={index}, o5={refusal.detail})"
+                )
+
+            receive_index = [0]
+
             def _execute_fee_era_transfer(from_addr, to_addr, amount_val,
                                           slot_values=None, overrides=None,
-                                          escrow=False):
+                                          escrow=False, receive=None):
                 """Execute ONE transfer under the fee model. True to continue.
 
                 Extracted verbatim from the user_tx transfer loop so the
@@ -2059,6 +2108,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 f"Transfer rejected by the sender's own policy clause (o5={own_o5})"
                             )
                             return False
+
+                    # --- The recipient's receive parts (5..8) ---
+                    # After the consensus rules and the sender's parts; `receive`
+                    # is None where the payment was judged when it was parked.
+                    receive_index[0] += 1
+                    refusal = _receive_refusal(from_addr, to_addr, amount, receive)
+                    if refusal is not None:
+                        _reject_for_receiver(refusal, receive_index[0])
+                        return False
 
                     current_from = _read_bal(from_addr)
                     if current_from < amount:
@@ -2324,7 +2382,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         if not ok:
                             problem = (reason, "rule_change_request_invalid")
                         elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-                            rejection = _clause_domain_rejection(request.body)
+                            rejection = _clause_domain_rejection(
+                                request.body,
+                                receive=tau_defs.is_receive_part(request.part))
                             if rejection:
                                 problem = rejection
                         elif tau_defs.is_authority_set_kind(request.kind):
@@ -2333,7 +2393,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 problem = rejection
                         elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             rejection = _clause_domain_rejection(
-                                clause_body_v1(request.rule_text))
+                                clause_body_v1(request.rule_text),
+                                receive=tau_defs.is_receive_part(request.part))
                             if rejection:
                                 problem = rejection
                     if request is not None and problem is None:
@@ -2467,6 +2528,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         "as an ordinary transfer"
                                     )
                                     accepted_in_block = False
+                                elif (receive_refused := _receive_refusal(
+                                        request.sender_pubkey, request.recipient_pubkey,
+                                        request.amount,
+                                        sender_policy.request_record(
+                                            request.expire_at_height,
+                                            int(block_height or 0),
+                                            int(block_timestamp or 0)))) is not None:
+                                    # Judged once, here: votes that later open
+                                    # it execute without a second ask.
+                                    _reject_for_receiver(receive_refused, 1)
                                 elif approvals.submit_request(request):
                                     # This is the ONLY charge for the parked
                                     # transfer: releasing it later is free, so
@@ -2682,6 +2753,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 slot_values=_approval_slot_values(),
                                 overrides={},
                                 escrow=True,
+                                receive=sender_policy.park_record(
+                                    park.kind, park.release_at,
+                                    int(block_height or 0), int(block_timestamp or 0)),
                             )
                             fee_already_measured = True
                             if escrowed and accepted_in_block and not hard_reject:
@@ -3002,6 +3076,24 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         # transfer, tx-atomic balance staging (writes commit
                         # only if the whole tx is accepted — a mid-tx
                         # failure must not pollute the overlay/state hash).
+                        transfer_record = sender_policy.receive_record(
+                            tau_defs.RECEIVE_KIND_TRANSFER, int(block_timestamp or 0))
+                        receive_steps = sum(
+                            len(sender_policy.receive_parts(
+                                lifecycle_mgr.rule_offers.clause_for, t[1]))
+                            for t in transfers_op_data
+                            if isinstance(t, (list, tuple)) and len(t) == 3
+                        )
+                        if receive_steps > tau_defs.MAX_RECEIVE_CHECKS_PER_TX:
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "receive_checks_over_limit"
+                            tx_receipt["logs"].append(
+                                f"Needs {receive_steps} receive part checks, at most "
+                                f"{tau_defs.MAX_RECEIVE_CHECKS_PER_TX}"
+                            )
+                            transfers_op_data = []
                         for transfer in transfers_op_data:
                             if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
                                 continue
@@ -3009,6 +3101,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if not _execute_fee_era_transfer(
                                 from_addr, to_addr, amount_val,
                                 slot_values=_approval_slot_values(),
+                                receive=transfer_record,
                             ):
                                 break
                     elif isinstance(transfers_op_data, list):
@@ -3339,6 +3432,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     # never pays anything.
                     rejected_receipt["reason"] = tx_receipt["reason"]
                     rejected_receipt["fee_charged"] = 0
+                if "recipient_policy" in tx_receipt:
+                    rejected_receipt["recipient_policy"] = tx_receipt["recipient_policy"]
                 receipts[tx_id] = rejected_receipt
                 logger.error("TX REJECTED during apply: %s", tx_receipt["logs"])
         _OPEN_TX.set(None)

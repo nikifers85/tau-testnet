@@ -1132,6 +1132,39 @@ def _screen_guard_domains(body: str) -> Optional[str]:
     return _screen_clause_widths_and_structure(body)
 
 
+RECEIVE_READABLE_INPUTS = {
+    **tau_defs.RECEIVE_TRANSFER_INPUTS,
+    **tau_defs.RECEIVE_RECORD_WIDTHS,
+}
+
+
+def _screen_receive_domains(body: str) -> Optional[str]:
+    """Domain screen for a receive part (5..8): reads the amount (i1), the
+    payer (i3), the payee (i4) and the receive record (i460..i479), each at its
+    one width, and writes o5 only. Anything else is named in the refusal."""
+    fragment_error = screen_rule_fragment(clause_unit(body))
+    if fragment_error:
+        return fragment_error
+
+    scrubbed = _strip_tau_comments(body)
+    for match in re.finditer(r"\bi(\d+)\b", scrubbed):
+        if int(match.group(1)) not in RECEIVE_READABLE_INPUTS:
+            return (
+                "Receive parts may read only i1, i3, i4 and the receive record "
+                f"i460..i479, found i{match.group(1)}"
+            )
+    for match in re.finditer(r"\bo(\d+)\b", scrubbed):
+        if int(match.group(1)) != tau_defs.USER_POLICY_STREAM_INDEX:
+            return f"Receive parts may write only o5, found o{match.group(1)}"
+    if not re.search(r"\bo5\s*\[", scrubbed):
+        return "Receive parts must write o5"
+    for index, width in sorted(RECEIVE_READABLE_INPUTS.items()):
+        width_error = screen_input_width(body, index, width)
+        if width_error:
+            return "Receive parts: " + width_error
+    return _screen_clause_widths_and_structure(body)
+
+
 def _rule_change_refusal(
     tip_view: TipAdmissionView, sender: str, kind: int
 ) -> Optional[AdmissionResult]:
@@ -1531,7 +1564,13 @@ def validate_rule_change_request_payload(
     if shape_error:
         return _invalid_rule_change(shape_error)
 
-    if request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
+    receiving = (tau_defs.kind_target(request.kind)[0] == 0
+                 and tau_defs.is_receive_part(request.part))
+    if receiving and request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
+        domain_error = _screen_receive_domains(request.body)
+    elif receiving and request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+        domain_error = _screen_receive_domains(clause_body_v1(request.rule_text))
+    elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
         domain_error = _screen_clause_domains(request.body)
     elif tau_defs.is_authority_set_kind(request.kind):
         domain_error = _screen_guard_domains(request.body)

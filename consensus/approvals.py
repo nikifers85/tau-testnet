@@ -632,9 +632,13 @@ def parse_rule_change_request_checked(
     part = tau_defs.DEFAULT_POLICY_PART
     if "part" in tx:
         part = tx["part"]
-        if isinstance(part, bool) or not isinstance(part, int) \
-                or not tau_defs.DEFAULT_POLICY_PART <= part <= tau_defs.MAX_POLICY_PARTS:
-            return None, f"part must be an integer 1..{tau_defs.MAX_POLICY_PARTS}"
+        top = tau_defs.max_part()
+        if isinstance(part, bool) or not isinstance(part, int):
+            return None, f"part must be an integer 1..{top}"
+        if tau_defs.is_receive_part(part) and not tau_defs.RECEIVE_PARTS_ACTIVE:
+            return None, tau_defs.RECEIVE_PARTS_INACTIVE_REASON
+        if not tau_defs.DEFAULT_POLICY_PART <= part <= top:
+            return None, f"part must be an integer 1..{top}"
         if tau_defs.kind_target(kind)[0] != 0 \
                 and part != tau_defs.DEFAULT_POLICY_PART:
             return None, "this kind carries no part"
