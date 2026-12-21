@@ -138,6 +138,7 @@ jobs:
           tests/test_consensus_time.py
           tests/test_web_wallet_examples.py
           tests/test_state_reconstruction.py
+          tests/test_active_consensus_id_rebuild.py
           tests/test_custom_inputs.py
           tests/test_fee_model_native.py
           tests/test_rule_scoping_native.py
@@ -150,6 +151,7 @@ jobs:
           tests/test_wallet_templates_native.py
           tests/test_rule_change_guard_native.py
           tests/test_policy_parts_native.py
+          tests/test_ruleconflict_unsat_core_native.py
           tests/test_tau_output_determinism.py
           tests/test_apply_lifecycle_branch_native.py
           tests/test_reserved_output_native.py
@@ -166,5 +168,8 @@ jobs:
           tests/test_rebuild_admission_reads.py
           tests/test_apply_block_abcd_native.py
           tests/test_commit_promotion_native.py
+          tests/test_staged_reorg.py
+          tests/test_replay_state_isolation.py
+          tests/test_refused_branch_fork_choice.py
           -p no:asyncio -v
           "
