@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config
 import block as block_module
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
+from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
 
 
@@ -942,23 +943,6 @@ def latest_block_commit():
 def current_tip():
     """The canonical head hash, or None. Named for the commit protocol."""
     return get_chain_state_value("canonical_head_hash", "") or None
-
-
-def reset_committed_journal() -> None:
-    """Forget the committed journal and its commit records, in one transaction.
-
-    For a full rebuild from genesis only: the journal is about to be re-derived
-    by replaying the stored blocks through the commit protocol. The allocator's
-    exact-id bindings are deliberately KEPT -- an id is never recycled, and a
-    replay that needs a value finds it bound where it always was.
-    """
-    global _db_conn
-    if _db_conn is None:
-        init_db()
-    with _db_lock:
-        with _db_conn:
-            _db_conn.execute('DELETE FROM tau_journal_v1')
-            _db_conn.execute('DELETE FROM block_commits_v1')
 
 
 def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
@@ -2381,7 +2365,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
     sequences: Dict[str, int] = {}
     application_rules = ""
     consensus_rules = ""
-    active_consensus_id = ""
+    active_consensus_id = GENESIS_CONSENSUS_ID
     canonical_head_hash = ""
     pending_updates: List[Dict] = []
     votes: List[Dict] = []
@@ -2401,7 +2385,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
         entries = dict(cur.fetchall())
         application_rules = entries.get('application_rules', entries.get('current_rules', ''))
         consensus_rules = entries.get('consensus_rules', '')
-        active_consensus_id = entries.get('active_consensus_id', 'tau_poa_v1')
+        active_consensus_id = entries.get('active_consensus_id', GENESIS_CONSENSUS_ID)
         canonical_head_hash = entries.get('canonical_head_hash', '')
         
         try:
