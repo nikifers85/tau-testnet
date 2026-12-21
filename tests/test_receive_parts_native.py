@@ -257,7 +257,8 @@ emit(out)
 
 TEXTS = {
     "senders a": None,           # filled with the child's key below
-    "refuse all": "always ( o5[t]:bv[24] = " + BLOCK + " ).",
+    # A clause must read an input; no payment has kind 0, so this refuses all.
+    "refuse all": "always ( " + gate(u64(KIND) + " = " + lit(0)) + " ).",
     "held up to 10 minutes or 5 blocks": "always ( " + hold_cap(600, 5) + " ).",
     "instant only": "always ( " + PARTS["instant only"] + " ).",
     "reads i2": "always ( " + gate("i2[t]:bv[24] > " + lit(1, 24)) + " ).",

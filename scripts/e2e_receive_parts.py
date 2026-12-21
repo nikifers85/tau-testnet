@@ -79,7 +79,8 @@ def hold_cap(seconds, blocks):
         f" || ( {u64(460)} = {lit(3)} && {u64(463)} <= {lit(blocks)} )")
 
 
-REFUSE_ALL = "always ( o5[t]:bv[24] = " + BLOCK + " )."
+# A clause must read an input; no payment has kind 0, so this refuses all.
+REFUSE_ALL = gate(u64(460) + " = " + lit(0))
 OUTBOUND_CAP_100 = ("always ( (i1[t]:bv[24] > { #x000064 }:bv[24]) ? "
                     "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).")
 
