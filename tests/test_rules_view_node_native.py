@@ -96,42 +96,76 @@ def test_the_block_before_it_still_answers_and_both_replays_agree(chain):
     assert slow["running_spec"]["text_sha256"] == fast["running_spec"]["text_sha256"]
 
 
+def _view_rows(block):
+    """What the view recorded for a block: its state parts and its registry."""
+    return (db.state_parts_at(block.block_hash),
+            db.clause_registry_at(block.block_hash, block.header.block_number))
+
+
 def test_a_query_while_the_node_rebuilds_from_genesis(chain, monkeypatch):
-    """Asked from another thread in the middle of a rebuild: the last committed
-    head keeps the answer computed before; afterwards every answer is the same."""
+    """Asked from another thread in the middle of a rebuild: the replay keeps
+    its journal and commit records on a staged store until the swap, so the
+    stored records stay the last committed head's and every block answers as
+    before, computed again; afterwards every answer, and every record the view
+    keeps, is the same."""
+    import tau_staging
     before = rules_view.rules_at()
     at1 = rules_view.rules_at(chain["first"].block_hash)
-    during, real = {}, db.commit_prepared_block
+    rows = [_view_rows(chain["first"]), _view_rows(chain["second"])]
+    during, real = {}, tau_staging.StagedStore.commit_prepared_block
 
-    def commit_then_ask(**kw):
-        out = real(**kw)
+    def commit_then_ask(self, **kw):
+        out = real(self, **kw)
         if "tip" not in during:                       # after the FIRST replayed block
             def ask():
+                rules_view.clear_cache()              # from the stored records, not a cache
                 during["tip"] = rules_view.rules_at()
-                during["second"] = rules_view.rules_at(chain["second"].block_hash)
-                during["genesis"] = rules_view.rules_at(0)
+                during["first"] = rules_view.rules_at(chain["first"].block_hash)
             worker = threading.Thread(target=ask)
             worker.start()
-            worker.join(60)
+            worker.join(120)
             during["answered"] = not worker.is_alive()
         return out
-    monkeypatch.setattr(db, "commit_prepared_block", commit_then_ask)
+    monkeypatch.setattr(tau_staging.StagedStore, "commit_prepared_block", commit_then_ask)
     result = chain_state.rebuild_state_from_blockchain(0)
     monkeypatch.undo()
     assert result.ok, result.reason
     assert during["answered"], "the query blocked behind the rebuild"
-    held = during["tip"]
-    assert held["status"] == "ok" and held["block_hash"] == chain["second"].block_hash
-    assert held["held"]["during"] == "rebuild"
-    assert held["running_spec"]["text_sha256"] == before["running_spec"]["text_sha256"]
-    assert during["second"].get("held", {}).get("during") == "rebuild"
-    assert during["genesis"]["status"] in ("ok", rules_view.VIEW_UNAVAILABLE)
+    for got, want in ((during["tip"], before), (during["first"], at1)):
+        assert got["status"] == "ok" and got["block_hash"] == want["block_hash"]
+        assert got["running_spec"]["text_sha256"] == want["running_spec"]["text_sha256"]
+        assert "held" not in got and got["cached"] is False
     rules_view.clear_cache()
     after, after1 = rules_view.rules_at(), rules_view.rules_at(chain["first"].block_hash)
-    assert "held" not in after
     for a, b in ((after, before), (after1, at1)):
         assert a["running_spec"]["text_sha256"] == b["running_spec"]["text_sha256"]
         assert {k: (v["status"], v["tx_hash"]) for k, v in _by_text(a).items()} == \
                {k: (v["status"], v["tx_hash"]) for k, v in _by_text(b).items()}
     assert [x["tx_hash"] for x in after["not_taken"]] == [x["tx_hash"] for x in before["not_taken"]]
+    # the swap wrote the view's rows again, the same as before
+    assert [_view_rows(chain["first"]), _view_rows(chain["second"])] == rows
 
+
+def test_a_rebuild_whose_swap_fails_leaves_the_view_and_its_records_as_they_were(
+        chain, monkeypatch):
+    """The swap writes the journal, the commit records, the view's rows and the
+    canonical rows in one transaction. Make the last of them fail: nothing of
+    the replay is written, and the view answers from the prior head as before."""
+    before = rules_view.rules_at()
+    rows = [_view_rows(chain["first"]), _view_rows(chain["second"])]
+    with db._db_lock:
+        journal = db._db_conn.execute("SELECT COUNT(*), MAX(seq) FROM tau_journal_v1").fetchone()
+
+    def canonical_rows_fail(**kw):
+        raise RuntimeError("the canonical rows could not be written")
+    monkeypatch.setattr(db, "_write_canonical_state_rows", canonical_rows_fail)
+    result = chain_state.rebuild_state_from_blockchain(0)
+    monkeypatch.undo()
+    assert not result.ok and "swap failed" in result.reason
+    assert [_view_rows(chain["first"]), _view_rows(chain["second"])] == rows
+    with db._db_lock:
+        assert db._db_conn.execute("SELECT COUNT(*), MAX(seq) FROM tau_journal_v1").fetchone() == journal
+    rules_view.clear_cache()
+    again = rules_view.rules_at()
+    assert again["status"] == "ok" and again["block_hash"] == before["block_hash"]
+    assert again["running_spec"]["text_sha256"] == before["running_spec"]["text_sha256"]
