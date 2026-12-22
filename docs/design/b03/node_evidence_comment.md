@@ -1,18 +1,22 @@
 ## Bounty 03: stages 1 to 3 through a node, and the cap in the refusal
 
-Evidence for the revised design above (edited 21 Dec). Everything here ran in my fork on main `e01457b` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`), inside the image main's own CI builds. No pull request is open.
+Evidence for the revised design above (edited 21 Dec). Updated 22 Dec: the prototype is merged with main `1c552fa`, and the numbers below are of that tree. Everything here ran in my fork on main `1c552fa` and the pinned engine, tau-lang v0.8.6 (`0cfd91ba`), inside the image main's own CI builds. No pull request is open.
 
 **What runs.** Branch [`proto/b03-receive`](https://github.com/nikifers85/tau-testnet/tree/proto/b03-receive) adds stages 1 to 3 of the design: receive parts 5 to 8 set through `rule_change_request`; the receive screen; the receive record `i460`–`i464`; the check for ordinary transfers, retractable parks and approval requests at admission and in the block; the 32-check limit; `RECIPIENT_POLICY_BLOCK` and `RECIPIENT_MAX_HOLD`. Files changed: `tau_defs.py`, `consensus/sender_policy.py`, `consensus/admission.py`, `consensus/approvals.py`, `consensus/engine.py`, `consensus/rule_offers.py`, `consensus/clause_registry.py`, `commands/sendtx.py`, `commands/getruleoffers.py`, `commands/getgovernance.py`.
 
-**CI run** [50779642077](https://github.com/nikifers85/tau-testnet/actions/runs/50779642077), branch `ci/b03-receive` (the prototype plus one workflow file):
+**CI run** [50890525835](https://github.com/nikifers85/tau-testnet/actions/runs/50890525835), branch `ci/b03-receive` (the prototype plus one workflow file):
 
 | Job | Result |
 |---|---|
-| main's unit suite on this tree, receive parts off | 7,277 passed, 415 skipped |
+| main's unit suite on this tree, receive parts off | 7,503 passed, 497 skipped |
 | receive parts, mock evaluator | 44 passed |
 | receive parts on the real engine (stock parts, the cap, a booted node with the parts on and off) | 35 passed |
 | two node processes end to end | 55 checks, all pass |
-| main's real-Tau list on this tree | 377 passed |
+| main's real-Tau list of `1c552fa` (40 files) on this tree | 483 passed, 15 skipped |
+
+The merge with `1c552fa` had one conflict, in `consensus/sender_policy.py`: main and the prototype each added a block at the same place, and both are kept. The earlier run, on main `e01457b`, was 50779642077 (7,277 / 44 / 35 / 55 / 377).
+
+**On my own machine** (22 Dec; Windows with Docker, the engine compiled there from the same Dockerfile): I ran every step of both jobs of that workflow. The counts are the same as in the CI run, with no failure: 7,503 / 44 / 35 / 55 checks / 483.
 
 **On two nodes** (`scripts/e2e_receive_parts.py`):
 
