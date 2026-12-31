@@ -16,6 +16,8 @@ from consensus.engine import tx_receipt_key
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
+from consensus import step_inputs
+from consensus.rule_budget import split_at_rule_budget, view_rule_tx_budget
 
 
 import tau_commit
@@ -90,17 +92,15 @@ def execute_batch(transactions: List[Dict], reserved_ids: List[int], block_times
                 custom_inputs[idx] = [str(item) for item in value]
         try:
             from_addr, to_addr, amount = transfers[0]
-            tau_input_stream_values = {
-                1: str(amount),
-                2: str(working_balances.get(str(from_addr), chain_state.get_balance(str(from_addr)))),
-                # Real from/to pubkeys so the interpreter's sticky per-stream bv
-                # width is warmed identically to engine.apply (avoids a mid-build
-                # width re-exec). Results here are discarded; apply_block is
-                # authoritative.
-                3: "{ #x" + str(from_addr) + " }:bv[384]",
-                4: "{ #x" + str(to_addr) + " }:bv[384]",
-                5: str(block_timestamp),
-            }
+            # Real from/to pubkeys so the interpreter's sticky per-stream bv
+            # width is warmed identically to engine.apply (avoids a mid-build
+            # width re-exec). Results here are discarded; apply_block is
+            # authoritative.
+            tau_input_stream_values = step_inputs.transfer_inputs(
+                amount,
+                working_balances.get(str(from_addr), chain_state.get_balance(str(from_addr))),
+                from_addr, to_addr, timestamp=block_timestamp,
+            )
             tau_input_stream_values.update(custom_inputs)
             tau_manager.communicate_with_tau_multi(
                 input_stream_values=tau_input_stream_values,
@@ -186,6 +186,41 @@ def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_id
         except Exception:
             pass
     return dropped_ids
+
+
+def _defer_over_rule_budget(transactions, execution_transactions, reserved_ids,
+                            budget):
+    """Unreserve the counted rows above `budget`, and the rows that then lose
+    their predecessor. All three lists are mutated in lockstep."""
+    _, deferred = split_at_rule_budget(execution_transactions, budget)
+    if not deferred:
+        return []
+    # Each sender's rows are in ascending sequence order here (see
+    # _restore_per_sender_sequence_order), so every later row of a sender
+    # follows its first deferred row in the next block.
+    first_deferred: Dict[str, int] = {}
+    for i in deferred:
+        sender = transactions[i].get("sender_pubkey")
+        if sender:
+            first_deferred.setdefault(sender, i)
+    deferred = sorted(set(deferred) | {
+        i for i, tx in enumerate(transactions)
+        if isinstance(tx, dict)
+        and i > first_deferred.get(tx.get("sender_pubkey"), len(transactions))
+    })
+    deferred_ids = [reserved_ids[i] for i in deferred]
+    for i in reversed(deferred):
+        del transactions[i]
+        del execution_transactions[i]
+        del reserved_ids[i]
+    print(
+        f"[INFO][createblock] Deferred {len(deferred_ids)} tx(s) "
+        f"for the block rule budget of {budget}"
+    )
+    db.unreserve_mempool_txs(deferred_ids)
+    return deferred_ids + _drop_sequence_gap_orphans(
+        transactions, execution_transactions, reserved_ids
+    )
 
 
 def _restore_per_sender_sequence_order(transactions, execution_transactions, reserved_ids):
@@ -426,6 +461,15 @@ def _defer_local(exc, execution_transactions, row_ids, reserved_txs) -> None:
                        tx_hash, type(exc).__name__, exc, delay, strikes)
 
 
+def _overrun_limit(exc) -> str:
+    """The limit that ran out: the setting that the timeout names, else the
+    mining budget, the one limit that this round sets."""
+    if exc.setting:
+        return f"the {exc.limit:g}s worker request ceiling ({exc.setting})"
+    limit = config.MINING_BUDGET if exc.limit is None else exc.limit
+    return f"the {limit:g}s mining budget"
+
+
 def _defer_lost(exc, execution_transactions, row_ids, reserved_txs) -> None:
     """The transaction stays pending: a lost evaluator is never a verdict about
     it, and retrying it at once would lose the evaluator again."""
@@ -434,8 +478,9 @@ def _defer_lost(exc, execution_transactions, row_ids, reserved_txs) -> None:
     owners = _owner_hashes(tau_proposal.branch_id, exc.tx_id, execution_transactions,
                            row_ids, reserved_txs)
     if exc.timed_out:
-        what = f"a request outran the {config.MINING_BUDGET}s mining budget"
-        cause = f"outran the {config.MINING_BUDGET}s mining budget"
+        limit = _overrun_limit(exc)
+        what = f"a request outran {limit}"
+        cause = f"outran {limit}"
     else:
         what = "the evaluator was lost"
         cause = f"was being evaluated when the evaluator was lost ({exc})"
@@ -713,6 +758,13 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
 
         # 2. Derive active_view for next height
         active_view = engine.derive_active_consensus(parent_snapshot, block_number)
+
+        # Select only as many rule rows as the block check accepts. Rows above
+        # the view budget wait for the next block.
+        _defer_over_rule_budget(
+            transactions, execution_transactions, filtered_reserved_ids,
+            view_rule_tx_budget(active_view),
+        )
 
         # 3. Simulate Candidate using apply_block() natively
         # We need a candidate block body structure.

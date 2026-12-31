@@ -35,6 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
+          python -m pip install uv==0.12.13
 
       - name: Generate genesis artifact (data/ is gitignored)
         run: |
@@ -66,16 +67,16 @@ jobs:
           push: false
           load: true
           tags: tau-node:ci
-          # Cold builds with 4 compile jobs get the hosted runner killed mid-compile.
+          # For py_arkworks_bls12381 on a platform with no wheel on PyPI.
           build-args: |
             TAU_BUILD_JOBS=2
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Native preflight (fail if tau module silently missing)
+      - name: Native preflight (show the engine, fail if tau module silently missing)
         run: >
           docker run --rm -w /app/tau-testnet tau-node:ci
-          python -c "import tau_native; tau_native.load_tau_module()"
+          python -c "import logging; logging.basicConfig(level=logging.INFO); import tau_native; tau_native.load_tau_module()"
 
       - name: Run real-Tau consensus suite
         run: >
@@ -98,6 +99,7 @@ jobs:
           tests/test_custom_inputs.py
           tests/test_fee_model_native.py
           tests/test_rule_scoping_native.py
+          tests/test_incomplete_rule_native.py
           tests/test_shrink_bare_ref_native.py
           tests/test_shrink_width_capacity_native.py
           tests/test_special_stream_native.py
@@ -107,6 +109,7 @@ jobs:
           tests/test_wallet_templates_native.py
           tests/test_rule_change_guard_native.py
           tests/test_policy_parts_native.py
+          tests/test_part_chains_native.py
           tests/test_ruleconflict_unsat_core_native.py
           tests/test_tau_output_determinism.py
           tests/test_apply_lifecycle_branch_native.py
@@ -120,12 +123,16 @@ jobs:
           tests/test_speculation_fork_native.py
           tests/test_shrink_declared_width_native.py
           tests/test_step_refused_recheck_native.py
+          tests/test_block_rule_budget_selection.py
           tests/test_extension_sweep_stop.py
           tests/test_rebuild_admission_reads.py
           tests/test_apply_block_abcd_native.py
           tests/test_commit_promotion_native.py
+          tests/test_commit_parent_guard_native.py
+          tests/test_commit_record_order_native.py
           tests/test_staged_reorg.py
           tests/test_replay_state_isolation.py
           tests/test_refused_branch_fork_choice.py
+          tests/test_engine_loader.py
           -p no:asyncio -v
           "

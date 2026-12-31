@@ -2,15 +2,21 @@
 
 A clause body reads the current step only, so its verdict is a pure function of
 (body, inputs). The evaluator owns a worker process holding a cache of built
-interpreters and replaces it on loss, on a build failure that a fresh process
+interpreters and replaces it on loss (also when it reports an internal error,
+which marks its session broken), on a build failure that a fresh process
 might not share, on a refused step that a fresh process might not share, and
-when it has served enough builds, steps or memory.
+when it has served enough builds, steps or memory. It drops the worker after a
+clause that does not build.
+
+Each call has one time budget, its timeout. Every worker request of the call
+gets what is left of it, and a call with no time left gives no answer.
 """
 from __future__ import annotations
 
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 
 from blake3 import blake3
@@ -21,6 +27,9 @@ from tau_speculation import (
     SpeculationProtocolError,
     SpeculationSession,
     WorkerLost,
+    WorkerTimeout,
+    _Deadline,
+    _session_limit,
 )
 
 DEFAULT_CACHE_SIZE = 256
@@ -32,6 +41,9 @@ POOL_NAMES = ("apply", "admission", "conflict")
 
 # Without an injected probe, worker memory is read this often (in requests).
 RSS_PROBE_EVERY = 64
+
+# The memory read before a call takes at most this part of the call's budget.
+RSS_PROBE_SHARE = 0.1
 
 _O5_VALUE = re.compile(
     r"^\{?\s*(?:#x([0-9a-fA-F]+)|#b([01]+)|(\d+))\s*\}?(?::bv\[\d+\])?$"
@@ -59,21 +71,26 @@ class PolicyStepError(SpeculationError):
 
 @dataclass(frozen=True)
 class PolicyBuild:
+    """`retry` says that a failed build can give another answer on a second call."""
+
     ok: bool
     error: str = ""
     built: bool = False
     build_seconds: float = 0.0
     pinned: bool = False
+    retry: bool = False
 
 
 @dataclass(frozen=True)
 class PolicyCore:
     """`core` is the clashing conjuncts, empty for no clash, None for no verdict.
-    A warning means a sub-check or the whole check gave no verdict."""
+    A warning means a sub-check or the whole check gave no verdict. `retry` says
+    that a second call on the same text can give another answer."""
 
     core: tuple | None
     warnings: tuple = ()
     error: str = ""
+    retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,12 +143,15 @@ class _Worker(SpeculationSession):
         return self._request(payload, timeout=timeout)
 
 
+_NO_ANSWER = "policy worker gave no answer"
+
+
 class PolicyEvaluator:
     def __init__(self, *, pool="apply", cache_size=DEFAULT_CACHE_SIZE,
                  pin_build_seconds=PIN_BUILD_SECONDS, recycle_builds=RECYCLE_BUILDS,
                  recycle_steps=RECYCLE_STEPS, recycle_rss_bytes=RECYCLE_RSS_BYTES,
                  timeout=None, rss_probe=None, worker=None, python=None, cwd=None,
-                 env=None):
+                 env=None, clock=None):
         self.pool = pool
         self._cache_size = cache_size
         self._pin_build_seconds = pin_build_seconds
@@ -140,6 +160,7 @@ class PolicyEvaluator:
         self._recycle_rss_bytes = recycle_rss_bytes
         self._timeout = timeout
         self._rss_probe = rss_probe
+        self._clock = clock or time.monotonic
         self._worker_path = worker or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "tau_policy_worker.py"
         )
@@ -169,7 +190,9 @@ class PolicyEvaluator:
             )
         if resp.get("phase") != "build":
             raise SpeculationError(_failure_text(resp))
-        return PolicyBuild(ok=False, error=str(resp.get("error") or ""))
+        # With no worker flag, a failed build can change.
+        return PolicyBuild(ok=False, error=str(resp.get("error") or ""),
+                           retry=bool(resp.get("retry", True)))
 
     def verdict(self, body: str, inputs: dict, *,
                 timeout=_SESSION_DEFAULT) -> PolicyVerdict:
@@ -203,6 +226,8 @@ class PolicyEvaluator:
             core=None if core is None else tuple(str(c) for c in core),
             warnings=tuple(str(w) for w in resp.get("warnings") or ()),
             error=str(resp.get("error") or ""),
+            # With no worker flag, a missing verdict can change.
+            retry=core is None and bool(resp.get("retry", True)),
         )
 
     def retire(self) -> None:
@@ -263,6 +288,12 @@ class PolicyEvaluator:
             self.recycles += 1
             worker.dispose()
 
+    def _drop(self, worker: _Worker) -> None:
+        """Drops a worker that failed a request. It counts as no recycle."""
+        worker.dispose()
+        if self._worker is worker:
+            self._worker = None
+
     def _current(self) -> _Worker:
         if self._closed:
             raise WorkerLost("policy evaluator is closed")
@@ -270,14 +301,16 @@ class PolicyEvaluator:
             self._worker = self._spawn()
         return self._worker
 
-    def _needs_recycle(self, worker: _Worker) -> bool:
+    def _needs_recycle(self, worker: _Worker, budget: _Deadline) -> bool:
         if worker.builds >= self._recycle_builds or worker.steps >= self._recycle_steps:
             return True
         if self._rss_probe is not None:
             return self._rss_probe() >= self._recycle_rss_bytes
         if worker.requests and worker.requests % RSS_PROBE_EVERY == 0:
+            own, _ = _session_limit(self._timeout)
+            part = min(own, budget.limit * RSS_PROBE_SHARE, budget.left())
             try:
-                rss = worker.call({"op": "stats"}, self._timeout).get("rss_bytes")
+                rss = worker.call({"op": "stats"}, part).get("rss_bytes")
             except WorkerLost:
                 return True
             return isinstance(rss, int) and rss >= self._recycle_rss_bytes
@@ -285,21 +318,36 @@ class PolicyEvaluator:
 
     # --- request path ---------------------------------------------------------
 
-    def _exchange(self, payload: dict, timeout):
-        """One request with a single respawn-and-retry on a lost worker. Returns
-        the response and how many clauses the answering worker had built before."""
+    def _budget(self, timeout) -> _Deadline:
+        if timeout is _SESSION_DEFAULT or timeout is None:
+            timeout = self._timeout
+        limit, setting = _session_limit(timeout)
+        return _Deadline(limit, setting, clock=self._clock)
+
+    def _exchange(self, payload: dict, budget: _Deadline):
+        """One request within `budget`. A lost worker gets one respawn-and-retry
+        while time is left; a timed-out one is dropped. Returns the response and
+        how many clauses the answering worker had built before."""
         worker = self._current()
         prior = worker.builds
         try:
-            return worker.call(dict(payload), timeout), worker, prior
+            return worker.call(dict(payload), budget.left()), worker, prior
+        except WorkerTimeout as exc:
+            self._drop(worker)
+            raise budget.timeout(_NO_ANSWER) from exc
         except WorkerLost as first:
+            if budget.left() <= 0:
+                self._drop(worker)
+                raise
             self.retries += 1
             worker = self._replace()
             try:
-                return worker.call(dict(payload), timeout), worker, 0
+                return worker.call(dict(payload), budget.left()), worker, 0
+            except WorkerTimeout as exc:
+                self._drop(worker)
+                raise budget.timeout(_NO_ANSWER) from exc
             except WorkerLost:
-                worker.dispose()
-                self._worker = None
+                self._drop(worker)
                 raise first from None
 
     @staticmethod
@@ -311,16 +359,26 @@ class PolicyEvaluator:
 
     def _run(self, payload: dict, timeout) -> dict:
         with self._lock:
+            budget = self._budget(timeout)
             worker = self._current()
-            if self._needs_recycle(worker):
+            if self._needs_recycle(worker, budget):
                 self.recycles += 1
                 self._replace()
-            resp, worker, prior = self._exchange(payload, timeout)
+            resp, worker, prior = self._exchange(payload, budget)
             if not resp.get("ok") and resp.get("phase") in ("build", "step") and prior >= 1:
+                # A fresh worker can answer otherwise, so the warm failure is
+                # no answer of the call.
+                if budget.left() <= 0:
+                    self._drop(worker)
+                    raise budget.timeout(_NO_ANSWER)
                 self.fresh_fallbacks += 1
                 self._replace()
-                resp, worker, _ = self._exchange(payload, timeout)
+                resp, worker, _ = self._exchange(payload, budget)
             self._tally(worker, resp)
+            if resp.get("phase") == "build" and not resp.get("ok") and not resp.get("built"):
+                # A failed build keeps the stream widths it typed in the
+                # process, so a later build of another width fails here.
+                self._retire()
             return resp
 
 

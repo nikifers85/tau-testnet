@@ -15,19 +15,15 @@ from typing import Any, Mapping
 
 from py_ecc.bls import G2Basic
 
+import tau_defs
 from commands.sendtx import _get_signing_message_bytes
-from tau_manager import DEFAULT_RULE_BV_WIDTH
 from wallet import _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
 
 
-MAX_TAU_TRANSFER_AMOUNT = (1 << DEFAULT_RULE_BV_WIDTH) - 1
+MAX_TAU_TRANSFER_AMOUNT = tau_defs.MAX_TRANSFER_VALUE
 DEFAULT_EXPIRY_SECONDS = 600
-# Blocks, not seconds: the height deadline every transaction carries. Mirrors
-# tau_defs.DEFAULT_TX_EXPIRY_BLOCKS, kept here so the CLI has no import of the
-# node package.
-DEFAULT_EXPIRY_BLOCKS = 1_000
 
 
 def _check_expire_at_height(expire_at_height: Any) -> int:
@@ -46,10 +42,10 @@ def _check_expire_at_height(expire_at_height: Any) -> int:
 
 
 def validate_transfer_amount(amount: int) -> None:
-    if amount < 0 or amount > MAX_TAU_TRANSFER_AMOUNT:
+    # The range of consensus.tx_checks.check_transfer, so the node accepts it.
+    if not 1 <= amount <= MAX_TAU_TRANSFER_AMOUNT:
         raise ValueError(
-            f"transfer amount must be in [0, {MAX_TAU_TRANSFER_AMOUNT}] "
-            f"(bv[{DEFAULT_RULE_BV_WIDTH}]), got {amount}"
+            f"transfer amount must be in [1, {MAX_TAU_TRANSFER_AMOUNT}], got {amount}"
         )
 
 
@@ -646,13 +642,16 @@ def build_rule_change_request_tx(
     approvers: dict | None = None,
     fee_limit: str | int = "0",
     part: int = 1,
+    chain: int = 0,
+    escape_blocks: int | str | None = None,
 ) -> dict:
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
-    Kinds 1, 4, 6, 8 and 10 carry the clause in ``rule_text``; kind 3 carries the
-    exact offered text and the offer id; the revoke kinds carry neither. Zero
-    approvers is valid: a request that targets R1 or below may release at the
-    time escape.
+    Kinds 1..3 name a policy ``part``; kinds 4 and up name a ``chain``
+    (0 = account-wide). Kind 1 and the even kinds from 4 carry the clause in
+    ``rule_text``; kind 3 carries the exact offered text and the offer id; the
+    revoke kinds carry neither. Zero approvers is valid: a request that targets
+    R1 or below may release at the time escape.
     """
     import tau_defs
 
@@ -672,8 +671,14 @@ def build_rule_change_request_tx(
     if isinstance(part, bool) or not isinstance(part, int) \
             or not 1 <= part <= tau_defs.MAX_POLICY_PARTS:
         raise ValueError(f"part must be 1..{tau_defs.MAX_POLICY_PARTS}")
-    if part != 1 and tau_defs.kind_target(kind)[0] != 0:
+    if isinstance(chain, bool) or not isinstance(chain, int) \
+            or not 0 <= chain <= tau_defs.MAX_POLICY_PARTS:
+        raise ValueError(f"chain must be 0..{tau_defs.MAX_POLICY_PARTS}")
+    names_part = tau_defs.kind_target(kind)[0] == 0
+    if part != 1 and not names_part:
         raise ValueError("this kind carries no part")
+    if chain != 0 and names_part:
+        raise ValueError("this kind carries no chain")
 
     normalized = {}
     for slot, pubkey in (approvers or {}).items():
@@ -697,13 +702,15 @@ def build_rule_change_request_tx(
         "expire_at_height": _check_expire_at_height(expire_at_height),
         "fee_limit": str(fee_limit),
         "kind": kind,
-        "part": part,
+        **({"part": part} if names_part else {"chain": chain}),
         "approvers": normalized,
     }
     if rule_text:
         tx["rule_text"] = rule_text
     if offer_id:
         tx["offer_id"] = offer_id.lower()
+    if escape_blocks is not None:
+        tx["escape_blocks"] = escape_blocks
     return tx
 
 

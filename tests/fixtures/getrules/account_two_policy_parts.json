@@ -1,85 +1,202 @@
 {
  "address": "b170b3985f1b59bc22796cebf06991e5812e7f227df311eb5183544de0a60ef4ddb3b0d12642df32ec097b98b1d8e43e",
- "block_hash": "7e84c684bbc43d6d59621ac79b27a7498899e44677792bc91e6c4f4ed67b6a7d",
+ "block_hash": "a2d952870250b6516d07df0b3414f7d5e502f52ebb8f113475d16d0db8a369c8",
  "cached": true,
- "head_height": 4,
- "height": 4,
- "journal_head": "64f550253117450e",
- "journal_sequence": 15,
+ "head_height": 7,
+ "height": 7,
+ "journal_head": "ef3e976cca8c328d",
+ "journal_sequence": 17,
  "limits": [
   "`status`, `owns` and `displaced_by` are read from the engine's text and say what became of the conjuncts a rule added; `implied` is the engine's verdict on whether the spec it runs implies the rule as sent. They differ: after o31 > 3 and o31 < 10, o31 = 5 leaves only o31 = 5, so the first two read `displaced` and `implied: true`",
   "`implied` is said of the formula the engine prints, not of what the evaluator does at one step: where the spec holds alternatives, a rule that follows from one of them only reads `implied: false`, with `kept_inside` naming where the engine keeps it",
   "`implied: null` carries its reason: no verdict from the engine, none within 5 s, or not asked in this answer (at most 32 questions and 10 s together); a later answer asks what this one did not",
   "`refused` is the engine's recorded verdict on a rule it was asked to take; `not_taken` is a rule transaction in a canonical block with no journal entry (rejected before the engine was asked); the reason is in gettxstatus, node-locally",
   "a rule refused at admission never reaches a block and is not listed",
-  "the registry at an earlier block is folded from changes recorded at commit and checked against the root recorded for that block; rule-change requests are answered at the tip only"
+  "`kept_inside` names a rule's conjunct that the engine prints inside an alternative of a later unit; one the engine says can never bind there (its alternative never holds with its guard on) is named under `printed_but_never_binds` instead and keeps nothing of the rule",
+  "the registry at an earlier block is folded from changes recorded at commit and checked against the rule-clause root that the block header's state_hash commits to; rule-change requests are answered at the tip only",
+  "a rule whose normalized text an earlier accepted rule already sent holds no text of its own: it reads `same_text_as` the first sender, who carries `also_sent_by`; after a governance reset, each kept unit is credited to the account that sent it first",
+  "`not_taken` reads every canonical block recorded as carrying a rule transaction; blocks committed before that record existed are counted in `verified.not_taken_scope.blocks_without_record`",
+  "over the fast-replay bound, the full answer is served from a replay the node keeps and feeds only new entries; while it is first built the answer is VIEW_UNAVAILABLE with `retry: true` and its progress"
  ],
  "not_taken": [],
  "registry": {
-  "as_of_block": "7e84c684bbc43d6d59621ac79b27a7498899e44677792bc91e6c4f4ed67b6a7d",
-  "available": true,
-  "chain": [
+  "as_of_block": "a2d952870250b6516d07df0b3414f7d5e502f52ebb8f113475d16d0db8a369c8",
+  "authority_chains": [
    {
-    "judged_by": null,
-    "level": 0,
-    "name": "R0",
-    "rule": {
-     "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
-     "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17",
-     "stream": 5
-    }
+    "chain": 0,
+    "judges": "every policy part, beside its own chain",
+    "rules": [
+     {
+      "body": "(i19[t]:bv[384] = { #xb20d5659b045a083f2c9541ddab142cf9b0c748765381a9cc258000da24c0a3b54e612b9ef2cf92aba9918aedef399d2 }:bv[384]) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24])",
+      "change": {
+       "judged_by": [
+        {
+         "chain": 0,
+         "level": 1,
+         "name": "account-wide R1"
+        }
+       ],
+       "needs": "approval",
+       "releases_after_blocks": 1000
+      },
+      "level": 1,
+      "name": "account-wide R1",
+      "sha256": "80c9159a1d85a2a15c15ea378ddc247f467e015773ef07edd5649544a81e9347",
+      "stream": 4294967295
+     }
+    ]
+   },
+   {
+    "chain": 2,
+    "judges": "policy part 2",
+    "rules": [
+     {
+      "body": "(i18[t]:bv[384] = { #xb8ec59850bf57a886e56bc1dcad84778beeae08882d1dba610856fd3aedc0eed7d89f70ff431275c8029575600172e2a }:bv[384]) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24])",
+      "change": {
+       "judged_by": [
+        {
+         "chain": 2,
+         "level": 1,
+         "name": "part 2 R1"
+        },
+        {
+         "chain": 0,
+         "level": 1,
+         "name": "account-wide R1"
+        }
+       ],
+       "needs": "approval",
+       "releases_after_blocks": "never"
+      },
+      "level": 1,
+      "name": "part 2 R1",
+      "sha256": "c7e57523497fad156813e08ad69b8b97a2dfc721302412bd3d906082c809ead7",
+      "stream": 4294836737
+     }
+    ]
    }
   ],
+  "available": true,
+  "comparisons": {
+   "limit": 128,
+   "used": 6
+  },
+  "empty_parts": {
+   "change": {
+    "judged_by": [
+     {
+      "chain": 0,
+      "level": 1,
+      "name": "account-wide R1"
+     }
+    ],
+    "needs": "approval",
+    "releases_after_blocks": 1000
+   },
+   "parts": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ]
+  },
   "note": "root is the registry root recorded when this block was committed (null on a node that committed it before it recorded roots); failure_reason of a request is node-local",
   "other_clauses": [],
   "policy_parts": [
    {
     "body": "(i1[t]:bv[24] > { #x0001f4 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
-    "judge_reads_part_on": null,
-    "judged_by": null,
+    "change": {
+     "judged_by": [
+      {
+       "chain": 0,
+       "level": 1,
+       "name": "account-wide R1"
+      }
+     ],
+     "needs": "approval",
+     "releases_after_blocks": 1000
+    },
     "part": 1,
     "sha256": "b4386fe8d562d7508dee1f4bd460fccaf56267a9a31e323076caa61103662b17",
     "stream": 5
    },
    {
     "body": "(i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? ( o5[t]:bv[24] = { #x000000 }:bv[24] ) : ( o5[t]:bv[24] = { #x000001 }:bv[24] )",
-    "judge_reads_part_on": null,
-    "judged_by": null,
+    "change": {
+     "judged_by": [
+      {
+       "chain": 2,
+       "level": 1,
+       "name": "part 2 R1"
+      },
+      {
+       "chain": 0,
+       "level": 1,
+       "name": "account-wide R1"
+      }
+     ],
+     "needs": "approval",
+     "releases_after_blocks": 1000
+    },
     "part": 2,
     "sha256": "55e02bfef2c8f86faa243df762377fe21b75fccbe62209b90ebe3d491981b2da",
     "stream": 4294901762
    }
   ],
-  "root": "3858f3bc886a30debd1bf42643b09f1b976eabf0febfdcb899a4f6afd39df34e",
+  "root": "64808070b69a6e6edd593798724db0ac0e0cf49e5f1e8e31c840daadd2370ed0",
   "rule_change_requests": [
    {
+    "chain": 2,
+    "created_height": 6,
+    "expire_at_height": 1005,
+    "failure_reason": "",
+    "kind": 4,
+    "part": null,
+    "ready": 1,
+    "request_id": "5cf595383422bfefd788e8b0fd06774aa9028b18d5e76dca3f1880ab5d4213ce",
+    "status": 1
+   },
+   {
+    "chain": 0,
+    "created_height": 5,
+    "expire_at_height": 1004,
+    "failure_reason": "",
+    "kind": 4,
+    "part": null,
+    "ready": 1,
+    "request_id": "cd09b87587164cdf121decbf96218510dba8c4957c48ecb9b026be048c588775",
+    "status": 1
+   },
+   {
+    "chain": null,
     "created_height": 4,
     "expire_at_height": 1003,
     "failure_reason": "",
     "kind": 1,
     "part": 2,
     "ready": 1,
-    "request_id": "caf8aa93a3841a93294b890a9405c751eb029e5d14c75acc5b64cf2369c458eb",
+    "request_id": "ed7d1e243471babe58519c8bfeaac5e91a2bf831d504a98651da615cdbac50f3",
     "status": 1
    }
   ],
   "source": "committed registry",
-  "top": 0,
   "transfer_passes_when": "every policy part allows it"
  },
  "revisions": [],
  "running_spec": {
   "implied_questions": 8,
-  "implied_seconds": 0.51,
+  "implied_seconds": 0.648,
   "mode": "rules_only",
-  "replay_seconds": 0.785,
+  "replay_seconds": 0.331,
   "replay_started_at_reset": false,
   "replayed_entries": 8,
   "representation": "canonical",
   "spec_revision": 8,
   "text": "always ((i0[t]:tau = 0 || o0[t]:tau = 0 && u[t]:tau = i0[t]:tau) && (o0[t]:tau' = 0 || i0[t]:tau != 0) && o7[t]:bv[16] = { 1 }:bv[16] && o9[t]:bv[24] = { 10 }:bv[24] && o6[t]:bv[16] = i10[t]:bv[16] && (o2[t]:bv[24] = 0 && i2[t]:bv[24] < i1[t]:bv[24] || o2[t]:bv[24] = { 1 }:bv[24] && i2[t]:bv[24] !< i1[t]:bv[24]) && (o3[t]:bv[16] = 0 && i4[t]:bv[384] = i3[t]:bv[384] || o3[t]:bv[16] = { 1 }:bv[16] && i4[t]:bv[384] != i3[t]:bv[384]) && (o4[t]:bv[24] = 0 && i1[t]:bv[24] = 0 || i1[t]:bv[24] != 0 && o4[t]:bv[24] = { 1 }:bv[24]) && o1[t]:bv[24] = i1[t]:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] && o26[t]:bv[24] = { 3 }:bv[24])",
   "text_sha256": "6395dd4d260572a9236a1131f3600d3b4ef4c19ad1acc74ba15bba9fb619dcb2",
-  "time_point": 15
+  "time_point": 17
  },
  "status": "ok",
  "units": [
@@ -135,8 +252,16 @@
   "links": {
    "entries_checked_now": 0,
    "seconds": 0.0,
-   "through_seq": 15
+   "through_seq": 17
   },
-  "mode": "rules_only"
+  "mode": "rules_only",
+  "not_taken_scope": {
+   "blocks_read": 2,
+   "blocks_without_record": 0
+  },
+  "reset_units": {
+   "checked": false,
+   "why": "the slice does not start at a RESET"
+  }
  }
 }

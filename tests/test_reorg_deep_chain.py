@@ -171,11 +171,7 @@ class TestDeepChainSync(DeepChainTestCase):
         chain = self.extend(self.genesis_hash, 0, DEEP)
         for blk in chain:
             db.add_block(blk)
-        with db._db_lock:
-            db._db_conn.execute(
-                "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
-                (chain[-1].block_hash,))
-            db._db_conn.commit()
+        db.set_chain_state_value("canonical_head_hash", chain[-1].block_hash)
 
         served = db.get_canonical_blocks_at_or_after_height(DEEP - 4)
         self.assertEqual([b['block_hash'] for b in served],
@@ -333,26 +329,27 @@ class TestUnresolvableAncestry(DeepChainTestCase):
 
     def test_numbering_break_is_reported_and_never_adopted(self):
         # The lying child arrives first and is stored as an orphan; its parent,
-        # a valid #21, arrives next. The pair must not become a "#30" head.
+        # a valid #21, arrives next. The head moves to #21, never to the "#30".
         parent = self.extend(self.main[-1].block_hash, 20, 1)[0]
         liar = signed_block(SK_CAROL, block_number=30, previous_hash=parent.block_hash,
                             transactions=[], timestamp=BASE_TS + 30)
         self.ingest([liar], expect='orphan')
         self.ingest([parent])
-        with self.assertLogs('chain_state', level='WARNING') as logs:
-            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        with self.assertLogs('chain_state', level='WARNING') as logs, quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertIn(liar.block_hash[:16], logs.output[0])
         self.assertIn("corrupt", logs.output[0])
-        self.assertEqual(self.head(), self.main[-1].block_hash)
+        self.assertEqual(self.head(), parent.block_hash)
 
         with self.assertLogs('chain_state', level='ERROR') as logs:
             self.assertIsNone(chain_state.reorg_to(liar.block_hash))
         self.assertIn("REFUSED", logs.output[0])
+        self.assertIn("corrupt", logs.output[0])
+        self.assertEqual(self.head(), parent.block_hash)
 
     def test_a_rejected_child_does_not_send_the_head_back_to_an_old_fork(self):
-        # Once the head has a child it is no longer a childless "candidate".
-        # If everything above it is rejected, staying put must still beat the
-        # tip of an old fork further down.
+        # The rejected #30 does not hide its valid parent #21, so #21 must beat
+        # the tip of an old fork further down, also when it is the head.
         stale = self.extend(self.main[4].block_hash, 5, 2, proposer=SK_BOB)
         self.ingest(stale)
         parent = self.extend(self.main[-1].block_hash, 20, 1)[0]
@@ -360,6 +357,34 @@ class TestUnresolvableAncestry(DeepChainTestCase):
                             transactions=[], timestamp=BASE_TS + 30)
         self.ingest([liar], expect='orphan')
         self.ingest([parent])
+        with self.assertLogs('chain_state', level='WARNING'), quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), parent.block_hash)
+        with self.assertLogs('chain_state', level='WARNING'), quiet():
+            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), parent.block_hash)
+
+    def test_a_head_with_only_refused_blocks_above_it_beats_an_old_fork(self):
+        # A child with the next number takes the head out of the "candidates".
+        # If everything above it is refused, staying put must still beat the
+        # tip of an old fork further down.
+        self.enterContext(patch.object(chain_state, '_refused_blocks', {}))
+        stale = self.extend(self.main[4].block_hash, 5, 2, proposer=SK_BOB)
+        self.ingest(stale)
+        refused = signed_block(SK_ALICE, block_number=21, previous_hash=self.main[-1].block_hash,
+                               transactions=[], timestamp=BASE_TS + 21, state_hash="ab" * 32)
+        liar = signed_block(SK_CAROL, block_number=30, previous_hash=refused.block_hash,
+                            transactions=[], timestamp=BASE_TS + 30)
+        self.ingest([liar], expect='orphan')
+        self.ingest([refused])
+        self.assertNotIn(self.main[-1].block_hash, {h for h, _ in db.get_candidate_heads()})
+        with self.assertLogs('chain_state', level='ERROR') as logs, quiet():
+            self.assertIs(chain_state.maybe_update_canonical_head(), False)
+        self.assertIn("state_hash invariant mismatch", logs.output[0])
+        self.assertEqual(self.head(), self.main[-1].block_hash)
+        # Only a replay with a ready Tau records its refusal. Here it is not.
+        self.assertEqual(chain_state._refused_blocks, {})
+        chain_state._record_refused_block(refused.block_hash)
         with self.assertLogs('chain_state', level='WARNING'), quiet():
             self.assertIsNone(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), self.main[-1].block_hash)
@@ -384,6 +409,26 @@ class TestUnresolvableAncestry(DeepChainTestCase):
             self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertIn("broken ancestry", logs.output[0])
         self.assertEqual(self.head(), branch[-1].block_hash)
+
+    def test_numbering_break_under_a_broken_head_is_never_adopted(self):
+        # The head's own chain is damaged above the number break of the branch,
+        # so the walk of the head fails first and the branch is walked from
+        # genesis. That walk checks the block numbers too.
+        parent = self.extend(self.main[9].block_hash, 10, 1, proposer=SK_BOB)[0]
+        liar = signed_block(SK_CAROL, block_number=13, previous_hash=parent.block_hash,
+                            transactions=[], timestamp=BASE_TS + 13)
+        above = self.extend(liar.block_hash, 13, 9, proposer=SK_CAROL)
+        for blk in [parent, liar, *above]:
+            db.add_block(blk)
+        self.drop_block(self.main[14])
+        tip = above[-1].block_hash
+        with self.assertRaises(db.ChainAncestryError) as ctx:
+            chain_state._resolve_fork(self.main[-1].block_hash, tip, self.genesis_hash)
+        self.assertEqual((ctx.exception.kind, ctx.exception.side), ("corrupt", "b"))
+        with self.assertLogs('chain_state', level='WARNING') as logs, quiet():
+            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        self.assertTrue(any(tip[:16] in line and "corrupt" in line for line in logs.output))
+        self.assertEqual(self.head(), self.main[-1].block_hash)
 
     def test_stale_fork_tips_below_the_head_are_not_walked(self):
         stale = self.extend(self.main[2].block_hash, 3, 2, proposer=SK_BOB)

@@ -8,7 +8,7 @@ tau-testnet rule active [<address>] [--key NAME] [--block <hash|height>] [--full
 Answers what the engine runs after a canonical block and what became of every
 rule. Defaults: every rule, the canonical tip, the rules-only replay. With an
 address, the per-rule list is narrowed to the rules that account sent, and its
-own rules outside the shared spec (policy parts, authority chain) are added.
+own rules outside the shared spec (policy parts, authority chains, escape delays) are added.
 
 The command is read-only and is listed in `_EXPENSIVE_COMMANDS`. Any node gives
 the same text and statuses for the same block; a verdict is the engine's, so
@@ -21,7 +21,8 @@ wallet's own account (button "My account") or any other, and shows:
 
 - what a transfer from the account must pass: the shared rules (collapsed, with
   their revision) and each policy part, and that every part must allow it;
-- who can change the policy: the authority rules, and what judges each one;
+- who can change the policy: for each part, each authority rule and the empty
+  parts, who must approve a change and after how many blocks it runs without them;
 - each rule the account sent, with the node's verdict as one word (Enforced,
   Partly enforced, Not enforced, Unknown), what became of it, and the
   transactions that replaced it;
@@ -103,13 +104,25 @@ it ran to. One replay runs at a time.
   and every RESET with `reinitialized_from`.
 - `not_taken`: rule transactions in canonical blocks with no journal entry
   (apply rejected them), with hash, sender, `implied` and `enforced`.
-- `registry` (with an address): `chain` lists R0 (the o5 policy) to R(top), each
-  with body, sha256 and `judged_by` (`R(min(level + 1, top))`, or nothing when
-  the account has no authority rule); `policy_parts` lists parts 1 to 4 with
-  stream, body, sha256, `judged_by` and `judge_reads_part_on`;
-  `transfer_passes_when`; `root` (at the tip, the registry root recorded when
-  the head was committed); the account's rule-change requests (tip only). At
-  the tip the account's rows are read by key.
+- `registry` (with an address), the account's own rules:
+  - `policy_parts`: each registered part (1 to 8) with stream, body, sha256 and
+    `change`;
+  - `authority_chains`: the account-wide chain (`chain` 0) and one per part that
+    has one, each rule with level, name, body, sha256 and `change`;
+  - `change`: what a change to that rule needs. `needs` is `approval` (every
+    rule in `judged_by` must allow it), `wait` (nothing judges it; it runs after
+    the delay and can be cancelled) or `immediate` (the account has no authority
+    rule); `releases_after_blocks` is when it runs without approvals, `"never"`,
+    or null when it runs at once. Both come from main's own
+    `sender_policy.rule_change_judges` and `escape_delay`, given the registry at
+    the block asked for;
+  - `empty_parts`: the parts with neither a rule nor a chain, and what filling
+    one needs;
+  - `comparisons`: comparisons used by the parts, and the account's limit;
+  - `transfer_passes_when`; `root` (at the tip, the registry root recorded when
+    the head was committed); the account's rule-change requests, each with its
+    `part` or its `chain` (tip only). At the tip the account's rows are read by
+    key.
 - `limits`: what the answer does not establish.
 
 `status` is read from the spec the engine runs, not from the outcome:
@@ -151,7 +164,7 @@ engine keeps it.
 A transfer is checked against the shared spec and against the sender's policy
 parts: it passes only if every part allows it. Either side reads the same
 conditions from any node: `getrules <sender address>` gives the sender's policy
-parts and authority chain beside the shared spec, at the tip or at the block of
+parts and authority chains beside the shared spec, at the tip or at the block of
 the payment. The `sha256` of a part is the `clause_sha256` main reports for it
 in `getapprovalslots`, so a counterparty can compare it with the clause it
 expects. Within a block, `tx_index` orders a rule against a payment.
@@ -225,7 +238,7 @@ setting, as for main's own `TAU_*` values.
 ## Tests
 
 - `tests/test_rules_view.py` (no engine): conjuncts, status, canonical plan,
-  attribution, registry chain and policy parts, the storage read, the link
+  attribution, each part and chain with its judges and delay, the storage read, the link
   check as a stream, the replay kept by its rule entries, the bounds of the
   questions, the registry history, the command.
 - `tests/test_rules_view_native.py` (real engine): rules-only equals full
@@ -240,7 +253,8 @@ setting, as for main's own `TAU_*` values.
 - `tests/test_web_wallet_rules_view.py`: the wallet's panel, run in node on two
   answers the live nodes gave.
 - `scripts/e2e_rules_at_block.py` (two nodes, real engine): earlier blocks,
-  the registry at an earlier block, policy parts, the engine's verdict,
+  the registry at an earlier block, policy parts, authority chains per part
+  against main's own RPCs, the engine's verdict,
   sender and transaction, account view, restart, follower, reorganisation over
   p2p, a resend, a refused rule, a governance activation, a block of steps only.
 - `scripts/scale_rules_at_block.py`: cost as the journal grows, and after a

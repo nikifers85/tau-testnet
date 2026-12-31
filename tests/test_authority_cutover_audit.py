@@ -59,10 +59,7 @@ def node_db(tmp_path):
     head = Block.create(4, third, [_request(BOB, 9, 2)], "0" * 96,
                         timestamp=1_700_000_004)
     db.add_block(head)
-    db._db_conn.execute(
-        "INSERT OR REPLACE INTO chain_state VALUES ('canonical_head_hash', ?)",
-        (head.block_hash,))
-    db._db_conn.commit()
+    db.set_chain_state_value("canonical_head_hash", head.block_hash)
     db._db_conn.close()
     db._db_conn = None
     config.set_database_path(original)
@@ -133,7 +130,8 @@ def test_a_level_gap_ends_the_top():
 def test_the_judged_kinds_follow_the_top():
     assert audit.judged_kinds(1) == [1, 2, 3, 4, 5, 6]
     assert audit.judged_kinds(2) == [4, 6, 7, 8]
-    assert audit.judged_kinds(4) == [8, 10, 11]
+    assert audit.judged_kinds(4) == [8, 10, 11, 12]
+    assert audit.judged_kinds(8) == [16, 18, 19]
 
 
 def _report(replay_ok=True, historical=(), verdicts=()):

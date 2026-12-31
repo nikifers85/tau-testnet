@@ -7,6 +7,9 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 let socket = null;
 let currentKeyPair = null;
 let isConnected = false;
+// Requests sent and replies read on this connection. The node answers in order.
+let rpcRequestsSent = 0;
+let rpcRepliesSeen = 0;
 let savedWallets = {}; // name -> {priv: hex, pub: hex}
 let pendingSequence = null;
 // Last tip height the node reported, from getsequence. null until asked, and a
@@ -44,8 +47,9 @@ let governanceAdvisory = null;
 const GOV_DEBUG = false;
 let revisionEditors = [];
 
-// Balances/amounts/fees are bv[24] on-chain (commit 519fec0). Max value is
-// 2**24 - 1 = 16777215. Compute with exponentiation, NOT `1 << 24`: JS bitwise
+// A transfer amount, the rule input i2 and the custom fee o8 are bv[24]; an
+// account balance can be larger. Max value is 2**24 - 1 = 16777215.
+// Compute with exponentiation, NOT `1 << 24`: JS bitwise
 // shifts operate on 32-bit ints with a mod-32 shift count, so `1 << N` silently
 // wraps for N >= 32 (e.g. `1 << 64 === 1`).
 const TAU_BV_WIDTH = 24;
@@ -272,17 +276,21 @@ function init() {
     if (btnRefreshAccounts) btnRefreshAccounts.addEventListener('click', refreshKnownAccounts);
 
     if (txAmount) {
-        txAmount.min = "0";
+        txAmount.min = "1";
         txAmount.max = String(MAX_TAU_TRANSFER_AMOUNT);
         txAmount.step = "1";
     }
 
     // Rule Logic
-    ruleEditor.on('change', () => validateRuleSyntax(ruleEditor.getValue()));
+    ruleEditor.on('change', onRuleEdited);
+    [txRecipient, txAmount, txFeeLimit].forEach((field) => {
+        if (field) field.addEventListener('input', onDraftFieldEdited);
+    });
+    if (customEditor) customEditor.on('change', onDraftFieldEdited);
     btnRandomRule.addEventListener('click', () => {
         const rule = generateRandomTauRule();
         ruleEditor.setValue(rule);
-        validateRuleSyntax(rule);
+        onRuleEdited();
     });
 
     // Wallet and Address Book Management Listeners
@@ -356,6 +364,7 @@ function attemptConnection() {
             // Handle Handshake Response
             if (!isConnected && msg.startsWith("ok version=1")) {
                 isConnected = true;
+                onRpcConnectionOpened();
                 statusDiv.textContent = "Connected";
                 statusDiv.classList.replace("disconnected", "connected");
                 btnConnect.textContent = "Disconnect";
@@ -370,6 +379,7 @@ function attemptConnection() {
                 }
                 // Refresh accounts on connect
                 refreshKnownAccounts();
+                recheckRuleIfNotChecked();
             } else if (!isConnected && msg.startsWith("error")) {
                 log("Handshake Error. Closing.");
                 socket.close();
@@ -377,7 +387,7 @@ function attemptConnection() {
                 // Determine what command this might be for based on context?
                 // For simplified wallet, logs are enough for now.
                 // We could parse getbalance responses etc.
-                handleServerResponse(msg);
+                onRpcReply(msg);
             }
         };
 
@@ -396,6 +406,7 @@ function attemptConnection() {
                 enablePanels(false);
                 connectionInfo.textContent = "";
                 socket = null;
+                onRuleCheckConnectionClosed();
             }
         };
 
@@ -427,27 +438,39 @@ function enablePanels(enabled) {
     checkGovPanelState();
 }
 
+// The handshake reply is not counted, so the first request has index 0.
+function onRpcConnectionOpened() {
+    rpcRequestsSent = 0;
+    rpcRepliesSeen = 0;
+}
+
+function onRpcReply(msg) {
+    handleServerResponse(msg, rpcRepliesSeen++);
+}
+
+// The index of the request on this connection, or null when no request went.
 async function sendRpc(command) {
     if (!socket || !isConnected) {
         log("Not connected.", "error");
-        return;
+        return null;
     }
     log(`SEND: ${command}`, 'sent');
     socket.send(command);
-    // Simple wait/lock mechanism could be added here if we wanted request/response matching
+    return rpcRequestsSent++;
 }
 
-function handleServerResponse(msg) {
+function handleServerResponse(msg, replyIndex) {
     // All blockchain command responses use the standard JSON envelope:
     //   {"status":"ok","command":"<name>","data":{...}}
     //   {"status":"error","command":"<name>","error":{"code","message","details"?}}
-    let env;
+    let env = null;
     try {
         env = JSON.parse(msg);
     } catch (e) {
         // Non-envelope line (e.g. a plain log echo). Nothing to route.
-        return;
+        env = null;
     }
+    if (replyIndex !== undefined) onRuleCheckReply(replyIndex, env);
     if (!env || typeof env !== 'object' || typeof env.command !== 'string') {
         return;
     }
@@ -476,6 +499,8 @@ function handleServerResponse(msg) {
                     pendingSequence = seq;
                 }
                 checkGovPanelState();
+                recheckRuleIfNotChecked();
+                onDraftFieldEdited();
             } else {
                 log(`getsequence: ${errMsg}`, 'error');
             }
@@ -521,9 +546,20 @@ function handleServerResponse(msg) {
             else renderRulesViewError((env.error && env.error.code) || '', errMsg);
             break;
 
+        case 'getapprovalpreview':
+            window.dispatchEvent(new CustomEvent('approvalPreviewResponse', {
+                detail: ok ? { status: 'ok', data: data } : { status: 'error', error: errMsg }
+            }));
+            break;
+
         case 'getapprovalrequests':
             if (ok) renderPolicyRequests(data);
             else log(`getapprovalrequests: ${errMsg}`, 'error');
+            break;
+
+        case 'checktx':
+            // The label of the rule shows the answer (onRuleCheckReply).
+            if (!ok) log(`checktx: ${errMsg}`, 'warn');
             break;
 
         case 'sendtx':
@@ -535,6 +571,7 @@ function handleServerResponse(msg) {
                     if (pendingSequence === null || policySeq >= pendingSequence) {
                         pendingSequence = policySeq + 1;
                         statSequence.textContent = `(Pending) ${policySeq + 1}`;
+                        onDraftFieldEdited();
                     }
                     log("Policy transaction accepted by node.", "success");
                 }
@@ -545,6 +582,7 @@ function handleServerResponse(msg) {
                     if (pendingSequence === null || govSeq >= pendingSequence) {
                         pendingSequence = govSeq + 1;
                         statSequence.textContent = `(Pending) ${govSeq + 1}`;
+                        onDraftFieldEdited();
                     }
                     log("Governance transaction accepted by node.", "success");
                     clearGovInputs(govTab);
@@ -559,6 +597,7 @@ function handleServerResponse(msg) {
                 if (errCode === 'FEE_LIMIT_TOO_LOW' && txFeeLimit &&
                         Number.isFinite(Number(errDetails.required_fee))) {
                     txFeeLimit.value = String(errDetails.required_fee);
+                    onDraftFieldEdited();
                     log(`Fee limit too low. Updated fee limit to required ${errDetails.required_fee}. Review and resend.`, 'warn');
                 } else if (errCode === 'INSUFFICIENT_FUNDS' &&
                         errDetails.required !== undefined) {
@@ -576,6 +615,7 @@ function handleServerResponse(msg) {
                 } else {
                     // user_tx failed — reset optimistic sequence
                     pendingSequence = null;
+                    onDraftFieldEdited();
                 }
             }
             break;
@@ -618,6 +658,7 @@ function updateKnownAccounts(accounts = null) {
             a.addEventListener('click', (e) => {
                 e.preventDefault();
                 txRecipient.value = pubkey;
+                onDraftFieldEdited();
             });
             li.appendChild(a);
             listEl.appendChild(li);
@@ -641,6 +682,7 @@ function updateKnownAccounts(accounts = null) {
         a.addEventListener('click', (e) => {
             e.preventDefault();
             txRecipient.value = acc;
+            onDraftFieldEdited();
         });
         li.appendChild(a);
         listEl.appendChild(a);
@@ -706,6 +748,8 @@ function setWallet(privKey, pubKey) {
 
     checkGovPanelState();
     if (isConnected) refreshInfo();
+    recheckRuleIfNotChecked();
+    onDraftFieldEdited();
 }
 
 function refreshInfo() {
@@ -722,6 +766,24 @@ function refreshInfo() {
 
 
 
+// The amount text of the transfer to send, or null for no transfer. Amount 0
+// with a rule input sends the rule only. Throws for an amount the node refuses.
+function transferAmountToSend(recipient, amountVal, hasRule) {
+    const amountNum = amountVal === "" ? NaN : Number(amountVal);
+    if (!recipient || !amountVal || (amountNum === 0 && hasRule)) {
+        return null;
+    }
+    // The node parses the text with Python int(): it refuses "1e3" and "1.0".
+    if (!/^-?[0-9]+$/.test(amountVal)) {
+        throw new Error("Amount must be a whole number in decimal digits.");
+    }
+    // The range of check_transfer in consensus/tx_checks.py.
+    if (amountNum < 1 || amountNum > MAX_TAU_TRANSFER_AMOUNT) {
+        throw new Error(`Amount must be between 1 and ${MAX_TAU_TRANSFER_AMOUNT}.`);
+    }
+    return amountVal.toString();
+}
+
 async function onSendTransaction() {
     if (!currentKeyPair) {
         log("No wallet loaded.", "error");
@@ -732,6 +794,107 @@ async function onSendTransaction() {
         return;
     }
 
+    // The draft names this key and its sequence number. A key change resets
+    // `pendingSequence` for the new account, so the send must not go on.
+    const keyPair = currentKeyPair;
+    const keyChanged = () => {
+        if (currentKeyPair === keyPair) return false;
+        log("The wallet key changed during the send. Nothing was signed. Send again.", "error");
+        return true;
+    };
+
+    let draft;
+    try {
+        draft = buildUserTxDraft();
+    } catch (e) {
+        log(e.message, "error");
+        return;
+    }
+    if (draft.sequenceUnknown) {
+        log("Warning: Using sequence 0 (balance info might be stale)", "warn");
+    }
+    const { payload, ruleText, shouldSendTransfer, recipient, amountVal, customInput } = draft;
+    const ops = payload.operations;
+
+    // --- Build Confirmation Summary ---
+    let summaryText = `Please confirm your transaction:\n\n`;
+
+    if (shouldSendTransfer) {
+        // Try to find recipient name from address book if saved
+        const recName = Object.keys(addressBook).find(name => addressBook[name] === recipient);
+        summaryText += `🔹 Transfer:\n  Amount: ${amountVal}\n  To: ${recName ? `${recName} (${recipient.substring(0, 16)}...)` : recipient.substring(0, 24) + '...'}\n\n`;
+    }
+
+    if (ruleText) {
+        summaryText += `📜 Rule attached:\n  ${ops["0"]}\n\n`;
+    }
+
+    if (customInput) {
+        let count = 0;
+        let customOpsText = '';
+        for (const [k, v] of Object.entries(ops)) {
+            // Skip rule (op 0) and the transfer list (op 1). Custom inputs are >= 13.
+            if (k === "0" || k === "1") continue;
+            count++;
+            customOpsText += `  ${k}: ${v}\n`;
+        }
+        summaryText += `⚙️ Custom Operations: ${count} defined.\n${customOpsText}\n`;
+    }
+
+    try {
+        if (ruleText) {
+            const verdict = await checkRuleBeforeSend(payload);
+            if (keyChanged()) return;
+            if (verdict.state === "refused") {
+                log(`The node refused the rule: ${verdict.text}`, "error");
+                return;
+            }
+            summaryText += `🔎 Node check of the rule: ${verdict.text}\n\n`;
+        }
+    } catch (e) {
+        log("Error checking the draft with the node: " + e.message, "error");
+        console.error(e);
+        return;
+    }
+
+    summaryText += `Sign and send this to the network?`;
+
+    if (!await customConfirm(summaryText)) {
+        log("Transaction cancelled by user.", "warn");
+        return;
+    }
+    if (keyChanged()) return;
+
+    try {
+        // Anybody who holds a signed transaction can send it, so the wallet
+        // signs only here, after the yes of the user. The dialog can stay
+        // open for a long time, so the expiry time starts now.
+        payload.expiration_time = Math.floor(Date.now() / 1000) + 300;
+        const fullTx = signUserTx(payload, keyPair.priv);
+
+        const cmd = "sendtx " + JSON.stringify(fullTx);
+        sendRpc(cmd);
+        log("Transaction sent.", "sent");
+
+        // Optimistically increment sequence for subsequent rapid sends
+        pendingSequence = payload.sequence_number + 1;
+
+        // Auto-clear inputs
+        txRecipient.value = '';
+        txAmount.value = '';
+        if (ruleEditor) ruleEditor.setValue('');
+        if (customEditor) customEditor.setValue('');
+        onDraftFieldEdited();
+
+    } catch (e) {
+        log("Error signing/sending tx: " + e.message, "error");
+        console.error(e);
+    }
+}
+
+// The unsigned user_tx of the send, built from the form. The rule check sends
+// the same draft. Throws an Error that names the first problem.
+function buildUserTxDraft() {
     const recipient = txRecipient.value.trim();
     // Strict recipient check moved below to allow rule-only txs without recipient if needed (or just rule + empty amount)
     // Amount should be string to handle large ints if needed, but for now value is fine
@@ -747,12 +910,10 @@ async function onSendTransaction() {
 
     if (!ruleInputPreCheck) {
         if (!recipient) {
-            log("Recipient required for transfer.", "error");
-            return;
+            throw new Error("Recipient required for transfer.");
         }
         if (!amountVal) {
-            log("Amount required for transfer.", "error");
-            return;
+            throw new Error("Amount required for transfer.");
         }
     } else {
         // Rule is present. 
@@ -762,11 +923,11 @@ async function onSendTransaction() {
     }
     // Get sequence: Use pendingSequence if available, otherwise fallback to UI stat.
     let seq = pendingSequence !== null ? pendingSequence : parseInt(statSequence.textContent);
+    const sequenceUnknown = isNaN(seq);
 
-    if (isNaN(seq)) {
+    if (sequenceUnknown) {
         seq = 0; // Default or maybe we should fail?
         // Ideally we should have fetched it.
-        log("Warning: Using sequence 0 (balance info might be stale)", "warn");
     }
 
     const senderPub = bytesToHex(currentKeyPair.pub);
@@ -778,28 +939,20 @@ async function onSendTransaction() {
     // const ruleInput = txRule.value.trim(); // Removed, using pre-check
 
     // 1. Transfer Logic
-    // User Requirement: If amount is 0 and rule is present, don't send the amount (transfer op).
-    const amountNum = amountVal === "" ? NaN : Number(amountVal);
-    const shouldSendTransfer = recipient && amountVal && (amountNum !== 0 || !ruleInputPreCheck);
-
+    const transferAmount = transferAmountToSend(
+        recipient, amountVal, Boolean(ruleInputPreCheck)
+    );
+    const shouldSendTransfer = transferAmount !== null;
     if (shouldSendTransfer) {
-        if (!Number.isFinite(amountNum) || !Number.isInteger(amountNum)) {
-            log("Amount must be an integer.", "error");
-            return;
-        }
-        if (amountNum < 0 || amountNum > MAX_TAU_TRANSFER_AMOUNT) {
-            log(`Amount must be between 0 and ${MAX_TAU_TRANSFER_AMOUNT}.`, "error");
-            return;
-        }
         // "1" is transfer: [[from, to, amount]]
-        ops["1"] = [[senderPub, recipient, amountVal.toString()]];
+        ops["1"] = [[senderPub, recipient, transferAmount]];
     }
 
     // 2. Rule Logic
     if (ruleInputPreCheck) {
-        if (!validateRuleSyntax(ruleInputPreCheck)) {
-            log("Invalid Rule Syntax. Correct it before sending.", "error");
-            return;
+        const syntax = ruleSyntaxHints(ruleInputPreCheck);
+        if (syntax.blocking.length) {
+            throw new Error(`Invalid Rule Syntax: ${syntax.blocking.join(" ")} Correct it before sending.`);
         }
         // Allow comments in the UI, but strip them before sending to the node.
         // This is IMPORTANT because the current code joins lines with spaces,
@@ -818,8 +971,7 @@ async function onSendTransaction() {
 
             const parts = line.split(':');
             if (parts.length < 2) {
-                log(`Invalid custom op format: "${line}". Use Key:Value`, "error");
-                return;
+                throw new Error(`Invalid custom op format: "${line}". Use Key:Value`);
             }
             const keyStr = parts[0].trim();
             // Re-join the rest in case value contained colons
@@ -827,52 +979,17 @@ async function onSendTransaction() {
 
             const kInt = parseInt(keyStr);
             if (isNaN(kInt)) {
-                log(`Custom key must be an integer: "${keyStr}"`, "error");
-                return;
+                throw new Error(`Custom key must be an integer: "${keyStr}"`);
             }
             if (kInt < 13) {
-                log(`Custom key must be >= 13 (streams 0-12 are reserved: i1 amount, i2 balance, i3/i4 from/to pubkeys, i5 timestamp, i6-i11 consensus, i12 sender pubkey): "${keyStr}"`, "error");
-                return;
+                throw new Error(`Custom key must be >= 13 (streams 0-12 are reserved: i1 amount, i2 balance, i3/i4 from/to pubkeys, i5 timestamp, i6-i11 consensus, i12 sender pubkey): "${keyStr}"`);
             }
             ops[keyStr] = valStr;
         }
     }
 
     if (Object.keys(ops).length === 0) {
-        log("Nothing to send. Specify recipient+amount OR a rule.", "error");
-        return;
-    }
-
-    // --- Build Confirmation Summary ---
-    let summaryText = `Please confirm your transaction:\n\n`;
-
-    if (shouldSendTransfer) {
-        // Try to find recipient name from address book if saved
-        const recName = Object.keys(addressBook).find(name => addressBook[name] === recipient);
-        summaryText += `🔹 Transfer:\n  Amount: ${amountVal}\n  To: ${recName ? `${recName} (${recipient.substring(0, 16)}...)` : recipient.substring(0, 24) + '...'}\n\n`;
-    }
-
-    if (ruleInputPreCheck) {
-        summaryText += `📜 Rule attached:\n  ${ops["0"]}\n\n`;
-    }
-
-    if (customInput) {
-        let count = 0;
-        let customOpsText = '';
-        for (const [k, v] of Object.entries(ops)) {
-            // Skip rule (op 0) and the transfer list (op 1). Custom inputs are >= 13.
-            if (k === "0" || k === "1") continue;
-            count++;
-            customOpsText += `  ${k}: ${v}\n`;
-        }
-        summaryText += `⚙️ Custom Operations: ${count} defined.\n${customOpsText}\n`;
-    }
-
-    summaryText += `Sign and send this to the network?`;
-
-    if (!await customConfirm(summaryText)) {
-        log("Transaction cancelled by user.", "warn");
-        return;
+        throw new Error("Nothing to send. Specify recipient+amount OR a rule.");
     }
 
     // Fee limit: the max fee the sender will pay. The chain charges the actual
@@ -881,14 +998,12 @@ async function onSendTransaction() {
     const feeLimitVal = txFeeLimit && txFeeLimit.value !== "" ? txFeeLimit.value : "10";
     const feeLimitNum = Number(feeLimitVal);
     if (!Number.isFinite(feeLimitNum) || !Number.isInteger(feeLimitNum) || feeLimitNum < 0) {
-        log("Fee limit must be a non-negative integer.", "error");
-        return;
+        throw new Error("Fee limit must be a non-negative integer.");
     }
 
     // Payload for the wire (what gets sent to the server)
     if (!Number.isInteger(tipHeight)) {
-        log("Chain height unknown -- refresh the account before sending.", "error");
-        return;
+        throw new Error("Chain height unknown -- refresh the account before sending.");
     }
     const payload = {
         "tx_type": "user_tx",
@@ -899,49 +1014,41 @@ async function onSendTransaction() {
         "operations": ops,
         "fee_limit": String(feeLimitNum)
     };
+    return {
+        payload,
+        ruleText: ruleInputPreCheck,
+        shouldSendTransfer,
+        recipient,
+        amountVal,
+        customInput,
+        sequenceUnknown,
+    };
+}
 
-    try {
-        // Build signing dict that mirrors server-side _get_signing_message_bytes exactly.
-        // For user_tx the server constructs:
-        //   {sender_pubkey, sequence_number, expiration_time, fee_limit, tx_type, operations}
-        // Canonicalized with sorted keys, no whitespace separators.
-        const signingDict = {
-            "sender_pubkey": payload.sender_pubkey,
-            "sequence_number": payload.sequence_number,
-            "expiration_time": payload.expiration_time,
-            "expire_at_height": payload.expire_at_height,
-            "fee_limit": payload.fee_limit,
-            "tx_type": "user_tx",
-            "operations": payload.operations
-        };
+function signUserTx(payload, privKey) {
+    // Build signing dict that mirrors server-side _get_signing_message_bytes exactly.
+    // For user_tx the server constructs:
+    //   {sender_pubkey, sequence_number, expiration_time, fee_limit, tx_type, operations}
+    // Canonicalized with sorted keys, no whitespace separators.
+    const signingDict = {
+        "sender_pubkey": payload.sender_pubkey,
+        "sequence_number": payload.sequence_number,
+        "expiration_time": payload.expiration_time,
+        "expire_at_height": payload.expire_at_height,
+        "fee_limit": payload.fee_limit,
+        "tx_type": "user_tx",
+        "operations": payload.operations
+    };
 
-        const canonicalJson = canonicalize(signingDict);
-        const msgBytes = new TextEncoder().encode(canonicalJson);
-        const msgHash = sha256(msgBytes);
-        const sig = bls.sign(msgHash, currentKeyPair.priv);
+    const canonicalJson = canonicalize(signingDict);
+    const msgBytes = new TextEncoder().encode(canonicalJson);
+    const msgHash = sha256(msgBytes);
+    const sig = bls.sign(msgHash, privKey);
 
-        const fullTx = {
-            ...payload,
-            "signature": bytesToHex(sig)
-        };
-
-        const cmd = "sendtx " + JSON.stringify(fullTx);
-        sendRpc(cmd);
-        log("Transaction sent.", "sent");
-
-        // Optimistically increment sequence for subsequent rapid sends
-        pendingSequence = seq + 1;
-
-        // Auto-clear inputs
-        txRecipient.value = '';
-        txAmount.value = '';
-        if (ruleEditor) ruleEditor.setValue('');
-        if (customEditor) customEditor.setValue('');
-
-    } catch (e) {
-        log("Error signing/sending tx: " + e.message, "error");
-        console.error(e);
-    }
+    return {
+        ...payload,
+        "signature": bytesToHex(sig)
+    };
 }
 
 // json.dumps escapes every UTF-16 unit outside 0x20..0x7E, and JSON.stringify does not.
@@ -990,19 +1097,23 @@ function stripTauComments(ruleText) {
     }).join('\n');
 }
 
-function validateRuleSyntax(rule) {
-    if (!rule || !rule.trim()) {
-        ruleValidationStatus.textContent = "";
-        return true;
-    }
+// --- Rule check ---
+// The JS checks below are instant hints only. Only the node gives a positive
+// label: it compiles the rule with the Tau engine (`checktx`).
+
+// The JS checks of the rule text. A `blocking` error is certain and stops the
+// send. A hint can be wrong, so only the node judges it.
+function ruleSyntaxHints(rule) {
+    const blocking = [];
     const errors = [];
+    if (!rule || !rule.trim()) return { blocking, hints: errors };
     // Validate the semantic rule text, not comments.
     const withoutComments = stripTauComments(rule);
     const trimmed = withoutComments.trim();
 
     // 1. Check: Must end with '.'
     if (!trimmed.endsWith('.')) {
-        errors.push("Rule must end with a period '.'.");
+        blocking.push("Rule must end with a period '.'.");
     }
 
     // 2. Check brackets
@@ -1013,11 +1124,11 @@ function validateRuleSyntax(rule) {
             stack.push(char);
         } else if ([')', ']', '}'].includes(char)) {
             if (stack.length === 0 || stack.pop() !== pairs[char]) {
-                errors.push(`Mismatched closing bracket '${char}'.`);
+                blocking.push(`Mismatched closing bracket '${char}'.`);
             }
         }
     }
-    if (stack.length > 0) errors.push(`Unclosed brackets: ${stack.join(', ')}.`);
+    if (stack.length > 0) blocking.push(`Unclosed brackets: ${stack.join(', ')}.`);
 
     // 3. Check invalid chars
     const allowedChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_[]()='&|!<>+-*/%^: \t\n\r{}#?,.";
@@ -1062,7 +1173,7 @@ function validateRuleSyntax(rule) {
     }
 
     // 6. Heuristic for meaningful content (Backup check)
-    if (errors.length === 0) {
+    if (blocking.length === 0 && errors.length === 0) {
         const hasOperator = ['=', ':=', '->', '<-', '<->'].some(op => withoutComments.includes(op));
         const firstWord = tokens[0] ? tokens[0].split(/[^\w]/)[0] : "";
         const startsWithKeyword = keywords.has(firstWord);
@@ -1071,16 +1182,254 @@ function validateRuleSyntax(rule) {
         }
     }
 
-    if (errors.length === 0) {
-        ruleValidationStatus.textContent = "Valid syntax";
-        ruleValidationStatus.style.color = "green";
-        return true;
+    return { blocking, hints: errors };
+}
+
+const RULE_CHECK_DELAY_MS = 800;
+// checktx is an expensive RPC: the node allows a burst of 2, then one each 2 s.
+const RULE_CHECK_MIN_GAP_MS = 2000;
+// Other expensive RPCs share that bucket. A retry waits for a full burst.
+const RULE_CHECK_RETRIES = 3;
+const RULE_CHECK_RETRY_CODES = new Set(["RATE_LIMITED", "BUSY"]);
+const RULE_CHECK_SEND_WAIT_MS = 30000;
+const RULE_CHECK_ACCEPTED_TITLE =
+    "The node compiled the rule. The node checks the rule again when you send it.";
+// Refusal codes about the rule text. Other refusals leave the rule not checked.
+const RULE_REFUSAL_CODES = new Set([
+    "CLAUSE_SHAPE", "RULE_FRAGMENT", "TEMPORAL_REFERENCE", "TEMPORAL_CONSENSUS_RULE",
+    "WIDTH_MISMATCH", "UNSCOPED_USER_RULE", "RULE_BUDGET", "MIXED_OUTPUT_RULE",
+    "RULE_WITH_TRANSFERS", "RULE_CHANGE_NEEDS_APPROVAL",
+]);
+// Rule refusal codes whose cause is also a draft value, the transfers or the
+// sender key. The label stays "refused", but an edit of the form checks again.
+const RULE_REFUSAL_FORM_CODES = new Set([
+    "RULE_WITH_TRANSFERS", "UNSCOPED_USER_RULE", "RULE_CHANGE_NEEDS_APPROVAL",
+]);
+// Refusal codes about a form field, so an edit of the form checks again.
+// TX_REJECTED and TX_INVALID count here only when the text names no rule.
+const RULE_CHECK_FORM_CODES = new Set([
+    "INSUFFICIENT_FUNDS", "INVALID_SEQUENCE", "FEE_LIMIT_TOO_LOW", "TX_EXPIRED",
+    "INVALID_PARAMS", "TX_TOO_LARGE", "TX_REJECTED", "TX_INVALID",
+]);
+// The answer of a node whose checktx takes no draft.
+const OLDER_NODE_MESSAGE = "Missing 'signature' in transaction.";
+const RULE_STATUS_COLORS = {
+    "accepted": "green",
+    "refused": "red",
+    "syntax": "red",
+    "not-checked": "#b45309",
+    "pending": "gray",
+};
+
+// Each edit and send check makes a new `nonce`, so an older answer is dropped.
+let ruleCheck = {
+    nonce: 0,
+    timer: null,
+    lastSentAt: -Infinity,
+    retries: 0, // of the current nonce, after RATE_LIMITED or BUSY
+    inFlight: [], // { index, nonce, resolve }: one per checktx request without a reply
+    hints: null,
+    result: null, // { state, text, title?, local?, retry?, draft?, olderNode? }
+};
+
+function currentRuleText() {
+    return ruleEditor ? ruleEditor.getValue() : txRule.value;
+}
+
+// `local`: a reason of the wallet. A connection or a key change can remove it.
+function ruleNotChecked(reason, local = false) {
+    return { state: "not-checked", text: `Not checked: ${reason}`, local };
+}
+
+// The label of the reply to a checktx request. A refusal text stays plain text.
+function ruleCheckVerdict(env) {
+    if (!env || typeof env !== "object") {
+        return ruleNotChecked("the node gave no answer that the wallet can read.");
+    }
+    if (env.status === "ok") {
+        if (env.command === "checktx") {
+            return { state: "accepted", text: "Checked by the node", title: RULE_CHECK_ACCEPTED_TITLE };
+        }
+        return ruleNotChecked(`the node answered '${env.command}'.`);
+    }
+    const error = (env.error && typeof env.error === "object") ? env.error : {};
+    const code = typeof error.code === "string" ? error.code : "";
+    const message = typeof error.message === "string" && error.message
+        ? error.message : "The node gave no reason.";
+    if (code === "INVALID_PARAMS" && message === OLDER_NODE_MESSAGE) {
+        return {
+            ...ruleNotChecked("this node is too old to check a rule before you sign the transaction."),
+            olderNode: true,
+        };
+    }
+    const aboutRule = RULE_REFUSAL_CODES.has(code)
+        || ((code === "TX_REJECTED" || code === "TX_INVALID") && /\brule\b/i.test(message));
+    if (aboutRule) {
+        const refused = { state: "refused", text: message, title: code };
+        if (RULE_REFUSAL_FORM_CODES.has(code)) refused.draft = true;
+        return refused;
+    }
+    const verdict = ruleNotChecked(code ? `${message} (${code})` : message);
+    if (RULE_CHECK_RETRY_CODES.has(code)) verdict.retry = true;
+    if (RULE_CHECK_FORM_CODES.has(code)) verdict.draft = true;
+    return verdict;
+}
+
+function renderRuleStatus() {
+    const result = ruleCheck.result;
+    if (!result) {
+        ruleValidationStatus.textContent = "";
+        ruleValidationStatus.title = "";
+        ruleValidationStatus.style.color = "";
+        return;
+    }
+    const hints = ruleCheck.hints ? ruleCheck.hints.hints : [];
+    const end = /[.!?]$/.test(result.text) ? "" : ".";
+    ruleValidationStatus.textContent = result.text + (hints.length ? `${end} Hint: ${hints.join(" ")}` : "");
+    ruleValidationStatus.title = result.title || "";
+    ruleValidationStatus.style.color = RULE_STATUS_COLORS[result.state];
+}
+
+function onRuleEdited() {
+    ruleCheck.nonce++;
+    ruleCheck.retries = 0;
+    clearTimeout(ruleCheck.timer);
+    ruleCheck.timer = null;
+    const rule = currentRuleText();
+    ruleCheck.hints = ruleSyntaxHints(rule);
+    if (!rule.trim()) {
+        ruleCheck.result = null;
+    } else if (ruleCheck.hints.blocking.length) {
+        ruleCheck.result = {
+            state: "syntax",
+            text: `Syntax error: ${ruleCheck.hints.blocking.join(" ")} Not checked by the node.`,
+        };
     } else {
-        ruleValidationStatus.textContent = "Invalid Syntax: " + errors.join("; ");
-        ruleValidationStatus.style.color = "red";
-        return false;
+        ruleCheck.result = { state: "pending", text: "Waiting to check the rule with the node." };
+        scheduleRuleCheck(RULE_CHECK_DELAY_MS);
+    }
+    renderRuleStatus();
+}
+
+function recheckRuleIfNotChecked() {
+    if (ruleCheck.result && ruleCheck.result.local) onRuleEdited();
+}
+
+// `draft`: the form gave the reason, so an edit of the form checks again.
+// The mark stays on the wait, so each edit restarts the pause.
+function onDraftFieldEdited() {
+    if (!ruleCheck.result || !ruleCheck.result.draft) return;
+    onRuleEdited();
+    if (ruleCheck.result && ruleCheck.result.state === "pending") ruleCheck.result.draft = true;
+}
+
+function scheduleRuleCheck(delay) {
+    const nonce = ruleCheck.nonce;
+    clearTimeout(ruleCheck.timer);
+    ruleCheck.timer = setTimeout(() => runRuleCheck(nonce), delay);
+}
+
+// The unsigned draft of the send, or the reason why there is none.
+function ruleCheckDraft() {
+    if (!socket || !isConnected) return { reason: ruleNotChecked("no connection to a node.", true) };
+    if (!currentKeyPair) return { reason: ruleNotChecked("no wallet key.", true) };
+    try {
+        return { draft: buildUserTxDraft().payload };
+    } catch (e) {
+        return { reason: { ...ruleNotChecked(e.message, true), draft: true } };
     }
 }
+
+async function runRuleCheck(nonce) {
+    if (nonce !== ruleCheck.nonce) return;
+    ruleCheck.timer = null;
+    const gap = ruleCheck.lastSentAt + RULE_CHECK_MIN_GAP_MS - Date.now();
+    if (gap > 0) {
+        scheduleRuleCheck(gap);
+        return;
+    }
+    const { draft, reason } = ruleCheckDraft();
+    if (reason) {
+        ruleCheck.result = reason;
+        renderRuleStatus();
+        return;
+    }
+    ruleCheck.result = { state: "pending", text: "Checking the rule with the node." };
+    renderRuleStatus();
+    const verdict = await sendRuleCheck(draft, nonce);
+    if (verdict.retry && nonce === ruleCheck.nonce && ruleCheck.retries < RULE_CHECK_RETRIES) {
+        ruleCheck.retries++;
+        const delay = RULE_CHECK_MIN_GAP_MS * 2 ** ruleCheck.retries;
+        const end = /[.!?]$/.test(verdict.text) ? "" : ".";
+        ruleCheck.result = { ...verdict, text: `${verdict.text}${end} Asking again in ${delay / 1000} s.` };
+        renderRuleStatus();
+        scheduleRuleCheck(delay);
+    }
+}
+
+function settleRuleCheck(entry, verdict) {
+    if (entry.nonce === ruleCheck.nonce) {
+        ruleCheck.result = verdict;
+        renderRuleStatus();
+    }
+    entry.resolve(verdict);
+}
+
+// The verdict of the node, or "not checked" when the connection closes.
+function sendRuleCheck(draft, nonce) {
+    return new Promise((resolve) => {
+        ruleCheck.lastSentAt = Date.now();
+        Promise.resolve(sendRpc("checktx " + JSON.stringify(draft))).then((index) => {
+            const entry = { index, nonce, resolve };
+            if (Number.isInteger(index)) ruleCheck.inFlight.push(entry);
+            else settleRuleCheck(entry, ruleNotChecked("no connection to a node.", true));
+        });
+    });
+}
+
+// The node answers the requests of one connection in order, each one time.
+// So the reply with the index of a checktx request is its answer.
+function onRuleCheckReply(index, env) {
+    const at = ruleCheck.inFlight.findIndex((entry) => entry.index === index);
+    if (at < 0) return;
+    const [entry] = ruleCheck.inFlight.splice(at, 1);
+    settleRuleCheck(entry, ruleCheckVerdict(env));
+}
+
+function onRuleCheckConnectionClosed() {
+    for (const entry of ruleCheck.inFlight.splice(0)) {
+        settleRuleCheck(entry, ruleNotChecked("no connection to a node.", true));
+    }
+    // The next connection can go to a node that takes a draft.
+    if (ruleCheck.result && ruleCheck.result.olderNode) {
+        ruleCheck.result = ruleNotChecked("no connection to a node.", true);
+        renderRuleStatus();
+    }
+}
+
+// The send checks its own draft. A late answer updates the label.
+async function checkRuleBeforeSend(draft) {
+    ruleCheck.nonce++;
+    clearTimeout(ruleCheck.timer);
+    ruleCheck.timer = null;
+    const nonce = ruleCheck.nonce;
+    ruleCheck.result = { state: "pending", text: "Checking the rule with the node." };
+    renderRuleStatus();
+    let timer = null;
+    const late = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), RULE_CHECK_SEND_WAIT_MS);
+    });
+    const verdict = await Promise.race([sendRuleCheck(draft, nonce), late]);
+    clearTimeout(timer);
+    if (verdict) return verdict;
+    const noAnswer = ruleNotChecked(`the node gave no answer in ${RULE_CHECK_SEND_WAIT_MS / 1000} s.`);
+    if (nonce === ruleCheck.nonce) {
+        ruleCheck.result = noAnswer;
+        renderRuleStatus();
+    }
+    return noAnswer;
+}
+// --- End of the rule check ---
 
 function generateRandomTauRule() {
     // Streams 0..11 are protocol-reserved (see tau_defs.RESERVED_STREAMS):
@@ -1346,6 +1695,7 @@ function renderAddressBook() {
         btnFill.title = 'Fill in Recipient field';
         btnFill.onclick = () => {
             txRecipient.value = pubkey;
+            onDraftFieldEdited();
             // Scroll to TX panel assuming they want to send now
             document.getElementById('tx-panel').scrollIntoView({ behavior: 'smooth' });
             log(`Recipient set to ${name}.`);
@@ -2051,7 +2401,7 @@ always (( ((i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # the next level.
 #
 # i1[t]  : kind of change: 1 set o5, 2 revoke o5, 3 accept, 4/5 set/
-#          revoke R1, 6/7 R2, 8/9 R3, 10/11 R4 (bv[24])
+#          revoke R1, 6/7 R2, and so on up to 18/19 R8 (bv[24])
 # i18[t] : approval slot, bv[384]; holds X's public key once X's
 #          signed approval vote is verified, otherwise 0
 # o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
@@ -2065,11 +2415,11 @@ always (((!(i1[t]:bv[24] = { #x000001 }:bv[24]) && !(i1[t]:bv[24] = { #x000003 }
 # ---------------------------------------------------------
 # Every change needs co-signer Z. A change of policy part 1 also needs
 # co-signer X, and a change of part 2 also needs co-signer Y. Parts 3
-# and 4, and every change of this guard itself, need Z alone.
+# to 8, and every change of this guard itself, need Z alone.
 #
-# In a guard, i2 is the policy part a change targets (0 for a change of
-# the guard itself). In a policy, i2 is the balance: never copy a body
-# between a guard and a policy.
+# In a guard, i2 is the policy part a change targets, or whose chain it
+# changes (0 for this guard itself). In a policy, i2 is the balance:
+# never copy a body between a guard and a policy.
 #
 # i2[t]  : the policy part the change targets, bv[24]
 # i18[t] : approval slot, bv[384]; holds X's public key once X's signed
@@ -2082,7 +2432,27 @@ always ( ( (i2[t]:bv[24] = { #x000001 }:bv[24] && !(i18[t]:bv[384] = { #xaaaaaaa
         || (i2[t]:bv[24] = { #x000002 }:bv[24] && !(i19[t]:bv[384] = { #xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }:bv[384]))
         || !(i20[t]:bv[384] = { #xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }:bv[384]) )
     ? (o5[t]:bv[24] = { #x000000 }:bv[24])
-    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`
+    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`,
+
+    "Guard: account-wide co-signer on slot 22": `# ---------------------------------------------------------
+# AN ACCOUNT-WIDE CO-SIGNER
+# ---------------------------------------------------------
+# Use it as the account-wide guard when policy parts have guards of
+# their own. Every change to a policy part then needs this co-signer
+# too, and so does any change to this guard.
+#
+# Slot convention: the guard of a policy part uses i18 to i21, the
+# account-wide guard uses i22 to i25. One account that approves for
+# both must sit in the same slot in both, because a request names each
+# approver only once.
+#
+# i22[t] : approval slot, bv[384]; holds the co-signer's public key once
+#          their signed approval vote is verified, otherwise 0
+# o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
+# ---------------------------------------------------------
+# Replace the key with the co-signer's 96-character public key hex, then
+# request this guard with them declared as approver for slot 22.
+always ((i22[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384]) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24])).`
 };
 
 function initRuleTemplates() {
@@ -2101,6 +2471,7 @@ function initRuleTemplates() {
                 ruleEditor.setValue(ruleText);
             } else if (txRule) {
                 txRule.value = ruleText;
+                onRuleEdited();
             }
             log(`Loaded template: ${name}`);
         });
@@ -2122,12 +2493,20 @@ const RULE_CHANGE_KINDS = {
     8: 'Set guard R3',
     9: 'Revoke guard R3',
     10: 'Set guard R4',
-    11: 'Revoke guard R4'
+    11: 'Revoke guard R4',
+    12: 'Set guard R5',
+    13: 'Revoke guard R5',
+    14: 'Set guard R6',
+    15: 'Revoke guard R6',
+    16: 'Set guard R7',
+    17: 'Revoke guard R7',
+    18: 'Set guard R8',
+    19: 'Revoke guard R8'
 };
-const MAX_AUTHORITY_LEVELS = 4;
-const MAX_POLICY_PARTS = 4;
+const MAX_AUTHORITY_LEVELS = 8;
+const MAX_POLICY_PARTS = 8;
 
-// Kinds 4..11: set R(L) = 2L+2, revoke R(L) = 2L+3.
+// Kinds 4..19: set R(L) = 2L+2, revoke R(L) = 2L+3.
 function authorityKindFor(op, level) {
     return 2 + 2 * level + (op === 'revoke' ? 1 : 0);
 }
@@ -2167,11 +2546,15 @@ function parseApproverLines(text) {
 // Every consensus-defaulted field is sent explicitly so the signed bytes are the ones the node rebuilds.
 function buildRuleChangeRequestBody(draft) {
     const kind = Number(draft.kind);
-    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 11.");
+    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 19.");
     const part = draft.part === undefined ? 1 : Number(draft.part);
-    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 4.");
-    if (kind >= 4 && part !== 1) throw new Error("This kind carries no part.");
-    const hasBody = [1, 3, 4, 6, 8, 10].includes(kind);
+    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 8.");
+    const chain = draft.chain === undefined ? 0 : Number(draft.chain);
+    if (!Number.isInteger(chain) || chain < 0 || chain > MAX_POLICY_PARTS) throw new Error("chain must be 0 to 8.");
+    const namesPart = kind <= 3;
+    if (!namesPart && part !== 1) throw new Error("This kind carries no part.");
+    if (namesPart && chain !== 0) throw new Error("This kind carries no chain.");
+    const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
     const ruleText = draft.rule_text || '';
     const offerId = (draft.offer_id || '').trim().toLowerCase();
     if (hasBody && !ruleText.trim()) throw new Error("This kind needs a rule text.");
@@ -2181,10 +2564,18 @@ function buildRuleChangeRequestBody(draft) {
     } else if (offerId) {
         throw new Error("Only an accept carries an offer id.");
     }
+    const escape = draft.escape_blocks;
+    if (escape !== undefined) {
+        if (!hasBody) throw new Error("This kind carries no escape_blocks.");
+        if (escape !== 'never' && !(Number.isInteger(escape) && escape >= 1 && escape <= 9000)) {
+            throw new Error('escape_blocks must be 1 to 9000 or "never".');
+        }
+    }
     return {
+        ...(escape === undefined ? {} : { escape_blocks: escape }),
         tx_type: 'rule_change_request',
         kind: kind,
-        part: part,
+        ...(namesPart ? { part: part } : { chain: chain }),
         rule_text: ruleText,
         offer_id: offerId,
         approvers: draft.approvers || {}
@@ -2225,6 +2616,52 @@ function policyTemplatesForKind(kind) {
     return out;
 }
 
+function parseEscapeField(text) {
+    const value = String(text || '').trim();
+    if (!value) return undefined;
+    if (value === 'never') return value;
+    if (/^[0-9]+$/.test(value) && Number(value) >= 1 && Number(value) <= 9000) return Number(value);
+    throw new Error('Escape delay must be empty, 1 to 9000, or "never".');
+}
+
+// The node's advisory reply about a draft, or null when it cannot be had.
+function policyAskNode(draft) {
+    return new Promise((resolve) => {
+        const finish = (data) => {
+            window.removeEventListener('approvalPreviewResponse', onResp);
+            clearTimeout(timer);
+            resolve(data);
+        };
+        const onResp = (e) => finish(e.detail.status === 'ok' && 'escape_delay_blocks' in e.detail.data
+            ? e.detail.data : null);
+        const timer = setTimeout(() => finish(null), 5000);
+        window.addEventListener('approvalPreviewResponse', onResp);
+        sendRpc("getapprovalpreview " + JSON.stringify({ ...draft, request_type: 'rule_change', probe: false }));
+    });
+}
+
+function ruleChangeChainName(chain) {
+    return chain ? `part ${chain}` : 'account-wide';
+}
+
+function ruleChangeDelayText(delay) {
+    return delay === null || delay === undefined || delay === 'never' ? 'never' : `${delay} blocks`;
+}
+
+function ruleChangeRequestedDelay(kind, asked) {
+    const target = authorityKindTarget(kind);
+    if (kind === 2 || (target && target.op === 'revoke')) return "removes this rule's delay";
+    return asked === null || asked === undefined ? 'keeps the present delay' : ruleChangeDelayText(asked);
+}
+
+function ruleChangeJudgeText(status, judges) {
+    const names = (judges || []).map((j) => j.name).join(' and ');
+    if (status === 'invalid') return "invalid for the account's current rules";
+    if (status === 'wait') return 'no rule judges it, it releases after the delay';
+    if (status === 'none') return 'no judge';
+    return status === 'judge' && names ? `judged by ${names}` : '';
+}
+
 function policyFetchOfferText(offerId) {
     return new Promise((resolve, reject) => {
         const onResp = (e) => {
@@ -2242,10 +2679,11 @@ function policyFetchOfferText(offerId) {
     });
 }
 
-function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
+function formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) {
     let text = `Transaction Type: rule_change_request\n`
         + `Kind: ${RULE_CHANGE_KINDS[body.kind]} (${body.kind})\n`;
     if (body.kind <= 3) text += `Part: ${body.part}\n`;
+    else text += `Chain: ${ruleChangeChainName(body.chain)}\n`;
     if (body.offer_id) text += `Offer: ${body.offer_id}\n`;
     if (body.rule_text) {
         text += body.rule_text.length <= 500
@@ -2253,21 +2691,31 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
             : `Body: ${body.rule_text.length} characters\n`;
     }
     const slots = Object.entries(body.approvers);
-    const eligible = ruleChangeEscapeEligible(body.kind);
+    const delay = answer ? answer.escape_delay_blocks
+        : ruleChangeEscapeEligible(body.kind) ? RULE_CHANGE_DELAY_BLOCKS : null;
+    const eligible = delay !== null;
     text += slots.length
         ? `Approvers:\n${slots.map(([s, k]) => `  i${s}: ${k}`).join('\n')}\n`
         : eligible
             ? `Approvers: none (the request releases at the time escape)\n`
             : `Approvers: none (only the judge's approvals can release this request)\n`;
+    if (answer) text += `Approval: ${ruleChangeJudgeText(answer.judge_status, answer.judges)}\n`;
+    else text += `The node could not be asked; the delay shown is the default and no warnings were checked.\n`;
+    if (answer && answer.screen && !answer.screen.ok) {
+        const reason = answer.screen.error ? `: ${answer.screen.error}` : '';
+        text += `WARNING: the node will refuse this request${reason}\n`;
+    }
+    text += `Requested delay: ${ruleChangeRequestedDelay(body.kind, body.escape_blocks)}\n`;
     text += `Expires at height ${expireAtHeight} (${expireIn} blocks from the next block)\n`;
     if (eligible) {
-        text += `Time escape: ${RULE_CHANGE_DELAY_BLOCKS} blocks after it is mined\n`;
-        if (expireIn <= RULE_CHANGE_DELAY_BLOCKS) {
+        text += `Time escape: ${delay} blocks after it is mined\n`;
+        if (expireIn <= delay) {
             text += `WARNING: this expires before the time escape, so it can only release through approvals.\n`;
         }
     } else {
-        text += `No time escape: changes to R2 and above release only through the judge's approvals.\n`;
+        text += `No time escape: this change releases only through the judge's approvals.\n`;
     }
+    for (const warning of (answer && answer.warnings) || []) text += `WARNING: ${warning}\n`;
     return text;
 }
 
@@ -2285,6 +2733,7 @@ async function onSendPolicyRequest() {
         let ruleText = document.getElementById('pc-body').value;
         const offerId = document.getElementById('pc-offer-id').value;
         const part = kind <= 3 ? Number(document.getElementById('pc-part').value) : 1;
+        const chain = kind >= 4 ? Number(document.getElementById('pc-chain').value) : 0;
         const approvers = parseApproverLines(document.getElementById('pc-approvers').value);
         const expireIn = parseInt(document.getElementById('pc-expire-in').value, 10);
         const fee = Number(policyFee.value === '' ? '10' : policyFee.value);
@@ -2293,11 +2742,14 @@ async function onSendPolicyRequest() {
         if (!Number.isInteger(fee) || fee < 0) throw new Error("Fee limit must be a non-negative integer.");
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
-        const body = buildRuleChangeRequestBody({ kind, part, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
+        const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
+        const escape = hasBody ? parseEscapeField(document.getElementById('pc-escape').value) : undefined;
+        const body = buildRuleChangeRequestBody({ kind, part, chain, escape_blocks: escape, rule_text: hasBody ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
+        const answer = await policyAskNode({ ...body, sender_pubkey: bytesToHex(currentKeyPair.pub) });
         const ok = await customConfirm("Please review the transaction details:\n\n"
-            + formatRuleChangeSummary(body, expireIn, expireAtHeight) + "\nSign and submit?");
+            + formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) + "\nSign and submit?");
         if (!ok) return;
 
         let seq = pendingSequence !== null ? pendingSequence : parseInt(statSequence.textContent);
@@ -2334,6 +2786,21 @@ async function onSendPolicyCancel(requestId) {
     }
 }
 
+function ruleChangeRowText(row) {
+    const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
+    const chain = row.chain === null || row.chain === undefined
+        ? '' : `chain ${ruleChangeChainName(row.chain)}, `;
+    const judge = ruleChangeJudgeText(row.judge_status, row.judges);
+    const escape = row.escape_height === null || row.escape_height === undefined
+        ? 'no time escape' : `escape at ${row.escape_height}`;
+    const inForce = row.status === 'open'
+        ? `, delay in force: ${ruleChangeDelayText(row.escape_delay_blocks)}` : '';
+    return `${chain}targets R${row.target_level}${judge ? `, ${judge}` : ''}`
+        + `, requested delay: ${ruleChangeRequestedDelay(row.kind, row.escape_blocks)}${inForce}`
+        + `, ${escape}, expires at ${row.expire_at_height}`
+        + (states ? `; ${states}` : '; no approvers');
+}
+
 function renderPolicyRequests(data) {
     const list = document.getElementById('pc-requests');
     if (!list) return;
@@ -2353,15 +2820,7 @@ function renderPolicyRequests(data) {
         id.textContent = row.request_id;
         const meta = document.createElement('div');
         meta.className = 'small';
-        const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
-        const judge = row.judge_status === 'invalid'
-            ? ', invalid for the account\'s current rules'
-            : row.judge_status === 'none' ? ', no judge'
-            : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
-        const escape = row.escape_height === null || row.escape_height === undefined
-            ? 'no time escape' : `escape at ${row.escape_height}`;
-        meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
-            + (states ? `; ${states}` : '; no approvers');
+        meta.textContent = ruleChangeRowText(row);
         item.append(head, id, meta);
         if (row.failure_reason) {
             const why = document.createElement('div');
@@ -2390,10 +2849,13 @@ function refreshPolicyRequests() {
 
 function updatePolicyKindFields() {
     const kind = Number(document.getElementById('pc-kind').value);
-    document.getElementById('pc-body-group').style.display = [1, 4, 6, 8, 10].includes(kind) ? '' : 'none';
+    document.getElementById('pc-body-group').style.display = kind === 1 || (kind >= 4 && kind % 2 === 0) ? '' : 'none';
     const target = authorityKindTarget(kind);
     document.getElementById('pc-level-group').style.display = target ? '' : 'none';
     document.getElementById('pc-part-group').style.display = kind <= 3 ? '' : 'none';
+    document.getElementById('pc-chain-group').style.display = target ? '' : 'none';
+    document.getElementById('pc-escape-group').style.display =
+        kind === 1 || kind === 3 || (target && target.op === 'set') ? '' : 'none';
     if (target) document.getElementById('pc-level').value = String(target.level);
     document.getElementById('pc-offer-group').style.display = kind === 3 ? '' : 'none';
     const select = document.getElementById('pc-template');
@@ -2425,6 +2887,13 @@ function initPolicyPanel() {
         opt.value = String(part);
         opt.textContent = String(part);
         partSelect.appendChild(opt);
+    }
+    const chainSelect = document.getElementById('pc-chain');
+    for (let chain = 0; chain <= MAX_POLICY_PARTS; chain++) {
+        const opt = document.createElement('option');
+        opt.value = String(chain);
+        opt.textContent = chain ? `Part ${chain}` : 'Account-wide';
+        chainSelect.appendChild(opt);
     }
     const levelSelect = document.getElementById('pc-level');
     for (let level = 1; level <= MAX_AUTHORITY_LEVELS; level++) {
@@ -3703,10 +4172,28 @@ function rulesViewSummary(data) {
         refused: 'refused by the engine',
         not_taken: 'in a block, but not taken by the network',
     };
-    const judgeText = (name, judge) => {
-        if (!judge) return 'The account can change it alone: it has no authority rule.';
-        if (judge === name) return `A change to it is judged by ${judge} itself.`;
-        return `A change needs the approval of ${judge}.`;
+    // What a change needs, as the node answered it: `own` is the rule's own name,
+    // because the top rule of a chain judges a change to itself.
+    const changeText = (change, own) => {
+        const c = change || {};
+        const after = c.releases_after_blocks;
+        const names = (Array.isArray(c.judged_by) ? c.judged_by : [])
+            .map((j) => (j.name === own ? `${j.name} itself` : j.name));
+        if (c.needs === 'immediate') return 'The account can change it alone, at once: it has no authority rule.';
+        if (c.needs === 'wait') return `No authority rule judges a change to it: it takes effect after ${after} blocks, and can be cancelled before.`;
+        if (c.needs !== 'approval' || !names.length) return 'The node did not say what a change needs.';
+        return `A change needs the approval of ${names.join(' and ')}; `
+            + (after === 'never' ? 'without it, it never takes effect.'
+                : `without it, it takes effect after ${after} blocks.`);
+    };
+    // [3,4,5,8] -> "3 to 5, 8"
+    const ranges = (numbers) => {
+        const runs = [];
+        for (const n of numbers) {
+            const last = runs[runs.length - 1];
+            if (last && last[1] === n - 1) last[1] = n; else runs.push([n, n]);
+        }
+        return runs.map(([a, b]) => (a === b ? `${a}` : `${a} to ${b}`)).join(', ');
     };
     const ruleItem = (r) => {
         const enforced = ENFORCED[r.enforced] ? r.enforced : 'unknown';
@@ -3745,6 +4232,7 @@ function rulesViewSummary(data) {
         partsRule: '',
         authority: [],
         authorityNote: '',
+        emptyNote: '',
         registryNote: '',
         rules: [],
         notTaken: [],
@@ -3759,22 +4247,25 @@ function rulesViewSummary(data) {
                 title: `Policy part ${p.part}`,
                 body: p.body || '',
                 sha256: p.sha256 || '',
-                change: judgeText(null, p.judged_by),
+                change: changeText(p.change, null),
             }));
             out.partsRule = out.parts.length === 0
                 ? 'This account has no policy of its own: only the shared rules apply to its transfers.'
                 : out.parts.length === 1
                     ? 'A transfer from this account passes only if the shared rules and its policy allow it.'
                     : `A transfer from this account passes only if the shared rules and every one of its ${out.parts.length} policy parts allow it.`;
-            out.authority = (reg.chain || []).filter((r) => r.level > 0).map((r) => ({
-                title: `Authority rule ${r.name}`,
-                body: (r.rule && r.rule.body) || '',
-                sha256: (r.rule && r.rule.sha256) || '',
-                change: judgeText(r.name, r.judged_by),
-            }));
+            out.authority = (reg.authority_chains || []).flatMap((c) => (c.rules || []).map((r) => ({
+                title: `Authority rule: ${r.name}`,
+                body: r.body || '',
+                sha256: r.sha256 || '',
+                change: changeText(r.change, r.name),
+            })));
+            const empty = reg.empty_parts || {};
             out.authorityNote = out.authority.length
-                ? 'Changes to the policy are judged by R1; each authority rule is judged by the one above it.'
+                ? 'A change to a policy part needs its own authority rule and the account-wide one, where each exists.'
                 : 'No authority rule: the account changes its policy alone.';
+            out.emptyNote = (out.authority.length && (empty.parts || []).length)
+                ? `Empty policy parts (${ranges(empty.parts)}): ${changeText(empty.change, null)}` : '';
         }
     }
     out.rules = (Array.isArray(d.revisions) ? d.revisions : [])
@@ -3850,6 +4341,7 @@ function renderRulesView(data) {
             item.appendChild(codeBlock('Rule text', a.body));
             who.appendChild(item);
         }
+        if (s.emptyNote) who.appendChild(el('div', s.emptyNote, 'small'));
         box.appendChild(who);
     }
 

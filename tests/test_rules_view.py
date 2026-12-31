@@ -166,7 +166,7 @@ def test_the_same_text_twice_with_one_entry_is_ambiguous(monkeypatch):
     assert revs[0]["attribution"] == "ambiguous" and left[0]["attribution"] == "ambiguous"
 
 
-# --- the account's own rules: R0 and the authority chain ----------------------------
+# --- the account's own rules: policy parts and authority chains ---------------------
 
 def _registry(monkeypatch, clauses, head="tip", requests=()):
     monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": head})
@@ -178,27 +178,45 @@ def _registry(monkeypatch, clauses, head="tip", requests=()):
         for r in requests if r.get("sender_pubkey") == address])
 
 
-def test_the_chain_names_the_judge_of_each_level(monkeypatch):
+def _names(change):
+    return [judge["name"] for judge in change["judged_by"]]
+
+
+def _chain(reg, chain):
+    return next(c["rules"] for c in reg["authority_chains"] if c["chain"] == chain)
+
+
+def test_the_account_wide_chain_names_the_judge_of_each_level(monkeypatch):
     import tau_defs
     _registry(monkeypatch, [
         {"acceptor_pubkey": A, "target_stream": 5, "clause_body": "policy"},
         {"acceptor_pubkey": A, "target_stream": tau_defs.authority_index(1), "clause_body": "guard"},
         {"acceptor_pubkey": A, "target_stream": tau_defs.authority_index(2), "clause_body": "r2"},
         {"acceptor_pubkey": B, "target_stream": 5, "clause_body": "other account"},
-    ], requests=[{"sender_pubkey": A, "request_id": "r", "kind": 4, "status": 0,
+    ], requests=[{"sender_pubkey": A, "request_id": "r", "kind": 4, "part": 2, "status": 0,
+                  "failure_reason": ""},
+                 {"sender_pubkey": A, "request_id": "s", "kind": 1, "part": 2, "status": 0,
                   "failure_reason": ""}, {"sender_pubkey": B, "request_id": "x"}])
     reg = rules_view._registry(A, "tip")
-    assert reg["available"] and reg["top"] == 2
-    assert [(c["name"], c["rule"]["body"], c["judged_by"]) for c in reg["chain"]] == [
-        ("R0", "policy", "R1"), ("R1", "guard", "R2"), ("R2", "r2", "R2")]
-    assert [r["request_id"] for r in reg["rule_change_requests"]] == ["r"]
+    assert reg["available"]
+    (policy,) = reg["policy_parts"]
+    assert policy["body"] == "policy" and _names(policy["change"]) == ["account-wide R1"]
+    assert [(r["name"], r["body"], _names(r["change"]), r["change"]["releases_after_blocks"])
+            for r in _chain(reg, 0)] == [
+        ("account-wide R1", "guard", ["account-wide R2"], 1000),
+        ("account-wide R2", "r2", ["account-wide R2"], "never")]
+    assert [(r["request_id"], r["part"], r["chain"]) for r in reg["rule_change_requests"]] == [
+        ("r", None, 2), ("s", 2, None)]
     assert reg["root"] == "root-of-tip" and reg["source"] == "committed registry"
 
 
 def test_no_authority_rule_means_nothing_judges(monkeypatch):
     _registry(monkeypatch, [{"acceptor_pubkey": A, "target_stream": 5, "clause_body": "policy"}])
     reg = rules_view._registry(A, "tip")
-    assert reg["top"] == 0 and reg["chain"][0]["judged_by"] is None
+    assert reg["authority_chains"] == []
+    at_once = {"needs": "immediate", "judged_by": [], "releases_after_blocks": None}
+    assert reg["policy_parts"][0]["change"] == at_once
+    assert reg["empty_parts"] == {"parts": [2, 3, 4, 5, 6, 7, 8], "change": at_once}
 
 
 def test_an_earlier_block_without_a_recorded_root_says_so(monkeypatch):
@@ -348,7 +366,8 @@ def test_at_the_tip_the_accounts_rows_are_read_by_key_with_the_root_of_the_head(
     monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
     reg = rules_view._registry(A, "b4")
     assert reg["available"] and reg["source"] == "committed registry"
-    assert reg["root"] == history.root().hex() and reg["top"] == 1
+    assert reg["root"] == history.root().hex()
+    assert [c["chain"] for c in reg["authority_chains"]] == [0]
     assert [p["part"] for p in reg["policy_parts"]] == [1]
     assert reg["rule_change_requests"] == []
 
@@ -357,13 +376,16 @@ def test_the_account_view_at_an_earlier_block_is_the_fold_checked_against_the_ro
         history, monkeypatch):
     monkeypatch.setattr(db, "get_canonical_head_block", lambda: {"block_hash": "b4"})
     at1 = rules_view._registry(A, "b1", 1)
-    assert at1["available"] and at1["source"] == "folded" and at1["top"] == 0
-    assert at1["chain"][0]["rule"]["body"] == "policy v1" and at1["chain"][0]["judged_by"] is None
+    assert at1["available"] and at1["source"] == "folded" and at1["authority_chains"] == []
+    assert [(p["body"], p["change"]["needs"]) for p in at1["policy_parts"]] == [
+        ("policy v1", "immediate")]
     at3 = rules_view._registry(A, "b3", 3)
-    assert [(c["name"], c["rule"]["body"], c["judged_by"]) for c in at3["chain"]] == [
-        ("R0", "policy v2", "R1"), ("R1", "guard", "R1")]
-    assert rules_view._registry(B, "b3", 3)["chain"][0]["rule"]["body"] == "other"
-    assert rules_view._registry(A, "b0", 0)["chain"][0]["rule"] is None
+    assert [(p["body"], _names(p["change"])) for p in at3["policy_parts"]] == [
+        ("policy v2", ["account-wide R1"])]
+    assert [(r["body"], _names(r["change"])) for r in _chain(at3, 0)] == [
+        ("guard", ["account-wide R1"])]
+    assert rules_view._registry(B, "b3", 3)["policy_parts"][0]["body"] == "other"
+    assert rules_view._registry(A, "b0", 0)["policy_parts"] == []
 
 
 def test_a_fold_that_does_not_reproduce_the_recorded_root_is_not_an_answer(history, monkeypatch):
@@ -965,27 +987,65 @@ def test_what_a_wallet_can_say_of_a_rule():
     assert said({}) == "unknown"
 
 
-def test_the_policy_parts_of_an_account_and_who_judges_a_change():
+def test_each_part_shows_its_own_judges_and_its_own_delay():
     import tau_defs
-    if not hasattr(tau_defs, "policy_part_index"):
-        pytest.skip("this main has no policy parts")
     me, other = "aa" * 48, "bb" * 48
     clauses = {
-        (me, tau_defs.USER_POLICY_STREAM_INDEX): "p1",
-        (me, tau_defs.policy_part_index(3)): "p3",
+        (me, tau_defs.policy_part_index(1)): "p1",
+        (me, tau_defs.policy_part_index(8)): "p8",
+        (me, tau_defs.authority_index(1, 8)): "g8",
+        (me, tau_defs.authority_index(1, 3)): "g3",            # a chain on an empty part
+        (me, tau_defs.escape_delay_index(8, 0)): "50",
+        (me, tau_defs.escape_delay_index(8, 1)): "never",
         (other, tau_defs.policy_part_index(2)): "theirs",
     }
-    plain = rules_view._chain_of(me, clauses)
-    assert [(p["part"], p["body"], p["judged_by"]) for p in plain["policy_parts"]] == [
-        (1, "p1", None), (3, "p3", None)]
-    assert plain["top"] == 0 and plain["other_clauses"] == []
-    assert plain["chain"][0]["rule"]["body"] == "p1"               # part 1 is R0
-    assert plain["transfer_passes_when"] == "every policy part allows it"
-    guarded = rules_view._chain_of(me, {**clauses, (me, tau_defs.RULE_CHANGE_GUARD_INDEX): "g"})
-    assert guarded["top"] == 1
-    assert [(p["part"], p["judged_by"], p["judge_reads_part_on"]) for p in guarded["policy_parts"]] == [
-        (1, "R1", "i2"), (3, "R1", "i2")]
-    assert [p["part"] for p in rules_view._chain_of(other, clauses)["policy_parts"]] == [2]
+    alone = rules_view._account_rules(me, clauses)
+    assert [(p["part"], p["body"], p["change"]["needs"], _names(p["change"]),
+             p["change"]["releases_after_blocks"]) for p in alone["policy_parts"]] == [
+        (1, "p1", "wait", [], 1000), (8, "p8", "approval", ["part 8 R1"], 50)]
+    assert [(c["chain"], c["judges"]) for c in alone["authority_chains"]] == [
+        (3, "policy part 3"), (8, "policy part 8")]
+    assert _chain(alone, 8)[0]["change"]["releases_after_blocks"] == "never"
+    # A stored delay is a setting: it is told as the delay, never listed as a rule.
+    assert alone["other_clauses"] == []
+    assert alone["empty_parts"]["parts"] == [2, 4, 5, 6, 7]
+    assert alone["empty_parts"]["change"]["needs"] == "wait"
+    assert alone["comparisons"] == {"used": 0, "limit": 128}
+    assert alone["transfer_passes_when"] == "every policy part allows it"
+
+    both = rules_view._account_rules(me, {**clauses, (me, tau_defs.authority_index(1)): "g"})
+    assert [_names(p["change"]) for p in both["policy_parts"]] == [
+        ["account-wide R1"], ["part 8 R1", "account-wide R1"]]
+    assert _names(_chain(both, 8)[0]["change"]) == ["part 8 R1", "account-wide R1"]
+    assert _names(_chain(both, 0)[0]["change"]) == ["account-wide R1"]
+    assert _names(both["empty_parts"]["change"]) == ["account-wide R1"]
+    assert [p["part"] for p in rules_view._account_rules(other, clauses)["policy_parts"]] == [2]
+
+
+def test_what_a_change_needs_is_mains_own_answer_for_every_part_and_level():
+    """The view asks main's functions; this holds it to them over a spread of
+    accounts, so a later change of main's judging shows here."""
+    import itertools
+    import tau_defs
+    from consensus import sender_policy
+    me = "aa" * 48
+    for account, first, second in itertools.product((0, 1, 2), (0, 1, 3), (0, 8)):
+        clauses = {(me, tau_defs.policy_part_index(p)): f"p{p}" for p in (1, 2, 5)}
+        for chain, top in ((0, account), (1, first), (2, second)):
+            for level in range(1, top + 1):
+                clauses[(me, tau_defs.authority_index(level, chain))] = f"{chain}.{level}"
+        def look(who, stream):
+            return clauses.get((who, stream))
+        out = rules_view._account_rules(me, clauses)
+        rows = [(1, p["part"], p["change"]) for p in out["policy_parts"]] + [
+            (tau_defs.authority_kind("set", r["level"]), c["chain"], r["change"])
+            for c in out["authority_chains"] for r in c["rules"]]
+        assert len(rows) == 3 + account + first + second
+        for kind, scope, change in rows:
+            choice = sender_policy.rule_change_judges(look, me, kind, scope)
+            assert _names(change) == [j.name for j in choice.judges]
+            assert (change["needs"] == "approval") == (choice.status == "judge")
+            assert (change["needs"] == "wait") == (choice.status == "wait")
 
 
 def test_a_bad_view_setting_stops_with_one_line_that_names_it():

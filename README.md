@@ -13,7 +13,7 @@ A live, working blockchain whose state transitions and consensus rules are gover
 >
 > ⚠️ **This alpha network has no economic finality, no slashing, and limited DoS protection, and it may reorg. Do not use it with real funds.** Specifically: tokens have **no real value**; there is **no finality** (PoA with possible deep reorgs); **no validator slashing**; the cryptography and consensus are **not audited**; sustained Tau use can hit a **native segfault** that stops the node process; and a **bad governance update can halt the chain** until corrected. See [Security & risk model](#security--risk-model).
 
-> **Platforms:** Linux and macOS run the node natively. **Windows is supported via Docker Desktop or WSL2** — the node is not supported on *native* Windows (it relies on Unix-only process control and a bash/cmake Tau build). See [Windows](#windows).
+> **Platforms:** Linux and macOS run the node natively. **Windows is supported via Docker Desktop or WSL2** — the node is not supported on *native* Windows (it relies on Unix-only process control, and no Tau engine for Windows is pinned). See [Windows](#windows).
 
 ---
 
@@ -22,7 +22,7 @@ A live, working blockchain whose state transitions and consensus rules are gover
 The standalone Docker image bundles the node **and** the Tau engine — no separate Tau install needed.
 
 ```bash
-# 1. Build (compiles tau-lang inside the image; one-time, slow)
+# 1. Build (one time, a few minutes; the image installs the pinned Tau engine)
 docker build -f Dockerfile.standalone -t tau-testnet-standalone .
 
 # 2. Run a local node (isolated, no mining) with persistent data in ./data
@@ -60,8 +60,8 @@ To **join a network** instead of running isolated, jump to [Join the Tau Testnet
 
 | Path | Best for | Tau engine |
 | --- | --- | --- |
-| **Docker standalone** (above) | Fastest start, operators | Bundled (compiled in image) |
-| **From source + native bindings** | Development, contributors | You build `tau-lang` locally |
+| **Docker standalone** (above) | Fastest start, operators | The pinned engine, in the image |
+| **From source** | Development, contributors | The pinned engine, installed by `scripts/engine_venv.sh` |
 | **`tau-testnet node run`** | Either of the above, ergonomic flags | Whatever the env provides |
 
 ### Node roles
@@ -71,7 +71,7 @@ To **join a network** instead of running isolated, jump to [Join the Tau Testnet
 
 ### Windows
 
-The node does **not** run on native Windows: the watchdog uses `SIGKILL`/`pgrep`, the Tau engine reads `/proc` and loads a `.so`, and tau-lang builds with bash/cmake/clang. Use one of:
+The node does **not** run on native Windows: the watchdog uses `SIGKILL`/`pgrep`, and `requirements-engine.txt` pins no Tau engine for Windows. Use one of:
 
 - **Docker Desktop (recommended).** Run the exact same image as everyone else. The only difference from the Linux/macOS commands is the volume-mount path. In **PowerShell**:
 
@@ -92,10 +92,23 @@ The `tau-testnet` CLI is pure Python and runs under native Windows Python to que
 
 > On Windows, run these inside **WSL2** (see [Windows](#windows)). On Linux/macOS, run them directly.
 
-**Prerequisites:** Python **3.15+**, and the tools `pip` needs to build the dependencies that publish no Python 3.15 wheel:
+**Prerequisites:** Python **3.15** (when your system has no package for it: `uv python install 3.15`), and the tools to build the dependencies that publish no Python 3.15 wheel:
 
 - **A C compiler and the GMP headers.** Debian/Ubuntu: `sudo apt-get install build-essential cmake pkg-config libgmp-dev libffi-dev`. macOS: `xcode-select --install` and `brew install gmp`.
 - **A Rust toolchain** (`cargo`, `rustc`), wherever `py_arkworks_bls12381` has no Python 3.15 wheel. At the pinned version only glibc Linux on x86 (64- and 32-bit) has one.
+
+```bash
+./scripts/engine_venv.sh               # makes venv/ with the packages, the `tau-testnet` CLI and the pinned Tau engine
+source venv/bin/activate
+```
+
+On macOS, point the build at Homebrew's GMP first: `export CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib"`
+
+The script uses `uv` when it is installed, and `pip` if not. Run it again after each update of the checkout: it changes only what is out of date. `./scripts/engine_venv.sh --check` tells whether the environment is ready, and `--help` lists the options.
+
+**Systems for the pinned engine:** Linux with glibc 2.39 or later (Debian 13, Ubuntu 24.04) and macOS 15 or later, on x86_64 and arm64. The engine uses the system libraries GMP and libcurl (Debian/Ubuntu: `libgmp10`, `libcurl4t64`). On an older system, use Docker or [build the engine from source](#build-the-engine-from-source).
+
+**Without an engine**, for example for the CLI or the mock node of option A:
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
@@ -103,31 +116,57 @@ python3 -m venv venv && source venv/bin/activate
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
 
-On macOS, point the build at Homebrew's GMP: `CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib" pip install -e .`
-
-**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
+**Option A — quick mock node (no Tau engine).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API.
 
 ```bash
 tau-testnet node run --test
 ```
 
-**Option B — real Tau engine.** Build the `tau-lang` native bindings once, then run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
+**Option B — real Tau engine.** Run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
 
 ```bash
-# clone tau-lang as a SIBLING of this repo (../tau-lang is auto-discovered)
-git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
-# set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
-
-# only needed if auto-discovery of ../tau-lang fails:
-export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
-
 tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 ```
 
 `tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`. An `--isolated` node also does not dial the peers stored in its database.
+
+### The engine of a checkout
+
+- `requirements-engine.txt` is the one place that pins the Tau engine. Every node of a network must run the same engine, so use the pinned one to join a network.
+- Each checkout has its own environment in the folder `venv`, so two checkouts can have two engine versions at the same time.
+- `./scripts/engine_venv.sh --wheel <file>` installs the wheel of a local tau-lang build in place of the pinned engine.
+- An engine in a folder of `PYTHONPATH` wins over the installed engine.
+- The start line `Tau engine: version …, file …` of the node log names the engine that runs.
+- Do not start the node from a folder that has its own Python module `tau`. The workers of the node find that module in place of the engine and stop.
+
+### Build the engine from source
+
+Do this to work on tau-lang, or when the pinned engine does not run on your system. You need Python 3.15, as above, and these tools:
+
+- **Debian/Ubuntu:** `sudo apt-get install build-essential ca-certificates cmake curl git libcurl4-openssl-dev libffi-dev libgmp-dev ninja-build pkg-config`. The options `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER` below must name GCC 13.3 or later, for example `gcc-13` and `g++-13` on Ubuntu 22.04.
+- **macOS:** `xcode-select --install` and `brew install cmake gmp ninja`. Keep the two compiler options: there, `gcc` and `g++` are Apple clang.
+
+```bash
+# 1. get tau-lang at the commit that requirements-engine.txt names
+git clone https://github.com/IDNI/tau-lang.git ../tau-lang
+git -C ../tau-lang checkout "$(sed -n 's/^# .* commit \([0-9a-f]\{40\}\)\.$/\1/p' requirements-engine.txt)"
+
+# 2. build the engine and its wheel (the first build can take more than 30 minutes)
+( cd ../tau-lang && ./dev dep-python-venv -DTAU_PYTHON_VERSION=3.15 \
+  && PATH="$HOME/.tau/py315/bin:$PATH" TAU_PYTHON="$HOME/.tau/py315/bin/python3" \
+     ./dev build Release --target tau_wheel \
+       -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+       -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
+
+# 3. make venv/ with this engine
+./scripts/engine_venv.sh --wheel ../tau-lang/build-Release/bindings/python/nanobind/wheel/tau_nanobind-*.whl
+```
+
+To try a new build without an install, activate an environment that `engine_venv.sh` or the commands under "Without an engine" made. Then name the folder of the build:
+
+```bash
+export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
+```
 
 ---
 
@@ -141,10 +180,10 @@ Pick the path for your machine. **Docker is the quickest** and works the same on
 
 ### Option 1 — Docker · Windows / macOS / Linux (no toolchain to build)
 
-Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS) or Docker Engine (Linux). The image compiles `tau-lang` for you — nothing else to set up.
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS) or Docker Engine (Linux). The image holds the pinned Tau engine — nothing else to set up.
 
 ```bash
-# 1. clone, then build the image once (slow: compiles tau-lang inside the image)
+# 1. clone, then build the image once (a few minutes)
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
 docker build -f Dockerfile.standalone -t tau-testnet-standalone .
 
@@ -167,21 +206,12 @@ RPC is exposed on `localhost:65432`, WebSocket on `65433`.
 For development, or to run without Docker. **On Windows, run these inside [WSL2](#windows)** — the node is Unix-only.
 
 ```bash
-# 1. clone + install the CLI (Python 3.15+; build prerequisites: see "Run from source")
+# 1. clone, then install the packages, the CLI and the pinned Tau engine (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
-python3 -m venv venv && source venv/bin/activate
-./scripts/install_coincurve.sh
-pip install -e .
+./scripts/engine_venv.sh
+source venv/bin/activate
 
-# 2. build the tau-lang native engine once (prerequisites: see "Run from source")
-git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
-# only if auto-discovery of ../tau-lang fails:
-# export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
-
-# 3. join — copies the genesis profile into data/, loads the network env, starts the node
+# 2. join — copies the genesis profile into data/, loads the network env, starts the node
 ./networks/tau-testnet-v2/join.sh
 ```
 
@@ -204,7 +234,7 @@ tau-testnet status                       # node started from source
 tau-testnet --host localhost status      # node started via Docker (CLI installed on the host)
 ```
 
-> The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no `tau-lang` build needed — the CLI is a thin RPC client), or just read the container's foreground logs.
+> The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no Tau engine needed — the CLI is a thin RPC client), or just read the container's foreground logs.
 
 A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `03f96531…7f77`). The node logs the exact reason for any mismatch.
 
@@ -235,6 +265,8 @@ export TAU_ANNOUNCE_ADDRS='/ip4/<YOUR_PUBLIC_IP>/tcp/4001'   # Docker: -e TAU_AN
 
 ### Rebuilding the Docker image against a specific tau-lang
 
+By default, the image installs the engine wheel that `requirements-engine.txt` pins, and its build takes a few minutes. `TAU_LANG_REF` builds the engine from source instead, which can take more than 30 minutes:
+
 ```bash
 TAU_LANG_REF=$(git ls-remote https://github.com/IDNI/tau-lang.git refs/heads/main | awk '{print $1}')
 docker build --pull -f Dockerfile.standalone \
@@ -242,9 +274,9 @@ docker build --pull -f Dockerfile.standalone \
   -t tau-testnet-standalone:latest .
 ```
 
-The image is pinned to the SHA in `Dockerfile.standalone` (`TAU_LANG_REF`); overriding it (e.g. to tau-lang main as above) builds an untested engine, and every node on a network must run the same engine.
+Another ref than the pinned commit (e.g. tau-lang main as above) gives an untested engine, and every node on a network must run the same engine.
 
-`TAU_LANG_REF` accepts a branch, tag, or commit SHA. Keep `TAU_BUILD_JOBS` ≥ 1.
+`TAU_LANG_REF` accepts a branch, tag, or commit SHA. To build from a fork, add `--build-arg TAU_LANG_REPO=<url>`; it needs `TAU_LANG_REF` too. Keep `TAU_BUILD_JOBS` ≥ 1; a lower value uses less memory.
 
 ---
 
@@ -307,6 +339,17 @@ A browser wallet lives in [`web-wallet/`](web-wallet/) (static client; connects 
 cd web-wallet && python3 -m http.server 8000
 # then browse http://localhost:8000 and point the wallet at ws://<node-host>:65433
 ```
+
+The wallet asks the node to check each rule. The label under the rule shows the answer:
+
+- "Checked by the node": the node accepts the rule. It checks the rule again at the send.
+- The error text of the node: the node refuses the rule. The wallet does not send it.
+- "Not checked: <reason>": the node did not check the rule. The send is still possible.
+
+For this check, the wallet sends a draft with no signature. It signs the transaction
+one time, after you confirm the send. When the wallet key changes before that, the
+send stops, and the wallet signs nothing. A node that does not take a draft gives
+"Not checked".
 
 ### Console wallet (legacy)
 
@@ -412,7 +455,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | **`TAU_BLOCK_SIGNATURE_SCHEME`** | `bls_g2` | Block signature algorithm. |
 | `TAU_GOVERNANCE_OPEN_ADMISSION` | `false` | Allow non-validators into governance (keep off in public). |
 
-Operational extras: `TAU_MAX_MEMPOOL_TXS` (5000), `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` (0.1; slow-lane share of the mempool), `TAU_BLOCK_MAX_RULE_TXS` (8; proposer-side rule budget, never above the consensus ceiling), `TAU_MAX_CONNECTIONS` (200), `TAU_RATE_LIMIT_PER_PEER` (2.0/s), `TAU_COMM_TIMEOUT` (60s; watchdog kills a stalled in-process interpreter; also the limit on each advisory worker request), `TAU_MINING_BUDGET` (60s; per Tau request while this node builds a block; an overrun defers that transaction), `TAU_VALIDATION_CEILING` (600s; per Tau request while applying a received block; an overrun leaves the block for a later retry), `TAU_WS_ALLOWED_ORIGINS`, `TAU_WS_CERT_PATH`/`TAU_WS_KEY_PATH` (WSS), `TAU_FORCE_FRESH_START` (crash recovery). See `config.py` for the full list.
+Operational extras: `TAU_MAX_MEMPOOL_TXS` (5000), `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` (0.1; slow-lane share of the mempool), `TAU_BLOCK_MAX_RULE_TXS` (8; proposer-side rule budget, never above the consensus ceiling), `TAU_MAX_CONNECTIONS` (200), `TAU_RATE_LIMIT_PER_PEER` (2.0/s), `TAU_COMM_TIMEOUT` (60s; watchdog kills a stalled in-process interpreter; also the limit on each advisory worker request), `TAU_MINING_BUDGET` (60s; per Tau request while this node builds a block; an overrun defers that transaction), `TAU_VALIDATION_CEILING` (600s; per Tau request while applying a received block; an overrun leaves the block for a later retry), `TAU_WORKER_REQUEST_CEILING` (unset: three times `TAU_VALIDATION_CEILING`, at least 1800s; a set value must not be below `TAU_VALIDATION_CEILING`; per request to a Tau worker that has no other limit, such as genesis, a replay or block-level work, for the write of the request and the read of the answer together; an overrun stops the worker as a lost worker, and the log line names the setting), `TAU_WS_ALLOWED_ORIGINS`, `TAU_WS_CERT_PATH`/`TAU_WS_KEY_PATH` (WSS), `TAU_FORCE_FRESH_START` (crash recovery). See `config.py` for the full list.
 
 ---
 
@@ -420,9 +463,9 @@ Operational extras: `TAU_MAX_MEMPOOL_TXS` (5000), `TAU_MEMPOOL_RULE_LANE_MAX_FRA
 
 Real Tau evaluation is **enabled by default**. Setting `TAU_FORCE_TEST=1` bypasses the real engine and uses a deterministic mock validator path — for development/CI only (the test suite sets it automatically). Booting with `TAU_FORCE_TEST=1` **and** `TAU_ENV=production` is refused.
 
-When native bindings are active (`TAU_USE_DIRECT_BINDINGS=1`, default in Docker), the node holds a single `tau::interpreter` instance and reads state updates from its output streams. The interpreter is process-global and Tau calls are serialized; a watchdog (`TAU_COMM_TIMEOUT`) kills a stalled in-process evaluation, while block evaluation runs in worker processes bounded per request by `TAU_MINING_BUDGET` and `TAU_VALIDATION_CEILING`. A native segfault inside a block-evaluation worker is contained: the worker is lost and the attempt is operational, never a verdict on a transaction or a block. The in-process interpreter, which holds the consensus rules and answers the header and eligibility fallbacks, can still take the node process down (see [Security & risk model](#security--risk-model)).
+When native bindings are active (`TAU_USE_DIRECT_BINDINGS=1`, default in Docker), the node holds a single `tau::interpreter` instance and reads state updates from its output streams. The interpreter is process-global and Tau calls are serialized; a watchdog (`TAU_COMM_TIMEOUT`) kills a stalled in-process evaluation, while block evaluation runs in worker processes bounded per request by `TAU_MINING_BUDGET` and `TAU_VALIDATION_CEILING`, and each other worker request by `TAU_WORKER_REQUEST_CEILING`. A native segfault inside a block-evaluation worker is contained: the worker is lost and the attempt is operational, never a verdict on a transaction or a block. The in-process interpreter, which holds the consensus rules and answers the header and eligibility fallbacks, can still take the node process down (see [Security & risk model](#security--risk-model)).
 
-Per-account `o5` policy clauses are evaluated in separate policy worker processes, one pool for block apply, one for admission and one for the `getruleconflict` check. A worker is replaced after 500 builds or 20 000 steps, or once its memory passes 1 GiB, and a worker lost during a call is replaced and the call retried once.
+Per-account `o5` policy clauses are evaluated in separate policy worker processes, one pool for block apply, one for admission and one for the `getruleconflict` check. A worker is replaced after 500 builds or 20 000 steps, or once its memory passes 1 GiB, and a worker lost during a call is replaced and the call retried once. A worker that reports an internal error counts as lost. A build or a step that fails on a used worker runs once more on a fresh worker. One policy request has one time budget: its limit, by default `TAU_WORKER_REQUEST_CEILING`. The retry and the run on a fresh worker get only the rest of that budget. A memory check of the worker before the request takes at most one tenth of it. A worker that times out is dropped and the request is not retried. The next request starts a fresh worker. A request that runs out of its budget gives no answer, also after a failed build or step on a used worker. A worker is also dropped after a clause that does not build, because the failed build keeps its stream widths in the worker process.
 
 The node pins the engine configuration at startup (`tau_engine_profile.py`): engine option variables (`TAU_<option>`) are ignored, and the node refuses to start when the engine does not match the tested profile.
 
@@ -438,7 +481,7 @@ The node pins the engine configuration at startup (`tau_engine_profile.py`): eng
 - `o9` — consensus base fee (strict); `o8` — optional user fee (lenient).
 - `o5` — user policy on a transfer (`0` = block, `1`/absent = allow). A user's `o5` rule is registered as that account's own policy clause and judges only that account's transfers; **consensus-enforced** at both admission and block apply. A block on any transfer rejects the whole `user_tx`. Lets users express recipient whitelists (`i4`), time-locks (`i5`), and spending limits (`i1`). See [WALLET_USAGE.md](WALLET_USAGE.md).
   Tiered co-signature approvals build on `o5`: a sender requires an approver's signature above an amount threshold, and the transfer parks on-chain until the rule is satisfied. See [docs/approvals.md](docs/approvals.md).
-  Changes to the policy itself can be guarded by co-signers too (the rule-change guard), and guards can be stacked into an authority chain of up to four levels, each protecting the one below. See [Guarding policy changes](docs/approvals.md#guarding-policy-changes) and [Authority chains](docs/approvals.md#authority-chains).
+  Changes to the policy itself can be guarded by co-signers too (the rule-change guard), and guards can be stacked into an authority chain of up to eight levels, each protecting the one below, account-wide and for each policy part. See [Guarding policy changes](docs/approvals.md#guarding-policy-changes) and [Authority chains](docs/approvals.md#authority-chains).
   **An `o5` rule is a per-account clause.** A user rule (`operations["0"]`) that writes `o5` is registered as the sender's clause in a per-account registry, replacing the one already registered, and never joins the shared specification. A clause carries no `i12` guard (a reference to `i12` is refused, `CLAUSE_SHAPE`): it is evaluated on its own, only for transfers sent by its owner. See [Rule sharing](#rule-sharing).
   **Fee rules (`o8`) are scoped to the sender** (`UNSCOPED_USER_RULE`, enforced at admission and at block apply): `o8` rules accumulate in one shared specification, so a rule writing `o8` must have exactly the top-level form `always ( (i12[t]:bv[384] = { #x<your pubkey> }:bv[384]) -> ( ... ) ).`, with the submitting account's own sender pubkey (case and leading zeros are ignored). Without that fence, one unconditional or total-form `o8` rule would levy its fee on every account, or override other accounts' fee rules. A rule whose guard names a different account is refused.
   **Rule syntax** (`RULE_FRAGMENT`, `TEMPORAL_REFERENCE`): every user rule, clause body and consensus revision is exactly one `always ( ... ).` unit, checked at admission and again at block apply, including for rules offered, accepted or routed as clauses.
@@ -619,12 +662,12 @@ Registration also needs the engine to build the clause and step it once. A claus
 | `reserved_domains` | does not write consensus-owned streams, read mocked inputs, or touch reserved inputs |
 | `registry_collision` | whether you already hold a clause on this stream (accepting **replaces** it), and who else holds one |
 | `bv_widths` | the same stream declared at two bitvector widths, compared statically so the live interpreter's typing is never touched |
-| `compile` | the clause builds as `always ( <body> ).` in a policy worker |
+| `compile` | the clause builds as `always ( <body> ).` in a policy worker: `ok`, `conflict` (the clause text does not build) or `unknown` (no verdict) — see below |
 | `unrealizable` | `clean` (empty core), `conflict` (with the clashing conjuncts in `core`) or `unknown` (no verdict) — see below |
 
 Because each account's clause is evaluated on its own, clauses of different accounts never conflict, which is what makes `registry_collision` a decidable question rather than a guess.
 
-**Contradictions.** The `unrealizable` layer runs tau-lang's `unsat_core` on the same `always ( <body> ).` spec, in the same policy worker pool and under the same one-at-a-time gate as `compile`. This pool serves only the conflict check, so the check never touches the admission worker. It runs also when the clause does not build, because the core then names the conjuncts that make it fail. An empty core gives `clean`. A non-empty core gives `conflict` and lists the conjuncts that cannot hold together. No verdict, a lost or timed-out worker or a busy gate gives `unknown`, never `clean`. When the clause does not build and the core is empty, the `clean` detail says that the compile error has another cause. The layer shows each warning of the engine in its detail. With a non-empty core, a warning means that the core may not be minimal. With `TAU_FORCE_TEST=1`, the mock evaluator has no engine, so the layer is `unknown`.
+**Contradictions.** The `unrealizable` layer runs tau-lang's `unsat_core` on the same `always ( <body> ).` spec, in the same policy worker pool and under the same one-at-a-time gate as `compile`. This pool serves only the conflict check, so the check never touches the admission worker. It runs also when the clause does not build, because the core then names the conjuncts that make it fail. An empty core gives `clean`. A non-empty core gives `conflict` and lists the conjuncts that cannot hold together. No verdict, a lost or timed-out worker or a busy gate gives `unknown`, never `clean`. A `compile` or `unrealizable` layer with `"retry": true` has no verdict now, but a later call can give one. A missing core gets no `retry` only when the engine names a cause and each cause depends on the clause text alone: a parse, type, missing-type, argument, stream, unknown-character-class or unsupported-operation error, or an unsatisfiable spec. A limit, a solver error, an internal error or a warning of the engine gives `retry`. The `compile` layer uses the same rule for a clause that does not build. Such a clause gives `conflict` when each cause of the engine depends on the clause text alone, and also when the clause reads no input stream. Each other cause gives `unknown` with `retry`. The node caches each report until the offer, its status, the rules or the clause registry change. It does not cache a report that has a layer with `retry`, with one exception: when each such layer comes from a timeout of the policy worker, the node keeps the report for five minutes, so that repeated calls for one slow offer do not start the same slow check again. When the clause does not build and the core is empty, the `clean` detail says that the compile error has another cause. The layer shows each warning of the engine in its detail. With a non-empty core, a warning means that the core may not be minimal. With `TAU_FORCE_TEST=1`, the mock evaluator has no engine, so the layer is `unknown`.
 
 ### State-hash binding
 
@@ -729,12 +772,30 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  and a retry is reasonable. The compile also cannot run while the Tau engine of the
+  node is not ready. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
   head changes during admission, and the sequence number or the balance of the sender
-  does not fit the new head. This admission adds no row in that case.
+  does not fit the new head. This admission adds no row in that case. A new block with
+  the same rules keeps the check of a rule text. When a block changes the rules, or a
+  reorg switches the node to another branch during the check, the node checks the
+  transaction again, at most 3 times. After that, it gives `ADMISSION_UNAVAILABLE`.
+  The repeated checks get only the time that the first check leaves of
+  `TAU_ADMISSION_BUDGET`. In the first check, each step has the full budget. A reorg
+  first replays the new branch. This can take long, and rules get their normal check in
+  that time. Then it switches the node to the new branch, which is short. In that short
+  time, a user rule (operation `"0"`) that registers no policy clause gets
+  `ADMISSION_UNAVAILABLE`. Send it again.
   `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
   evaluator of this node and a full-width evaluator does not refuse it.
   `TX_REJECTED` for a refused step means that both refuse it.
+- After a reorg, the node checks the transactions of the lost branch again on the new
+  tip, with the rule checks of `sendtx`. It drops a transaction whose rule fails there,
+  or whose rule it cannot check at that time. `gettxstatus` gives the code of the drop.
+  When another reorg switches the node at that time, the check of a user rule waits for
+  the end of the switch. All these waits of one restore take at most 10 minutes together.
+  The time of the checks does not count.
+  The check runs on its own thread after the reorg, so the sync and the block
+  production do not wait for it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.
@@ -800,7 +861,9 @@ while `sendtx` admits it, the success `data` also has `status: "confirmed"`,
   `admissible: null` and `fee_checked: false`, `checks_skipped` names
   `tau_eval` and `fee_limit`, and `note` says that the fee check was skipped.
   Use it as the pre-flight before asking a user to sign; `gettxstatus` is the
-  post-flight.
+  post-flight. This form also takes a draft, a transaction with no `signature`
+  key. Then `checks_skipped` also names `signature`, and the answer has no
+  `tx_hash`, because the hash covers the signature.
 - **`checktx estimate <json_payload>`** — the same dry-run with the Tau steps,
   in an isolated admission context. It returns `estimated_fee` for every
   fee-bearing type, whatever `fee_limit` the payload carries, and `admissible`
@@ -831,12 +894,13 @@ A block header carries `block_number` (0-indexed height), `previous_hash`, `time
 # fast unit suite (Trio; disable the asyncio plugin)
 ./venv/bin/python3 -m pytest -p no:asyncio
 
-# with the real Tau engine, point at the native bindings
-PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind \
-  ./venv/bin/python3 -m pytest -p no:asyncio
+# one test file with the real Tau engine of venv/
+TAU_FORCE_TEST=0 ./venv/bin/python3 -m pytest -p no:asyncio tests/test_engine_loader.py
 ```
 
-CI builds tau-lang and runs the consensus suite against the real engine ([.github/workflows/ci.yml](.github/workflows/ci.yml)). The full suite in a single process can hit a known pre-existing native segfault under sustained Tau use; run per-file if you see it.
+Make the folder `venv` with `./scripts/engine_venv.sh`. The tests that need the real engine are skipped when no engine is installed. To test a local tau-lang build, see [Build the engine from source](#build-the-engine-from-source).
+
+CI installs the pinned engine in the Docker image and runs the consensus suite against it ([.github/workflows/ci.yml](.github/workflows/ci.yml)). The full suite in a single process can hit a known pre-existing native segfault under sustained Tau use; run per-file if you see it.
 
 **Key components:** `server.py` (TCP/WS server), `tau_manager.py` + `tau_native.py` (Tau engine lifecycle/IPC), `commands/` (RPC handlers incl. `sendtx`, `createblock`), `consensus/` (engine, governance, fees, admission), `chain_state.py` (balances/sequences/rebuild), `network/` (libp2p service, DHT, gossip), `db.py` (SQLite), `block.py`, `config.py`, `rules/` (built-in transfer-validation Tau rules), `scripts/gen_genesis.py`, `tests/`.
 

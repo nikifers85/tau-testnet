@@ -446,7 +446,27 @@ def screen_shared_rule_budget(
     )
 
 
-def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
+class TipKeyModes(NamedTuple):
+    """The tip modes that decide which input streams a user_tx may feed."""
+
+    eligibility_mode: str
+    slots_active: bool
+
+    @classmethod
+    def read(cls, tip_view: Optional[TipAdmissionView]) -> "TipKeyModes":
+        # One read for each transaction: a block can commit between two reads.
+        # getattr: a caller of only the static screens may pass no tip view.
+        return cls(getattr(tip_view, "eligibility_mode", ""), approval_slots_active(tip_view))
+
+    def reserved_operation_keys(self) -> tuple:
+        return tau_defs.reserved_operation_keys(
+            self.eligibility_mode, approval_slots_active=self.slots_active
+        )
+
+
+def validate_user_tx_reserved_domains(
+    tx: Dict, tip_view: TipAdmissionView, key_modes: Optional[TipKeyModes] = None
+) -> AdmissionResult:
     """
     Ensure user_tx does not interact with governance fields or reserved domains.
     """
@@ -477,16 +497,13 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
 
     # Which operation keys are reserved depends on the eligibility mode in force
     # (i13 only under tau_validator_set) and on whether approval slots have been
-    # activated (i18..i25 only then). getattr keeps the legacy contract where
-    # callers that only exercise the static screens may pass no tip view at all.
+    # activated (i18..i25 only then).
     #
     # The slot reservation is what makes a co-signature unforgeable: without it a
     # sender could put "18" in `operations` and write their own approval.
-    slots_active = approval_slots_active(tip_view)
-    reserved_ops = tau_defs.reserved_operation_keys(
-        getattr(tip_view, "eligibility_mode", ""),
-        approval_slots_active=slots_active,
-    )
+    if key_modes is None:
+        key_modes = TipKeyModes.read(tip_view)
+    reserved_ops = key_modes.reserved_operation_keys()
 
     for key, val in operations.items():
         if not str(key).isdigit():
@@ -523,7 +540,8 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
             return routing
 
         rejection = screen_user_rule_text(
-            rule_text, tip_view.eligibility_mode, slots_active, tx.get("sender_pubkey")
+            rule_text, key_modes.eligibility_mode, key_modes.slots_active,
+            tx.get("sender_pubkey"),
         )
         if rejection:
             return format_error(
@@ -624,6 +642,8 @@ def _tip_effective_spec_texts():
         pass
     try:
         for row in db.load_rule_clauses() or []:
+            if tau_defs.is_setting_index(int(row["target_stream"])):
+                continue
             texts.append(
                 (clause_corpus_label(str(row["acceptor_pubkey"]), row["target_stream"]),
                  row["clause_body"])
@@ -803,9 +823,7 @@ def validate_consensus_rule_update_payload(tx: Dict, tip_view: TipAdmissionView)
 
     return success({"update_id": update_id.hex()})
 
-def stage_and_validate_consensus_revisions(
-    tx: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True
-) -> AdmissionResult:
+def stage_and_validate_consensus_revisions(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
     """
     Structural and isolated-compile checks for a consensus_rule_update payload.
 
@@ -826,8 +844,7 @@ def stage_and_validate_consensus_revisions(
       2. warn-only shadowing check on reserved consensus streams,
       3. HARD reject of revisions reading apply-time-mocked inputs (i2/i3/i4),
       4. per-revision preprocessing (syntax shape, normalization),
-      5. isolated staging compile against current consensus rules, skipped when
-         `compile_rules` is False.
+      5. isolated staging compile against current consensus rules.
     """
     revisions = tx["rule_revisions"]
 
@@ -876,11 +893,14 @@ def stage_and_validate_consensus_revisions(
     # forever and hang the governance submit — the same vector issue #24 fixed
     # for user op-"0" rules, which had been left live on this path.
     #
-    # Skip if the live Tau interpreter isn't ready (early boot, test fixtures
-    # without native bindings): admission stays available and the
-    # activation-height compile in apply_block remains the correctness backstop.
+    # Only the test switch admits a revision that no compile checked.
     import tau_manager
-    if compile_rules and tau_manager.tau_ready.is_set():
+    if not tau_manager.tau_ready.is_set() and not tau_manager.is_force_test_enabled():
+        return format_error(
+            "Consensus update staging compile could not be run: Tau is not ready.",
+            code="ADMISSION_UNAVAILABLE",
+        )
+    if tau_manager.tau_ready.is_set():
         timeout = tau_native.admission_compile_timeout()
         try:
             err = tau_native.compile_revisions_isolated_subprocess(
@@ -1132,6 +1152,14 @@ def _screen_guard_domains(body: str) -> Optional[str]:
     return _screen_clause_widths_and_structure(body)
 
 
+def _policy_budget_error(tip_view: TipAdmissionView, sender: str, body: str) -> Optional[str]:
+    """The account comparison limit for the direct doors, which write part 1."""
+    from consensus import sender_policy
+
+    return sender_policy.policy_budget_error(
+        tip_view.clause_for, sender, tau_defs.DEFAULT_POLICY_PART, body)
+
+
 def _rule_change_refusal(
     tip_view: TipAdmissionView, sender: str, kind: int
 ) -> Optional[AdmissionResult]:
@@ -1140,6 +1168,14 @@ def _rule_change_refusal(
     from consensus import sender_policy
     from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
+    choice = sender_policy.rule_change_judges(
+        tip_view.clause_for, sender, kind, tau_defs.DEFAULT_POLICY_PART)
+    if choice.status == sender_policy.JUDGE_WAIT:
+        return format_error(
+            "No rule judges this change: send it as a rule-change request, which "
+            f"releases after {tau_defs.RULE_CHANGE_DELAY_BLOCKS} blocks.",
+            code="RULE_CHANGE_NEEDS_APPROVAL",
+        )
     try:
         blocked, detail = sender_policy.rule_change_blocked(
             tip_view.clause_for, sender, kind, tip_view.next_block_timestamp,
@@ -1215,6 +1251,10 @@ def validate_rule_offer_decision_payload(
     domain_error = _screen_clause_domains(body)
     if domain_error:
         return _admission_from_domain_error(domain_error)
+
+    budget_error = _policy_budget_error(tip_view, decision.actor_pubkey, body)
+    if budget_error:
+        return format_error(budget_error)
 
     refusal = _rule_change_refusal(
         tip_view, decision.actor_pubkey, tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
@@ -1299,6 +1339,10 @@ def validate_o5_clause_routing(
     sender_n = sender.strip().lower()
 
     revoking = is_neutral_clause_body(body, tau_defs.USER_POLICY_STREAM_INDEX)
+    if not revoking:
+        budget_error = _policy_budget_error(tip_view, sender_n, body)
+        if budget_error:
+            return format_error(f"o5 policy rule rejected: {budget_error}")
     refusal = _rule_change_refusal(
         tip_view, sender_n,
         tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY if revoking
@@ -1332,7 +1376,7 @@ def _approvals_inactive_error() -> AdmissionResult:
 
 
 def validate_approval_request_payload(
-    tx: Dict, tip_view: TipAdmissionView
+    tx: Dict, tip_view: TipAdmissionView, key_modes: Optional[TipKeyModes] = None
 ) -> AdmissionResult:
     """Screens for parking a transfer pending co-signatures.
 
@@ -1340,9 +1384,13 @@ def validate_approval_request_payload(
     blocks this amount: that needs a Tau evaluation, which happens on the sendtx
     path where the per-transfer step already runs. This function is the
     deterministic, Tau-free part, and it is shared with block apply through
-    `validate_request_shape`.
+    `validate_request_shape`. `key_modes` is the caller's own read of the tip.
     """
-    if not approval_slots_active(tip_view):
+    if key_modes is None:
+        slots_active = approval_slots_active(tip_view)
+    else:
+        slots_active = key_modes.slots_active
+    if not slots_active:
         return _approvals_inactive_error()
 
     request = parse_approval_request(tx)
@@ -1479,8 +1527,12 @@ def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Opti
     from consensus import sender_policy
 
     sender = request.sender_pubkey
+    new_body = (clause_body_v1(request.rule_text)
+                if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
+                else request.body)
     state_error = sender_policy.rule_change_state_error(
-        tip_view.clause_for, sender, request.kind, request.part)
+        tip_view.clause_for, sender, request.kind, request.part, new_body,
+        request.escape)
     if state_error:
         return state_error
     if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
@@ -1766,14 +1818,15 @@ def validate_expire_at_height(payload: Dict, tip_view: TipAdmissionView) -> Opti
 
 
 def validate_mempool_admission(
-    payload: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True
+    payload: Dict, tip_view: TipAdmissionView, *,
+    key_modes: Optional[TipKeyModes] = None,
 ) -> AdmissionResult:
     """
     Primary Orchestrator Endpoint for Network Admission logic.
     Delegates dynamic logic independently based cleanly on `tx_type` exclusively.
 
-    `compile_rules=False` skips the one subprocess compile this path can spawn;
-    every other check still runs.
+    `key_modes` is the caller's own read of the tip, so the caller screens
+    its custom inputs with the same reserved keys.
     """
     tx_type = payload.get("tx_type", "user_tx")
     
@@ -1785,16 +1838,14 @@ def validate_mempool_admission(
         return expiry_error
 
     if tx_type == "user_tx":
-         return validate_user_tx_reserved_domains(payload, tip_view)
+         return validate_user_tx_reserved_domains(payload, tip_view, key_modes)
          
     elif tx_type == "consensus_rule_update":
          phase_1_eval = validate_consensus_rule_update_payload(payload, tip_view)
          if not phase_1_eval.is_valid:
               return phase_1_eval
               
-         phase_2_eval = stage_and_validate_consensus_revisions(
-             payload, tip_view, compile_rules=compile_rules
-         )
+         phase_2_eval = stage_and_validate_consensus_revisions(payload, tip_view)
          if not phase_2_eval.is_valid:
               return phase_2_eval
               
@@ -1814,7 +1865,7 @@ def validate_mempool_admission(
          return validate_rule_offer_decision_payload(payload, tip_view, accept=False)
 
     elif tx_type == TX_TYPE_APPROVAL_REQUEST:
-         return validate_approval_request_payload(payload, tip_view)
+         return validate_approval_request_payload(payload, tip_view, key_modes)
 
     elif tx_type == TX_TYPE_TRANSFER_VOTE:
          return validate_transfer_vote_payload(payload, tip_view)

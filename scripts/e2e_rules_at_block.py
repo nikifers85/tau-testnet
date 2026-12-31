@@ -9,6 +9,9 @@ separate worker, never from stored text:
   1. tip and EARLIER blocks: after `o26 = 7 && o27 = 9` (block h1) and
      `o26 = 3` (block h2), the tip runs o26 = 3 and o27 = 9; block h1 still
      answers o26 = 7; the block before h1 answers neither;
+     An account with an account-wide authority rule and one of its own on policy
+     part 2 shows, for every part and rule, who must approve a change and after
+     how many blocks it runs without them, as main's own RPCs say;
   2. restart: the same block hashes give the same text, sha256 and
      spec_revision after the node is stopped and started again;
   3. reorganisation over real p2p delivery: node1 commits `o26 = 5` in block A
@@ -113,7 +116,7 @@ def provision(root, overlay=False):
                 shutil.copy2(src, dst)
         os.makedirs(os.path.join(tree, "data"), exist_ok=True)
     cmd = [h.PYTHON, "scripts/gen_genesis.py", "--validator-privkey", keys["miner"]["sk"],
-           "--base-fee", str(h.BASE_FEE), "--network-id", h.NETWORK_ID, "--out", "data/genesis.json"]
+           "--base-fee", str(h.BASE_FEE), "--network-id", h.NETWORK_ID, "--approval-slots", "--out", "data/genesis.json"]
     for name, k in keys.items():
         if name != "miner":
             cmd += ["--account", f"{k['pk']}:{h.FUNDS}"]
@@ -173,6 +176,103 @@ class Rules(h.Signer):
                    "expire_at_height": tip + 1000, "fee_limit": "100000",
                    "kind": 1, "part": part, "approvers": {}, "rule_text": text}
         return self.submit(node, self.sign(name, payload))
+
+
+    def rule_change(self, node, name, kind, text, approvers, *, escape=None, **scope):
+        """A rule change with approvers: `part=` for a policy part, `chain=` for
+        an authority rule. Returns the answer and the request's id."""
+        from consensus.approvals import parse_rule_change_request
+        seq, tip = self._envelope(node, name)
+        payload = self.tx.build_rule_change_request_tx(
+            sender_pubkey=self.pk(name), sequence_number=seq,
+            expiration_time=int(time.time()) + 3600, expire_at_height=tip + 1000,
+            kind=kind, rule_text=text, fee_limit="100000", escape_blocks=escape,
+            approvers={slot: self.pk(who) for slot, who in approvers.items()}, **scope)
+        res = self.submit(node, self.sign(name, payload))
+        return res, parse_rule_change_request(payload).request_id.hex()
+
+    def vote(self, node, name, rid):
+        seq, tip = self._envelope(node, name)
+        return self.submit(node, self.sign(name, self.tx.build_transfer_vote_tx(
+            sender_pubkey=self.pk(name), sequence_number=seq, request_id=rid,
+            expiration_time=int(time.time()) + 3600, expire_at_height=tip + 1000,
+            approve=True)))
+
+
+def approver_rule(slot, key):
+    return (f"always ( (i{slot}[t]:bv[384] = {{ #x{key} }}:bv[384]) ? "
+            "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
+
+
+def needed(change):
+    return (change.get("needs"), [j.get("name") for j in change.get("judged_by") or []],
+            change.get("releases_after_blocks"))
+
+
+def registry_of(node, address, ref=None):
+    return (rules(node, ref, address).get("data") or {}).get("registry") or {}
+
+
+def scenario_approver_rules(node, sg, seen, pad1):
+    """An account with an account-wide R1 and an R1 of its own on part 2 (main
+    #334): the view names every judge of every change, as main's own
+    `getapprovalslots` and `getruleoffers` do, and an earlier block still
+    answers with the rules it had."""
+    say("1b. authority chains per part")
+    seen["before_chains"] = node.head()["block_hash"]
+    res, _ = sg.rule_change(node, "pad1", 4, approver_rule(19, sg.pk("pad2")), {})
+    check("pad1: an account-wide R1", ok(res), json.dumps(res)[:300])
+    check("mined", produce(node, node.height() + 1))
+    res, rid = sg.rule_change(node, "pad1", 4, approver_rule(18, sg.pk("miner")),
+                              {19: "pad2"}, chain=2, escape="never")
+    check("pad1: an R1 of part 2, delay never", ok(res), json.dumps(res)[:300])
+    check("mined", produce(node, node.height() + 1))
+    waiting = registry_of(node, pad1)
+    check("while it waits for pad2, the view lists the request with its chain and no R1 of part 2",
+          [(r["part"], r["chain"], r["status"]) for r in waiting.get("rule_change_requests") or []
+           if r["request_id"] == rid] == [(None, 2, 0)]
+          and [c["chain"] for c in waiting.get("authority_chains") or []] == [0],
+          waiting.get("rule_change_requests"))
+    check("pad2 approves", ok(sg.vote(node, "pad2", rid)))
+    check("mined", produce(node, node.height() + 1))
+    reg = registry_of(node, pad1)
+    parts = {p["part"]: needed(p["change"]) for p in reg.get("policy_parts") or []}
+    check("part 1 needs the account-wide R1; part 2 needs its own R1 and the account-wide R1",
+          parts == {1: ("approval", ["account-wide R1"], 1000),
+                    2: ("approval", ["part 2 R1", "account-wide R1"], 1000)}, parts)
+    chains = {(c["chain"], r["level"]): needed(r["change"])
+              for c in reg.get("authority_chains") or [] for r in c["rules"]}
+    check("each authority rule with its judges and its delay",
+          chains == {(0, 1): ("approval", ["account-wide R1"], 1000),
+                     (2, 1): ("approval", ["part 2 R1", "account-wide R1"], "never")}, chains)
+    empty = reg.get("empty_parts") or {}
+    check("an empty part can be filled with the account-wide R1's approval only",
+          empty.get("parts") == [3, 4, 5, 6, 7, 8]
+          and needed(empty["change"]) == ("approval", ["account-wide R1"], 1000), empty)
+    mains = {}
+    for kind, flag, scope, mine in (
+            [(1, "--part", p, v) for p, v in parts.items()]
+            + [(2 + 2 * level, "--chain", chain, v) for (chain, level), v in chains.items()]):
+        told = node.rpc(f"getapprovalslots {pad1} --kind {kind} {flag} {scope}").get("data") or {}
+        mains[f"{kind} {flag} {scope}"] = ([j.get("name") for j in told.get("judges") or []], mine[1])
+    check("the judges are the ones main's own getapprovalslots names, for each change",
+          mains and all(a == b for a, b in mains.values()), mains)
+    offers = node.rpc(f"getruleoffers {pad1} all").get("data") or {}
+    check("bodies and delays are the ones main's own getruleoffers lists",
+          {(r["chain"], r["level"]): (r["body"], r["escape_blocks"])
+           for r in offers.get("authority_rules") or []}
+          == {(c["chain"], r["level"]): (r["body"], r["change"]["releases_after_blocks"])
+              for c in reg["authority_chains"] for r in c["rules"]}
+          and {p["part"]: (p["body"], p["escape_blocks"]) for p in offers.get("policy_parts") or []}
+          == {p["part"]: (p["body"], p["change"]["releases_after_blocks"])
+              for p in reg["policy_parts"]}, offers.get("authority_rules"))
+    check("the stored delay is not listed as a rule", reg.get("other_clauses") == [], reg.get("other_clauses"))
+    seen["chains_block"] = node.head()["block_hash"]
+    SEEN_REG["chains"] = (parts, chains)
+    old = registry_of(node, pad1, seen["before_chains"])
+    check("at the block before them: two parts, no authority rule, a change is immediate",
+          old.get("source") == "folded" and old.get("authority_chains") == []
+          and [needed(p["change"]) for p in old["policy_parts"]] == [("immediate", [], None)] * 2, old)
 
 
 def rules(node, ref=None, *extra):
@@ -310,22 +410,21 @@ def scenario_account(node, sg, seen):
     check("getrules <author>: exactly the author's two rules, no registry rule",
           [r.get("rule_text") for r in mine.get("revisions") or []] == [U1, U2]
           and (mine.get("registry") or {}).get("available") is True
-          and (mine.get("registry") or {}).get("top") == 0
-          and (mine["registry"]["chain"][0].get("rule") is None), mine.get("registry"))
+          and mine["registry"].get("policy_parts") == []
+          and mine["registry"].get("authority_chains") == [], mine.get("registry"))
     theirs = rules(node, None, pad1).get("data") or {}
-    r0 = ((theirs.get("registry") or {}).get("chain") or [{}])[0]
-    check("getrules <pad1>: no shared-spec rule; its o5 policy is R0, judged by nothing",
-          theirs.get("revisions") == [] and r0.get("name") == "R0"
-          and " ".join(((r0.get("rule") or {}).get("body") or "").split())
-          and r0.get("judged_by") is None, theirs.get("registry"))
+    r0 = ((theirs.get("registry") or {}).get("policy_parts") or [{}])[0]
+    check("getrules <pad1>: no shared-spec rule; its o5 policy is part 1, changed at once",
+          theirs.get("revisions") == [] and r0.get("part") == 1 and (r0.get("body") or "").strip()
+          and needed(r0.get("change") or {}) == ("immediate", [], None), theirs.get("registry"))
     EVIDENCE["pad1_registry"] = theirs.get("registry")
     old = (rules(node, seen["b1"]["block_hash"], pad1).get("data") or {}).get("registry") or {}
     check("at a block before the policy: the registry is folded, checked against the root "
-          "recorded for that block, and pad1 has no R0 yet",
+          "recorded for that block, and pad1 has no policy yet",
           old.get("available") is True and old.get("source") == "folded"
-          and old["chain"][0].get("rule") is None, old)
+          and old.get("policy_parts") == [], old)
     seen["policy_block"] = node.head()
-    SEEN_REG["pad1"], SEEN_REG["r0"] = pad1, (r0.get("rule") or {}).get("sha256")
+    SEEN_REG["pad1"], SEEN_REG["r0"] = pad1, r0.get("sha256")
     # A second policy part (main e01457b), set through a request that names it.
     res = sg.policy_part(node, "pad1", PART_TWO, 2)
     check("pad1 policy part 2: admitted", ok(res), json.dumps(res)[:400])
@@ -343,6 +442,7 @@ def scenario_account(node, sg, seen):
     check("at the block before part 2: one part, folded and checked against that block's root",
           one.get("available") is True and one.get("source") == "folded"
           and [p.get("part") for p in one.get("policy_parts") or []] == [1], one.get("policy_parts"))
+    scenario_approver_rules(node, sg, seen, pad1)
     everything = rules(node).get("data") or {}
     genesis = [(r.get("status"), (r.get("implied") or {}).get("value"), r.get("enforced"),
                 (r.get("implied") or {}).get("reason"))
@@ -408,26 +508,40 @@ def wallet_reads(author_answer, parts_answer):
           == [p["body"] for p in (parts_answer.get("registry") or {}).get("policy_parts") or []]
           and len(shown_parts["parts"]) == 2 and "every one of its 2 policy parts" in shown_parts["partsRule"],
           shown_parts["partsRule"])
+    check("the wallet says who must approve a change to each part",
+          [p["change"] for p in shown_parts["parts"]] == [
+              "A change needs the approval of account-wide R1; without it, it takes effect "
+              "after 1000 blocks.",
+              "A change needs the approval of part 2 R1 and account-wide R1; without it, it "
+              "takes effect after 1000 blocks."], [p["change"] for p in shown_parts["parts"]])
     EVIDENCE["wallet_shows"] = {"author": [(r["label"], r["status"]) for r in shown_author["rules"]],
-                                "parts": shown_parts["partsRule"]}
+                                "parts": shown_parts["partsRule"],
+                                "changes": [p["change"] for p in shown_parts["parts"]]}
 
 
 SEEN_REG = {}
 
 
 def check_registry_history(node, seen, label):
-    """The policy block is an earlier block by now: R0 must come from the fold."""
+    """The policy block is an earlier block by now: part 1 must come from the fold."""
     reg = (rules(node, seen["policy_block"]["block_hash"], SEEN_REG["pad1"]).get("data")
            or {}).get("registry") or {}
-    check(f"{label}: pad1's R0 at the block that set it, folded and root-checked",
+    check(f"{label}: pad1's part 1 at the block that set it, folded and root-checked",
           reg.get("available") is True and reg.get("source") == "folded"
-          and ((reg.get("chain") or [{}])[0].get("rule") or {}).get("sha256") == SEEN_REG["r0"]
+          and [p.get("sha256") for p in reg.get("policy_parts") or []] == [SEEN_REG["r0"]]
           and str(reg.get("checked_against", "")).startswith("the block header's state_hash "),
           reg)
     before = (rules(node, seen["b1"]["block_hash"], SEEN_REG["pad1"]).get("data")
               or {}).get("registry") or {}
-    check(f"{label}: and no R0 at the block before it",
-          before.get("available") is True and before["chain"][0].get("rule") is None, before)
+    check(f"{label}: and no policy at the block before it",
+          before.get("available") is True and before.get("policy_parts") == [], before)
+    chained = registry_of(node, SEEN_REG["pad1"], seen["chains_block"])
+    check(f"{label}: at the block that set its authority rules, the same judges and delays",
+          chained.get("available") is True and chained.get("source") == "folded"
+          and ({p["part"]: needed(p["change"]) for p in chained["policy_parts"]},
+               {(c["chain"], r["level"]): needed(r["change"])
+                for c in chained["authority_chains"] for r in c["rules"]}) == SEEN_REG["chains"],
+          chained)
 
 
 def answer_key(res):

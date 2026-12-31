@@ -4,7 +4,7 @@ Usage: ``getrules [<address>|all] [<block_hash>|<height>] [full]``
 
 Defaults: every rule, the canonical tip, the rules-only replay. With an address
 the per-rule list is narrowed to the rules that account submitted and its
-registry clauses (o5 policy and authority chain) are added.
+own rules (policy parts, authority chains, escape delays) are added.
 
 Computed from the committed journal, not read from a node-local record; see
 ``rules_view``. A block that is not on the canonical chain answers

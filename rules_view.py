@@ -1006,42 +1006,90 @@ def _attribute(revisions, genesis_hash, carrier_blocks=()) -> list:
     return not_taken
 
 
-def _chain_of(address, clauses) -> dict:
-    """R0 (the o5 policy) to R(top) for one account, with the judge of each, and
-    the account's policy parts: a transfer passes only if every part allows it.
-    Part 1 is R0; parts 2..N are clauses of their own in the same registry."""
+def _change(clause_for, address, kind, scope) -> dict:
+    """What a change of `kind` to `scope` (the part, or the chain for kinds 4+)
+    needs, from main's own `rule_change_judges` and `escape_delay`, so the view
+    never re-states main's rules:
+
+    - ``approval``: every rule in ``judged_by`` must allow it;
+    - ``wait``: nothing judges it, it runs after the delay and can be cancelled;
+    - ``immediate``: the account has no authority rule at all.
+
+    ``releases_after_blocks`` is when it runs without approvals ("never", or
+    null when it runs at once)."""
     import tau_defs
-    part_of = getattr(tau_defs, "policy_part", None)
-    levels, parts, other = {}, {}, []
-    for (acceptor, stream), body in sorted(clauses.items()):
-        if acceptor != address:
-            continue
-        item = {"stream": int(stream), "body": body or "", "sha256": _sha(body or "")}
-        part = part_of(int(stream)) if part_of else (
-            1 if int(stream) == tau_defs.USER_POLICY_STREAM_INDEX else None)
-        if int(stream) == tau_defs.USER_POLICY_STREAM_INDEX:
-            levels[0] = item
-        elif tau_defs.authority_level(int(stream)) is not None:
-            levels[tau_defs.authority_level(int(stream))] = item
-        elif part is None:
-            other.append(item)
+    from consensus import sender_policy
+    choice = sender_policy.rule_change_judges(clause_for, address, kind, scope)
+    needs = {sender_policy.JUDGE_PRESENT: "approval", sender_policy.JUDGE_WAIT: "wait",
+             sender_policy.JUDGE_NONE: "immediate"}.get(choice.status, "invalid")
+    after = None
+    if needs in ("approval", "wait"):
+        blocks = sender_policy.escape_delay(clause_for, address, kind, scope)
+        after = tau_defs.ESCAPE_NEVER if blocks is None else int(blocks)
+    return {"needs": needs,
+            "judged_by": [{"chain": j.chain, "level": j.level, "name": j.name}
+                          for j in choice.judges],
+            "releases_after_blocks": after}
+
+
+def _account_rules(address, clauses) -> dict:
+    """The account's own rules, from the registry at one block: its policy
+    parts, the authority chain of the account and of each part, each with what a
+    change to it needs, and what filling an empty part needs."""
+    import tau_defs
+    from consensus import sender_policy
+    from consensus.rule_offers import clause_comparison_count
+    mine = {int(stream): body or "" for (acceptor, stream), body in clauses.items()
+            if acceptor == address}
+
+    def clause_for(who, stream):
+        return mine.get(int(stream)) if who == address else None
+
+    def item(stream):
+        return {"stream": stream, "body": mine[stream], "sha256": _sha(mine[stream])}
+
+    set_policy = tau_defs.RULE_CHANGE_KIND_SET_POLICY
+    parts, chains, other = {}, {}, []
+    for stream in sorted(mine):
+        part, slot = tau_defs.policy_part(stream), tau_defs.authority_slot(stream)
         if part is not None:
-            parts[part] = item
-    top = max([lv for lv in levels if lv > 0], default=0)
-    chain = []
-    for level in range(0, top + 1):
-        judge = min(level + 1, top) if top else None
-        chain.append({"level": level, "name": f"R{level}", "rule": levels.get(level),
-                      "judged_by": f"R{judge}" if judge else None})
-    # A change to any part is a change to the policy (kinds 1 to 3): R1 judges
-    # it when the account has an authority rule, reading the part on i2.
-    policy_parts = [{"part": part, **parts[part],
-                     "judged_by": "R1" if top else None,
-                     "judge_reads_part_on": "i2" if top else None}
-                    for part in sorted(parts)]
-    return {"top": top, "chain": chain, "policy_parts": policy_parts,
-            "transfer_passes_when": "every policy part allows it",
-            "other_clauses": other}
+            parts[part] = {"part": part, **item(stream),
+                           "change": _change(clause_for, address, set_policy, part)}
+        elif slot is not None:
+            chain, level = slot
+            chains.setdefault(chain, {})[level] = {
+                "level": level, "name": sender_policy.rule_name(chain, level), **item(stream),
+                "change": _change(clause_for, address, tau_defs.authority_kind("set", level),
+                                  chain)}
+        elif not tau_defs.is_setting_index(stream):
+            other.append(item(stream))
+    # Every part with neither a rule nor a chain answers alike.
+    empty = [p for p in range(tau_defs.DEFAULT_POLICY_PART, tau_defs.MAX_POLICY_PARTS + 1)
+             if p not in parts and p not in chains]
+    return {
+        "policy_parts": [parts[p] for p in sorted(parts)],
+        "authority_chains": [
+            {"chain": chain, "judges": ("every policy part, beside its own chain"
+                                        if chain == tau_defs.ACCOUNT_CHAIN
+                                        else f"policy part {chain}"),
+             "rules": [chains[chain][level] for level in sorted(chains[chain])]}
+            for chain in sorted(chains)],
+        "empty_parts": ({"parts": empty,
+                         "change": _change(clause_for, address, set_policy, empty[0])}
+                        if empty else {"parts": [], "change": None}),
+        "comparisons": {"used": sum(clause_comparison_count(p["body"]) for p in parts.values()),
+                        "limit": tau_defs.MAX_ACCOUNT_POLICY_COMPARISONS},
+        "transfer_passes_when": "every policy part allows it",
+        "other_clauses": other}
+
+
+def _request_scope(row) -> dict:
+    """A stored request names its part (kinds 1 to 3) or its chain (kinds 4+)
+    in one column; the answer names which."""
+    import tau_defs
+    names_part = tau_defs.kind_target(row["kind"])[0] == 0
+    return {**row, "part": row["part"] if names_part else None,
+            "chain": None if names_part else row["part"]}
 
 
 def state_in_header(block_hash) -> dict:
@@ -1099,8 +1147,8 @@ def _reset_against_header(revisions, slice_start) -> dict:
 
 
 def _registry(address, block_hash, height=None) -> dict:
-    """The account's own rules outside the shared spec: its o5 policy (R0) and
-    its authority chain R1..R4, with the rule that judges a change to each.
+    """The account's own rules outside the shared spec: its policy parts and its
+    authority chains, with the rules that judge a change to each and its delay.
 
     At the tip: the committed registry itself, the account's clauses read by
     key, with the root recorded when the head was committed. At an earlier
@@ -1143,7 +1191,7 @@ def _registry(address, block_hash, height=None) -> dict:
         return {"available": True, "as_of_block": block_hash, "source": "folded",
                 "root": computed, "checked_against": "the block header's state_hash "
                 + header["state_hash"],
-                **_chain_of(address, clauses),
+                **_account_rules(address, clauses),
                 "rule_change_requests": None,
                 "note": "folded from the changes recorded at each commit; its root is the "
                         "rule_clauses_root bound into the block header's state hash; "
@@ -1153,11 +1201,11 @@ def _registry(address, block_hash, height=None) -> dict:
     if (db.get_canonical_head_block() or {}).get("block_hash") != head:
         return {"available": False, "reason": "the tip moved during the read; retry"}
     try:
-        requests = db.account_rule_change_requests(address)
+        requests = [_request_scope(r) for r in db.account_rule_change_requests(address)]
     except Exception:
         requests = None
     return {"available": True, "as_of_block": head, "source": "committed registry",
-            "root": recorded, **_chain_of(address, clauses),
+            "root": recorded, **_account_rules(address, clauses),
             "rule_change_requests": requests,
             "note": "root is the registry root recorded when this block was committed "
                     "(null on a node that committed it before it recorded roots); "

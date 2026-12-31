@@ -15,6 +15,10 @@ tau-testnet --help
 
 `python -m tau_testnet_cli --help` is equivalent.
 
+This installs no Tau engine. To run a node with the real engine, make the
+environment with `./scripts/engine_venv.sh`: it also installs the CLI. See "Run
+from source" in [`README.md`](../README.md#run-from-source).
+
 `pip install -e .` is recommended during development. Wheel/sdist builds and
 the GHCR release workflow are documented in [packaging.md](packaging.md).
 
@@ -66,6 +70,8 @@ Error codes emitted by the node, by origin:
 | `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED`, `TX_TOO_LARGE`: the canonical JSON of the transaction is over the gossip cap of its type (`TAU_MAX_TX_BYTES_BY_TYPE` in `network/protocols.py`), so peers drop it. This check does not apply to a `user_tx`. |
 | `sendtx` fees & capacity | `FEE_LIMIT_TOO_LOW`, `FEE_RULE_ERROR`, `INSUFFICIENT_FUNDS`, `MEMPOOL_FULL`, `ESTIMATE_BUSY` (`checktx estimate` only) |
 | `sendtx` head change | `ADMISSION_UNAVAILABLE`: the chain head changed during admission, and the sequence number or the balance of the sender does not fit the new head. This admission adds no row. The same bytes can get `INVALID_SEQUENCE` or `INSUFFICIENT_FUNDS` until they fit the head. |
+| `sendtx` rule change | `ADMISSION_UNAVAILABLE`: a block changed the rules, or a reorg switched the node to another branch, while the node checked the rule text of the transaction. A reorg whose replay fails switches nothing, so it starts no new check. The node checks at most 3 times. The repeated checks get only the time that the first check leaves of `TAU_ADMISSION_BUDGET`. This admission adds no row. A new block with the same rules starts no new check. |
+| `sendtx` / `checktx estimate` during a reorg | `ADMISSION_UNAVAILABLE`: a reorg switches the node to another branch at this moment, and the check of a user rule (operation `"0"`) that registers no policy clause needs the state that changes. This time is short. The long replay before the switch refuses nothing. Send the rule again. The plain `checktx` and each other rule text keep their check. |
 | `sendtx` approval request | `APPROVAL_NOT_NEEDED`: the policy of the sender allows the transfer with no votes, so send it as an ordinary transfer. Only admission gives it, because block apply drops such a request. |
 | `sendtx` funds of a transfer | With isolated admission, `INSUFFICIENT_FUNDS` before the evaluation: the balance does not cover the transfers, and `details.required` has no fee. Only a `user_tx` with transfers and a `retractable_transfer` get this check. After the evaluation, the same error code covers the transfers and the estimated fee. |
 | Admission (`consensus/admission.py`) | `ADMISSION_TIMEOUT`, `ADMISSION_UNAVAILABLE`, `DUPLICATE_UPDATE`, `ALREADY_VOTED`, `UNSCOPED_USER_RULE`, `WIDTH_MISMATCH`, `RULE_WITH_TRANSFERS`, `MIXED_OUTPUT_RULE`, `CLAUSE_SHAPE`, `DUPLICATE_REQUEST`, `TOO_MANY_REQUESTS`, `NOT_AN_APPROVER`, `UNKNOWN_REQUEST`, `REQUEST_EXPIRED`, `REQUEST_RESOLVED`, `RULE_CHANGE_NEEDS_APPROVAL`, `INVALID_RULE_CHANGE_REQUEST`, `INVALID_RULE_CHANGE_CANCEL`, `NOT_REQUEST_SENDER` |
@@ -206,6 +212,21 @@ evaluated. `checks_skipped` holds `tau_eval` and `fee_limit`. The answer has no
 `estimated_fee`. A wallet that used "0" as `fee_limit` would get a refusal at
 submit.
 
+The plain form also takes a draft: a transaction with no `signature` key. A
+wallet can ask before the user confirms, and sign one time after that. The node
+runs each other check of the plain form.
+
+- `checks_skipped` also holds `signature`, in a success and in `details` of a
+  refusal.
+- The answer has no `tx_hash`. The hash covers the signature, so the hash of
+  the draft is not the hash of the signed transaction.
+- The size limit counts the signature that the draft does not have yet.
+- A `signature` key with a wrong, an empty or a null value gets a refusal.
+- `sendtx` and `checktx estimate` refuse a draft with `INVALID_PARAMS`.
+- A draft can name any key, so anybody can start the compile of a
+  `consensus_rule_update` for the key of a validator. The time limit and the rate
+  limit of `checktx` bound it.
+
 **Estimate form.** `checktx estimate <json_payload>` also runs the Tau steps,
 in an isolated admission context on its own single slot.
 
@@ -236,7 +257,8 @@ fee-bearing type. A fee-exempt type (an approval vote, a retract, a governance
 vote) runs no fee step. It gives `fee_checked: false`, `fee_limit` in
 `checks_skipped` (and `tau_eval` when no step ran), and a `note` that starts
 with `fee_exempt`. A refusal has `tau_evaluated`, `checks_skipped` and
-`fee_checked` in `details`, with the same meaning.
+`fee_checked` in `details`, with the same meaning. When the node checks the
+transaction again, the flags belong to the last check.
 
 `checktx` never gives `MEMPOOL_FULL`. A full mempool is a fact about the node
 now, not a verdict about the transaction.
@@ -547,35 +569,44 @@ and limits are in [approvals.md](approvals.md#guarding-policy-changes).
 tau-testnet policy guard set --key alice --file guard.tau --approver 18=<xpub>
 tau-testnet policy guard revoke --key alice
 tau-testnet policy guard show <address>
+tau-testnet policy guard set --key alice --part 2 --level 1 --escape never --file guard2.tau --approver 22=<apub>
 tau-testnet policy change request --key alice --kind set --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id>
-tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy change request --key alice --kind set --part 2 --escape never --file policy.tau --approver 19=<ypub>
 tau-testnet policy parts <address>
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
-`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1;
-`--level N` (1 to 4) sets or revokes a higher authority rule instead, and `guard
-show` lists every level present. `change request --kind` is `set`, `revoke` or
-`accept`. All request commands take `--body`
-in place of `--file`, `--fee`, `--expire-in N` (default 2000 blocks, so the
-1000-block time escape can apply), `--expire-at-height`, `--preview` (ask the node,
-send nothing) and `--dry-run`, and print the request id. `cancel` is feeless.
-They exit like the other transaction commands.
+`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1.
+`--level N` (1 to 8) sets or revokes a higher authority rule instead, and `--part N`
+(1 to 8) works on the chain of that policy part; without it the account-wide chain
+is meant. `guard show` lists every rule of every chain with its escape delay.
+`change request --kind` is `set`, `revoke` or `accept`, and `--part N` (default 1)
+names the policy part. `--escape N|never` (1 to 9000 blocks) on `guard set` and
+`change request` is the escape delay for later changes of the rule being written; a
+revoke takes none.
 
-The slots a change needs belong to the rule that judges it, which is not always the
-rule it replaces. Ask the node before declaring approvers:
+All request commands take `--body` in place of `--file`, `--fee`, `--expire-in N`,
+`--expire-at-height`, `--preview` (ask the node, send nothing) and `--dry-run`, and
+print the request id. Without `--expire-in` and `--expire-at-height`, a request
+expires after twice the delay in force, at least 2000 and at most 10000 blocks, so
+the time escape can apply. `cancel` is feeless. They exit like the other transaction
+commands.
+
+The slots a change needs belong to the rules that judge it, which are not always
+the rule it replaces. Ask the node before declaring approvers:
 
 ```bash
-tau-testnet approval slots <address> --kind K
-tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+tau-testnet approval slots <address> --kind 1 --part 2
+tau-testnet approval slots <address> --kind 4 --chain 1
+tau-testnet policy guard set --key alice --level 2 --file r2.tau --approver 18=<xpub>
 ```
 
 Without `--fee`, the commands ask the node for a fee estimate. If the node refuses
 the transaction at admission, they print `error: the node refused this transaction:
 <CODE message>`; the hint to give `--fee` appears only when the node produced no
-estimate. Levels, judges, escapes and a worked example are in
+estimate. Levels, judges, escape delays and worked examples are in
 [approvals.md](approvals.md#authority-chains).
 
 ## Retractable transfers
@@ -786,10 +817,14 @@ variables you set on the CLI are visible to `config` at module-import time.
 
 ```bash
 tau-testnet node docker-build                       # default tag: tau-testnet-standalone:latest
-tau-testnet node docker-build --jobs 8              # propagate to TAU_BUILD_JOBS
-tau-testnet node docker-build --tau-lang-ref my-fork
 tau-testnet node docker-build --image foo:dev --pull
+tau-testnet node docker-build --tau-lang-ref my-branch   # build the engine from source at this ref
+tau-testnet node docker-build --tau-lang-ref my-branch --jobs 8   # propagate to TAU_BUILD_JOBS
 ```
+
+Without `--tau-lang-ref`, the image installs the engine wheel that
+`requirements-engine.txt` pins, and the build takes a few minutes. A build from
+source can take more than 30 minutes.
 
 This is a thin wrapper around
 `docker build -f Dockerfile.standalone -t <image> [--build-arg …] .`

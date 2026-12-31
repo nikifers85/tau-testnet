@@ -105,24 +105,46 @@ def test_another_account_shows_what_a_transfer_from_it_must_pass():
     assert [p["body"] for p in s["parts"]] == [p["body"] for p in answer["registry"]["policy_parts"]]
     assert [p["sha256"] for p in s["parts"]] == [p["sha256"] for p in answer["registry"]["policy_parts"]]
     assert "every one of its 2 policy parts" in s["partsRule"]
-    assert all(p["change"].startswith("The account can change it alone") for p in s["parts"])
     assert s["rules"] == [] and s["notTaken"] == []
 
 
-def test_an_authority_chain_says_who_judges_each_change():
+def test_each_part_and_each_authority_rule_says_who_must_approve_a_change():
+    s = summary(fixture("account_two_policy_parts.json"))
+    after = "; without it, it takes effect after 1000 blocks."
+    assert [p["change"] for p in s["parts"]] == [
+        "A change needs the approval of account-wide R1" + after,
+        "A change needs the approval of part 2 R1 and account-wide R1" + after]
+    assert [(a["title"], a["change"]) for a in s["authority"]] == [
+        ("Authority rule: account-wide R1",
+         "A change needs the approval of account-wide R1 itself" + after),
+        ("Authority rule: part 2 R1",
+         "A change needs the approval of part 2 R1 itself and account-wide R1; "
+         "without it, it never takes effect.")]
+    assert s["authorityNote"].startswith("A change to a policy part needs its own authority rule")
+    assert s["emptyNote"] == ("Empty policy parts (3 to 8): A change needs the approval of "
+                              "account-wide R1" + after)
+
+
+def test_a_change_nothing_judges_says_that_it_waits_and_one_with_no_chain_that_it_runs_at_once():
     answer = fixture("account_two_policy_parts.json")
     reg = answer["registry"]
-    reg["top"] = 2
-    reg["chain"] = [{"level": 0, "name": "R0", "rule": reg["chain"][0]["rule"], "judged_by": "R1"},
-                    {"level": 1, "name": "R1", "rule": {"stream": 1, "body": "guard one", "sha256": "1" * 64}, "judged_by": "R2"},
-                    {"level": 2, "name": "R2", "rule": {"stream": 2, "body": "guard two", "sha256": "2" * 64}, "judged_by": "R2"}]
-    for p in reg["policy_parts"]:
-        p["judged_by"], p["judge_reads_part_on"] = "R1", "i2"
+    reg["authority_chains"] = [c for c in reg["authority_chains"] if c["chain"] == 2]
+    reg["policy_parts"][0]["change"] = {"needs": "wait", "judged_by": [],
+                                        "releases_after_blocks": 1000}
+    reg["empty_parts"] = {"parts": [3, 5, 6, 8], "change": reg["policy_parts"][0]["change"]}
     s = summary(answer)
-    assert [a["title"] for a in s["authority"]] == ["Authority rule R1", "Authority rule R2"]
-    assert s["authority"][0]["change"] == "A change needs the approval of R2."
-    assert s["authority"][1]["change"] == "A change to it is judged by R2 itself."
-    assert all(p["change"] == "A change needs the approval of R1." for p in s["parts"])
+    waits = ("No authority rule judges a change to it: it takes effect after 1000 blocks, "
+             "and can be cancelled before.")
+    assert s["parts"][0]["change"] == waits
+    assert s["emptyNote"] == "Empty policy parts (3, 5 to 6, 8): " + waits
+    reg["authority_chains"] = []
+    for part in reg["policy_parts"]:
+        part["change"] = {"needs": "immediate", "judged_by": [], "releases_after_blocks": None}
+    s = summary(answer)
+    assert all(p["change"] == "The account can change it alone, at once: it has no authority rule."
+               for p in s["parts"])
+    assert s["authority"] == [] and s["emptyNote"] == ""
+    assert s["authorityNote"] == "No authority rule: the account changes its policy alone."
 
 
 def test_no_verdict_says_why_and_a_rule_not_taken_is_listed_apart():
