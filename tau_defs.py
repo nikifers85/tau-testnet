@@ -215,8 +215,10 @@ def _is_int_in(value, low: int, high: int) -> bool:
 
 
 def _is_chain(chain) -> bool:
-    """The account-wide chain, or the chain of a send or a receive part."""
-    return _is_int_in(chain, ACCOUNT_CHAIN, MAX_POLICY_PARTS) or is_receive_part(chain)
+    """The account-wide chain, the chain of a send part or, once active, of a
+    receive part."""
+    return (_is_int_in(chain, ACCOUNT_CHAIN, MAX_POLICY_PARTS)
+            or (RECEIVE_PARTS_ACTIVE and is_receive_part(chain)))
 
 
 def authority_index(level: int, chain: int = ACCOUNT_CHAIN) -> int:
