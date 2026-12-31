@@ -87,6 +87,24 @@ needs_worker_fork = pytest.mark.skipif(
 )
 
 
+def pipe_size_unavailable() -> str | None:
+    """The call that reads the buffer size of a pipe and this platform lacks."""
+    try:
+        import fcntl
+    except ImportError:
+        return "fcntl"
+    if not hasattr(fcntl, "F_GETPIPE_SZ"):
+        return "fcntl.F_GETPIPE_SZ"
+    return None
+
+
+_MISSING_FOR_PIPE_SIZE = pipe_size_unavailable()
+needs_pipe_size = pytest.mark.skipif(
+    _MISSING_FOR_PIPE_SIZE is not None,
+    reason=f"the pipe buffer size cannot be read here: {_MISSING_FOR_PIPE_SIZE} is missing",
+)
+
+
 def tau_manager_threads() -> List[threading.Thread]:
     """Live threads that run `tau_manager.start_and_manage_tau_process`."""
     return [
@@ -245,6 +263,31 @@ def restore_genesis_reload_values(monkeypatch):
         monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "restore_thread: run the reorg mempool restore on its own thread, as a node does",
+    )
+
+
+@pytest.fixture(autouse=True)
+def inline_reorg_restore(monkeypatch, request):
+    """Run the reorg mempool restore inline: a test reads the mempool right
+    after the reorg, and its tearDown closes the database that the restore reads."""
+    import chain_state
+    if request.node.get_closest_marker("restore_thread") is None:
+        monkeypatch.setattr(chain_state._restore_worker, "submit", chain_state._restore_orphaned)
+    yield
+    idle = chain_state.wait_for_mempool_restore(timeout=60)
+    if not idle:
+        # Drop the open jobs, so the next test does not wait for them.
+        chain_state.stop_mempool_restore(timeout=5)
+    else:
+        # A node stop in a test is final. The next test needs a live worker.
+        chain_state.stop_mempool_restore(timeout=5, final=False)
+    assert idle, "the reorg mempool restore did not end"
+
+
 @pytest.fixture(autouse=True)
 def mock_consensus_for_unrelated_tests(monkeypatch, request):
     """Automatically allow block creation turns in non-consensus tests to avoid breaking mempool/faucet tests."""
@@ -345,17 +388,30 @@ class FakeEngine:
 @pytest.fixture
 def fake_engine(monkeypatch):
     """Install a FakeEngine under tau_manager's real (locking) comm paths."""
+    import tau_evaluator_state
     import tau_manager
 
     engine = FakeEngine()
     monkeypatch.setattr(tau_manager, "tau_direct_interface", engine)
     monkeypatch.setattr(tau_manager, "tau_test_mode", False)
     monkeypatch.setattr(tau_manager, "_rules_handler", None)
+    # The stream widths and the service state of an earlier interpreter in this
+    # process do not describe the fake one.
+    monkeypatch.setattr(tau_manager, "_evaluator_state",
+                        tau_evaluator_state.EvaluatorState())
+    monkeypatch.setattr(tau_manager, "_runtime_shrunk_streams", frozenset())
+    monkeypatch.setattr(tau_manager, "_current_prepared_spec", None)
     was_ready = tau_manager.tau_ready.is_set()
+    was_out_of_service = tau_manager.inprocess_out_of_service.is_set()
     tau_manager.tau_ready.set()
+    tau_manager.inprocess_out_of_service.clear()
     yield engine
     if not was_ready:
         tau_manager.tau_ready.clear()
+    if was_out_of_service:
+        tau_manager.inprocess_out_of_service.set()
+    else:
+        tau_manager.inprocess_out_of_service.clear()
 
 
 @pytest.fixture
@@ -411,16 +467,13 @@ def node_state(tmp_path, monkeypatch, fake_engine):
 
 
 @pytest.fixture()
-def temp_database(tmp_path) -> Iterator[str]:
+def temp_database(tmp_path, monkeypatch) -> Iterator[str]:
     """Provide a temporary SQLite database path and ensure cleanup."""
     original_path = config.STRING_DB_PATH
     db_path = tmp_path / "node.sqlite"
     config.set_database_path(str(db_path))
 
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
-
+    monkeypatch.setattr(db, "_db_conn", None)
     db.init_db()
     yield str(db_path)
 
@@ -428,6 +481,26 @@ def temp_database(tmp_path) -> Iterator[str]:
         db._db_conn.close()
         db._db_conn = None
     config.set_database_path(original_path)
+
+
+@pytest.fixture
+def node_globals_restored(isolated_chain_state, monkeypatch) -> Iterator[None]:
+    """For tests that rebind the account maps, mine blocks or open a new DB."""
+    import chain_state
+
+    for name in ("_balances", "_sequence_numbers", "_committed_head_hashes"):
+        monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
+    monkeypatch.setattr(config, "STRING_DB_PATH", config.STRING_DB_PATH)
+    monkeypatch.setattr(config.settings.database, "path",
+                        config.settings.database.path)
+    monkeypatch.setattr(db, "_db_conn", db._db_conn)
+    monkeypatch.setattr(config, "MINER_PUBKEY",
+                        getattr(config, "MINER_PUBKEY", None), raising=False)
+    monkeypatch.setattr(config, "MINER_PUBKEYS",
+                        getattr(config, "MINER_PUBKEYS", None), raising=False)
+    monkeypatch.setattr(config, "MINER_PRIVKEY",
+                        getattr(config, "MINER_PRIVKEY", None), raising=False)
+    yield
 
 
 @pytest.fixture
@@ -467,8 +540,8 @@ def restore_chain_state_maps() -> Iterator[None]:
         yield
 
 
-@pytest.fixture
-def isolated_chain_state(monkeypatch) -> Iterator[None]:
+@contextlib.contextmanager
+def chain_state_globals_restored(monkeypatch) -> Iterator[None]:
     """Later modules read chain_state globals directly, so rebinds and refills must not leak."""
     import chain_state
 
@@ -486,18 +559,33 @@ def isolated_chain_state(monkeypatch) -> Iterator[None]:
         "_genesis_fee_beneficiary",
         "_genesis_application_rules",
         "_genesis_consensus_rules",
+        "_genesis_faucet_amount",
+        "_genesis_approval_slots_active",
+        "_sweep_owed",
+        "_committed_head_hashes",
+        "_dht_client",
     ):
         monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
 
+    # The module changes these in place and never rebinds them.
     shared_dicts = [
         getattr(chain_state, name)
-        for name in ("_balances", "_sequence_numbers", "_last_transfer_ts")
+        for name in ("_balances", "_sequence_numbers", "_last_transfer_ts",
+                     "_refused_blocks")
     ]
     saved = [dict(d) for d in shared_dicts]
-    yield
-    for d, contents in zip(shared_dicts, saved):
-        d.clear()
-        d.update(contents)
+    try:
+        yield
+    finally:
+        for d, contents in zip(shared_dicts, saved):
+            d.clear()
+            d.update(contents)
+
+
+@pytest.fixture
+def isolated_chain_state(monkeypatch) -> Iterator[None]:
+    with chain_state_globals_restored(monkeypatch):
+        yield
 
 
 @pytest.fixture
@@ -510,13 +598,7 @@ def isolate_db(tmp_path) -> Iterator[None]:
     orig_env = os.environ.get("TAU_DB_PATH")
     os.environ["TAU_DB_PATH"] = str(tmp_path / "p2p_test.db")
 
-    # Close any existing connection before reloading to avoid leaks
-    if getattr(db_module, "_db_conn", None):
-        try:
-            db_module._db_conn.close()
-        except Exception:
-            pass
-
+    prev_conn = getattr(db_module, "_db_conn", None)
     importlib.reload(config_module)
     importlib.reload(db_module)
     importlib.reload(chain_state_module)
@@ -541,6 +623,7 @@ def isolate_db(tmp_path) -> Iterator[None]:
         os.environ["TAU_DB_PATH"] = orig_env
     importlib.reload(config_module)
     importlib.reload(db_module)
+    db_module._db_conn = prev_conn
 
 
 # --------------------------------------------------------------------------

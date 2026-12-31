@@ -2,7 +2,7 @@
 """End-to-end: receive parts (bounty 03, #47 and #76) on two real node processes.
 
 Two disposable nodes with the NATIVE Tau engine, receive parts switched on
-(TAU_RECEIVE_PARTS=1, the prototype's switch). Receivers set parts 5..8 through
+(TAU_RECEIVE_PARTS=1, the prototype's switch). Receivers set parts 129..132 through
 rule_change_request; payers send through RPC; blocks are sealed by the node.
 
   1. #47: R takes only A's payments (C's refused with the recipient, the part
@@ -12,10 +12,14 @@ rule_change_request; payers send through RPC; blocks are sealed by the node.
      approval request are refused); T takes parks up to 10 minutes or 5 blocks:
      a 40 s park parks and releases to T without a second ask; a 1 h park and a
      20-block park are refused with RECIPIENT_MAX_HOLD and the cap (600 s, 5).
-  3. restart: node1 stopped and started: the same parts, the same verdicts.
-  4. replay: node2 starts empty and follows node1 over p2p, applying every
+  3. approvers: T gives its whole account an approver (PAD2) and its receive
+     part 129 another (PAD1). A looser part 129 stays parked with one vote
+     and lands with both; PAD1 alone cannot move T's send part 1, which
+     is judged by the account-wide rule only.
+  4. restart: node1 stopped and started: the same parts, the same verdicts.
+  5. replay: node2 starts empty and follows node1 over p2p, applying every
      block from genesis: the same head, the same parts, the same balances.
-  5. reorganisation: on branch A (node1 alone) U sets a refuse-all part; on
+  6. reorganisation: on branch A (node1 alone) U sets a refuse-all part; on
      branch B (node2 alone, longer) A pays U. node1 switches to B: U has no
      part, U holds A's payment, both nodes agree, and C's payment to U is
      admitted on node1.
@@ -37,6 +41,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+os.environ["TAU_RECEIVE_PARTS"] = "1"  # this process reads request ids of receive parts
 import e2e_retractable as h  # noqa: E402  (the shared harness)
 
 h.NETWORK_ID = "tau-recv-e2e"
@@ -165,6 +170,26 @@ class Payer(h.Signer):
                    "kind": 1, "part": part, "approvers": {}, "rule_text": text}
         return self.submit(node, self.sign(name, payload))
 
+    def change(self, node, name, kind, scope, text, approvers, *, expire=1000):
+        """A rule change with approvers; `scope` is {"part": n} or {"chain": n}."""
+        from consensus.approvals import parse_rule_change_request_checked
+        seq, tip = self._envelope(node, name)
+        payload = self.tx.build_rule_change_request_tx(
+            sender_pubkey=self.pk(name), sequence_number=seq,
+            expiration_time=int(time.time()) + 3600, expire_at_height=tip + expire,
+            kind=kind, rule_text=text, fee_limit="100000",
+            approvers={slot: self.pk(who) for slot, who in approvers.items()}, **scope)
+        res = self.submit(node, self.sign(name, payload))
+        request, why = parse_rule_change_request_checked(payload)
+        return res, (request.request_id.hex() if request else why)
+
+    def vote(self, node, name, rid):
+        seq, tip = self._envelope(node, name)
+        return self.submit(node, self.sign(name, self.tx.build_transfer_vote_tx(
+            sender_pubkey=self.pk(name), sequence_number=seq, request_id=rid,
+            expiration_time=int(time.time()) + 3600, expire_at_height=tip + 1000,
+            approve=True)))
+
     def pay(self, node, name, outputs, *, offset=0):
         seq, tip = self._envelope(node, name)
         payload = {"tx_type": "user_tx", "sender_pubkey": self.pk(name),
@@ -220,17 +245,17 @@ def scenario_parts(node, sg):
     say("0. receivers set their parts")
     gov = node.rpc("getgovernance").get("data") or {}
     check("getgovernance reports receive_parts_active", gov.get("receive_parts_active") is True)
-    for name, part, text in (("r", 5, senders(sg.pk("a"))), ("s", 5, REFUSE_ALL),
-                             ("t", 5, hold_cap(600, 5)), ("x", 5, hold_cap(0, 0)),
+    for name, part, text in (("r", 129, senders(sg.pk("a"))), ("s", 129, REFUSE_ALL),
+                             ("t", 129, hold_cap(600, 5)), ("x", 129, hold_cap(0, 0)),
                              ("a", 1, OUTBOUND_CAP_100)):
         check(f"{name} sets part {part}", ok(sg.part(node, name, part, text)))
-    bad = sg.part(node, "c", 6, gate("i2[t]:bv[24] > " + lit(1, 24)))
+    bad = sg.part(node, "c", 130, gate("i2[t]:bv[24] > " + lit(1, 24)))
     check("a receive part reading i2 is refused with the stream",
           not ok(bad) and "found i2" in json.dumps(bad), json.dumps(bad)[:300])
     check("sealed", seal(node))
     got = {n: [p for p, _ in parts_of(node, sg, n)] for n in ("r", "s", "t", "x", "a", "c")}
-    check("parts as set: r, s, t, x part 5; a part 1; c none",
-          got == {"r": [5], "s": [5], "t": [5], "x": [5], "a": [1], "c": []}, got)
+    check("parts as set: r, s, t, x part 129; a part 1; c none",
+          got == {"r": [129], "s": [129], "t": [129], "x": [129], "a": [1], "c": []}, got)
     return got
 
 
@@ -241,8 +266,8 @@ def scenario_47(node, sg):
     res = sg.pay(node, "c", [("r", 50)])
     refused("#47.1 c -> r", res, "RECIPIENT_POLICY_BLOCK")
     d = details(res)
-    check("#47.1 the refusal names r, part 5, its hash and output 1",
-          d.get("recipient") == sg.pk("r") and d.get("part") == 5
+    check("#47.1 the refusal names r, part 129, its hash and output 1",
+          d.get("recipient") == sg.pk("r") and d.get("part") == 129
           and len(d.get("part_sha256") or "") == 64 and d.get("transfer") == 1, d)
     EVIDENCE["refusal_47_1"] = res.get("error")
     check("#47.2 c -> u (no parts) admitted", ok(sg.pay(node, "c", [("u", 70)])))
@@ -278,8 +303,8 @@ def scenario_76(node, sg):
     check("sealed", seal(node))
     res = sg.park_for(node, "c", "t", 40, seconds=3600)
     refused("#76.5 a 1 h park to t", res, "RECIPIENT_MAX_HOLD")
-    check("#76.5 the refusal carries 600 s and part 5",
-          details(res).get("max_hold_seconds") == 600 and details(res).get("part") == 5, details(res))
+    check("#76.5 the refusal carries 600 s and part 129",
+          details(res).get("max_hold_seconds") == 600 and details(res).get("part") == 129, details(res))
     EVIDENCE["refusal_76_5_seconds"] = res.get("error")
     res = sg.park_for(node, "c", "t", 40, blocks=20)
     refused("#76.5 a 20-block park to t", res, "RECIPIENT_MAX_HOLD")
@@ -291,6 +316,81 @@ def scenario_76(node, sg):
         "t credited", 240, 5.0), (t0, node.balance(sg.pk("t"))))
 
 
+def guard_of(slot, key):
+    return (f"always ( ( i{slot}[t]:bv[384] = {{ #x{key} }}:bv[384] ) ? "
+            f"( o5[t]:bv[24] = {ALLOW} ) : ( o5[t]:bv[24] = {BLOCK} ) ).")
+
+
+def rules_of(node, sg, name):
+    d = node.rpc(f"getruleoffers {sg.pk(name)} all").get("data") or {}
+    return sorted((r["chain"], r["level"], r["body"], str(r["escape_blocks"]))
+                  for r in d.get("authority_rules") or [])
+
+
+def request_of(node, sg, name, rid):
+    d = node.rpc(f"getapprovalrequests {sg.pk(name)}").get("data") or {}
+    rows = [r for side in ("incoming", "outgoing") for r in d.get(side) or []]
+    return next((r for r in rows if r.get("request_id") == rid), {})
+
+
+def scenario_approvers(node, sg):
+    say("3. a receive part with its own approver")
+    before = dict(parts_of(node, sg, "x"))
+    res, _ = sg.change(node, "x", 4, {"chain": 129}, guard_of(18, sg.pk("pad1")), {})
+    check("x: R1 of part 129 is pad1's", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    res, first = sg.change(node, "x", 4, {}, guard_of(19, sg.pk("pad2")), {19: "pad2"})
+    check("x: an account-wide R1 (nothing judges it: it waits)", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    row = request_of(node, sg, "x", first)
+    check("the account-wide R1 is parked with the 1,000-block wait",
+          row.get("judge_status") == "wait" and 0 not in [c for c, *_ in rules_of(node, sg, "x")],
+          json.dumps(row)[:400])
+    # An account that starts with the account-wide R1 has both judges.
+    res, _ = sg.change(node, "t", 4, {}, guard_of(19, sg.pk("pad2")), {})
+    check("t: an account-wide R1, pad2's", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    both = {18: "pad1", 19: "pad2"}
+    res, rid = sg.change(node, "t", 4, {"chain": 129}, guard_of(18, sg.pk("pad1")), both)
+    check("t: R1 of part 129, pad1's, asked", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    check("pad2 votes", ok(sg.vote(node, "pad2", rid)))
+    check("sealed", seal(node))
+    check("t holds an account-wide R1 and an R1 of part 129",
+          [(c, l) for c, l, *_ in rules_of(node, sg, "t")] == [(0, 1), (129, 1)],
+          rules_of(node, sg, "t"))
+    looser = hold_cap(3600, 50)
+    old = dict(parts_of(node, sg, "t"))[129]
+    res, rid = sg.change(node, "t", 1, {"part": 129}, looser, both)
+    check("t: a longer hold in part 129 asked", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    row = request_of(node, sg, "t", rid)
+    names = [j.get("name") for j in row.get("judges") or []]
+    check("two rules judge it: part 129 R1 and account-wide R1",
+          names == ["part 129 R1", "account-wide R1"], names)
+    check("pad1 votes", ok(sg.vote(node, "pad1", rid)))
+    check("sealed", seal(node))
+    check("one approval is not enough", dict(parts_of(node, sg, "t"))[129] == old)
+    refused("the old part still binds: a 1 h park to t",
+            sg.park_for(node, "c", "t", 40, seconds=3500), "RECIPIENT_MAX_HOLD")
+    check("pad2 votes", ok(sg.vote(node, "pad2", rid)))
+    check("sealed", seal(node))
+    check("both approvals write part 129", dict(parts_of(node, sg, "t"))[129] != old)
+    res = sg.park_for(node, "c", "t", 40, seconds=3500)
+    check("a 1 h park to t is now admitted", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    res, rid = sg.change(node, "t", 1, {"part": 1}, OUTBOUND_CAP_100, both)
+    check("t: a send part 1 asked", ok(res), json.dumps(res)[:300])
+    check("sealed", seal(node))
+    names = [j.get("name") for j in request_of(node, sg, "t", rid).get("judges") or []]
+    check("part 129's approver does not judge send part 1", names == ["account-wide R1"], names)
+    check("pad1 votes", ok(sg.vote(node, "pad1", rid)))
+    check("sealed", seal(node))
+    check("pad1 alone does not write part 1", 1 not in dict(parts_of(node, sg, "t")))
+    check("x's part 129 is as it was", dict(parts_of(node, sg, "x")) == before)
+    EVIDENCE["approvers"] = {"judges": ["part 129 R1", "account-wide R1"]}
+
+
 def verdicts(node, sg):
     ok_res = sg.pay(node, "a", [("r", 1)])
     no_res = sg.pay(node, "c", [("r", 1)])
@@ -298,7 +398,7 @@ def verdicts(node, sg):
 
 
 def scenario_restart(node, sg, seen):
-    say("3. restart")
+    say("4. restart")
     node.stop()
     node.start()
     check("node1 restarted", node.wait_ready())
@@ -315,7 +415,7 @@ def balances(node, sg):
 
 
 def scenario_replay(node1, node2, sg, seen):
-    say("4. replay: node2 follows from genesis")
+    say("5. replay: node2 follows from genesis")
     node1.peer_id = node1.peer_id or node1._peer_id()
     node2.bootstrap = [{"peer_id": node1.peer_id,
                         "addrs": [f"/ip4/127.0.0.1/tcp/{node1.p2p_port}"]}]
@@ -328,6 +428,9 @@ def scenario_replay(node1, node2, sg, seen):
     check("replay: node2 holds the same parts", got == seen, got)
     check("replay: node2 holds the same bodies",
           all(parts_of(node2, sg, n) == parts_of(node1, sg, n) for n in seen))
+    check("replay: node2 holds the same approver rules",
+          all(rules_of(node2, sg, n) == rules_of(node1, sg, n) for n in ("t", "x"))
+          and len(rules_of(node2, sg, "t")) == 2)
     b1, b2 = balances(node1, sg), balances(node2, sg)
     check("replay: the same balances", b1 == b2, (b1, b2))
     node2.stop()
@@ -335,12 +438,12 @@ def scenario_replay(node1, node2, sg, seen):
 
 
 def scenario_reorg(node1, node2, sg, base_head):
-    say("5. reorganisation")
-    res = sg.part(node1, "u", 5, REFUSE_ALL, expire=2)
+    say("6. reorganisation")
+    res = sg.part(node1, "u", 129, REFUSE_ALL, expire=2)
     check("branch A: u sets refuse-all", ok(res), json.dumps(res)[:300])
     check("branch A sealed", seal(node1))
     a_head = node1.head()
-    check("branch A: u has part 5", [p for p, _ in parts_of(node1, sg, "u")] == [5])
+    check("branch A: u has part 129", [p for p, _ in parts_of(node1, sg, "u")] == [129])
     refused("branch A: a -> u", sg.pay(node1, "a", [("u", 5)]), "RECIPIENT_POLICY_BLOCK")
     node1.stop()
 
@@ -393,7 +496,11 @@ def run(base, log_dir, deadline):
         seen = scenario_parts(node1, sg)
         scenario_47(node1, sg)
         scenario_76(node1, sg)
+        scenario_approvers(node1, sg)
+        rules = {n: rules_of(node1, sg, n) for n in ("t", "x")}
         scenario_restart(node1, sg, seen)
+        check("restart: the same approver rules",
+              {n: rules_of(node1, sg, n) for n in ("t", "x")} == rules)
         head = scenario_replay(node1, node2, sg, seen)
         scenario_reorg(node1, node2, sg, head)
     finally:

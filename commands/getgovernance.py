@@ -191,7 +191,7 @@ def execute(raw_command: str, container):
         "eligibility_mode": lm.eligibility_mode,
         # "" means the levy goes to each block's proposer (the default).
         "fee_beneficiary": lm.fee_beneficiary,
-        # Receive parts 5..8 (bounty 03): a wallet reads this before it offers
+        # Receive parts 129..132 (bounty 03): a wallet reads this before it offers
         # an inbound rule. Prototype: a node switch, not governance state.
         "receive_parts_active": bool(tau_defs.RECEIVE_PARTS_ACTIVE),
         "active_validators": active_validators,

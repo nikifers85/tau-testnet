@@ -4,6 +4,8 @@ A reorg replay that refuses a block of a branch on its own verdict keeps that
 block and its descendants out of fork choice. A refusal that can have a
 node-local cause records nothing. The tests inject a fault into the replay,
 with the real header check, on the native owner and on the mock engine.
+A stored child whose number does not follow its parent hides no block from
+fork choice.
 """
 import contextlib
 import copy
@@ -462,6 +464,245 @@ def test_a_refused_branch_is_replayed_once(engine, replays, fault):
         assert _head() == honest.block_hash
         parent = honest.block_hash
     assert replayed == [1, 0, 0]
+
+
+def _valid_side_then_refused(fault, t0, valid, tie=None):
+    """genesis - s1 - o1 (head), and a side s1 - v.. (valid) - r1 (refused) - r2.
+
+    `tie` sets the hash order of a single valid block against o1. Each try
+    gives new timestamps to o1 and to the side, so it has the wanted order with
+    a chance of 1/2. All 188 tries fail with a chance of 2**-188, below 1e-56.
+    Returns o1, the valid side blocks, [r1, r2] and the injected apply fault."""
+    s1 = _commit([_pay(5, 0)], t0 + 10)
+    for o1_ts, ts in zip(range(t0 + 12, t0 + 200), range(t0 + 200, t0 + 388)):
+        o1 = _build([_pay(7, 1)], s1.block_hash, 2, o1_ts)
+        side, parent = [], s1.block_hash
+        for number in range(2, 2 + valid):
+            side.append(_build([], parent, number, ts + number))
+            parent = side[-1].block_hash
+        if tie is None or ((bytes.fromhex(side[0].block_hash) < bytes.fromhex(o1.block_hash))
+                           == (tie == "prefix_lower")):
+            break
+    else:
+        pytest.fail("no timestamp gives the wanted tie order")
+    assert chain_state.process_new_block(o1)
+    fields, apply_fault = _verdict_fault(fault)
+    r1 = _seal(parent, 2 + valid, t0 + 950, **fields)
+    r2 = _seal(r1.block_hash, 3 + valid, t0 + 951, **fields)
+    return o1, side, [r1, r2], apply_fault
+
+
+@pytest.mark.parametrize("seen", ["with_refused", "valid_only"])
+@pytest.mark.parametrize("fault", FAULTS)
+def test_the_valid_blocks_before_a_refused_block_are_a_candidate(engine, replays, fault, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, refused, apply_fault = _valid_side_then_refused(fault, t0, 2)
+    counter = replays(refused[0].block_hash, [refused[0].block_hash], apply_fault)
+    for b in side + (refused if seen == "with_refused" else []):
+        assert chain_state.ingest_block(b).status == "added"
+
+    # Each node takes the valid side blocks, with or without the refused ones.
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    assert counter.take() == (1 if seen == "with_refused" else 0)
+    assert (refused[0].block_hash in chain_state._refused_blocks) == (seen == "with_refused")
+    assert chain_state.maybe_update_canonical_head() is None
+    assert counter.take() == 0
+
+
+@pytest.mark.parametrize("seen", ["with_refused", "valid_only"])
+@pytest.mark.parametrize("tie", ["prefix_lower", "head_lower"])
+def test_a_valid_prefix_at_the_height_of_the_head_takes_the_hash_order(engine, replays, tie, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, refused, apply_fault = _valid_side_then_refused("fee_rule", t0, 1, tie=tie)
+    counter = replays(refused[0].block_hash, [refused[0].block_hash], apply_fault)
+    for b in side + (refused if seen == "with_refused" else []):
+        assert chain_state.ingest_block(b).status == "added"
+
+    verdict = chain_state.maybe_update_canonical_head()
+    if tie == "prefix_lower":
+        assert verdict is True
+        assert _head() == side[0].block_hash
+    else:
+        assert verdict is (False if seen == "with_refused" else None)
+        assert _head() == o1.block_hash
+    assert counter.take() == (1 if seen == "with_refused" else 0)
+    assert chain_state.maybe_update_canonical_head() is None
+    assert counter.take() == 0
+
+
+def test_a_valid_prefix_stays_the_head_after_a_restart(engine, replays):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    # A wrong state hash: the replay and a commit on the head both refuse it.
+    o1, side, (r1, r2), _ = _valid_side_then_refused("state_hash", t0, 2)
+    replays(r1.block_hash)
+    for b in side + [r1, r2]:
+        assert chain_state.ingest_block(b).status == "added"
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+
+    _restart(engine)
+    assert chain_state._refused_blocks == {}
+    assert _head() == side[-1].block_hash
+    # The restart forgets r1, so r1 is checked one more time.
+    assert chain_state.maybe_update_canonical_head() is False
+    assert _head() == side[-1].block_hash
+    assert r1.block_hash in chain_state._refused_blocks
+    assert chain_state.maybe_update_canonical_head() is None
+
+
+def test_two_refused_children_of_one_valid_prefix(engine, replays):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, (r1, r2), _ = _valid_side_then_refused("state_hash", t0, 2)
+    rb = _seal(side[-1].block_hash, 4, t0 + 960, state_hash="ab" * 32)
+    counter = replays(side[0].block_hash)
+    for b in side + [r1, r2, rb]:
+        assert chain_state.ingest_block(b).status == "added"
+
+    # One call checks two branches at most: r2 and then rb.
+    assert chain_state.maybe_update_canonical_head() is False
+    assert _head() == o1.block_hash
+    assert {r1.block_hash, rb.block_hash} <= set(chain_state._refused_blocks)
+    assert counter.take() == 2
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    assert counter.take() == 1
+    assert chain_state.maybe_update_canonical_head() is None
+
+
+def test_a_branch_with_no_refused_block_keeps_its_tip(engine, replays):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, _, _ = _valid_side_then_refused("state_hash", t0, 3)
+    counter = replays(side[0].block_hash)
+    for b in side:
+        assert chain_state.ingest_block(b).status == "added"
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    assert counter.take() == 1
+    assert chain_state._refused_blocks == {}
+
+
+def _misnumbered(parent, number, ts):
+    """A signed child of `parent` whose number is not the parent's plus one."""
+    return _seal(parent.block_hash, number, ts, state_hash="cd" * 32)
+
+
+# The valid side ends at #3. Its next block is #4.
+MISNUMBERS = [0, 1, 3, 6]
+
+
+@pytest.mark.parametrize("seen", ["child_first", "parent_first", "valid_only"])
+@pytest.mark.parametrize("number", MISNUMBERS)
+def test_a_misnumbered_child_does_not_hide_its_valid_parent(engine, replays, number, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, _, _ = _valid_side_then_refused("state_hash", t0, 2)
+    child = _misnumbered(side[-1], number, t0 + 970)
+    replays(side[0].block_hash)
+    if seen == "child_first":
+        assert chain_state.ingest_block(child).status == "orphan"
+    for b in side:
+        assert chain_state.ingest_block(b).status == "added"
+    if seen == "parent_first":
+        assert chain_state.ingest_block(child).status == "invalid"
+
+    # Each node takes the valid side, with or without the stored child.
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    assert chain_state.maybe_update_canonical_head() is None
+
+
+@pytest.mark.parametrize("seen", ["with_child", "valid_only"])
+def test_a_misnumbered_link_deeper_in_a_branch(engine, replays, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, _, _ = _valid_side_then_refused("state_hash", t0, 2)
+    child = _misnumbered(side[-1], 9, t0 + 970)
+    grandchild = _seal(child.block_hash, 10, t0 + 971, state_hash="cd" * 32)
+    replays(side[0].block_hash)
+    if seen == "with_child":
+        for b in (grandchild, child):
+            assert chain_state.ingest_block(b).status == "orphan"
+    for b in side:
+        assert chain_state.ingest_block(b).status == "added"
+
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    _restart(engine)
+    assert _head() == side[-1].block_hash
+    assert chain_state.maybe_update_canonical_head() is None
+
+
+@pytest.mark.parametrize("seen", ["with_child", "valid_only"])
+def test_a_misnumbered_child_of_a_refused_block(engine, replays, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, (r1, _), _ = _valid_side_then_refused("state_hash", t0, 2)
+    child = _misnumbered(r1, 9, t0 + 970)
+    counter = replays(r1.block_hash)
+    if seen == "with_child":
+        assert chain_state.ingest_block(child).status == "orphan"
+    for b in side + [r1]:
+        assert chain_state.ingest_block(b).status == "added"
+
+    # The refused block is a candidate, and the valid blocks before it win.
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+    assert r1.block_hash in chain_state._refused_blocks
+    assert counter.take() == 1
+    assert chain_state.maybe_update_canonical_head() is None
+
+
+def test_a_misnumbered_sibling_does_not_hide_a_valid_child(engine, replays):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, _, _ = _valid_side_then_refused("state_hash", t0, 3)
+    sibling = _misnumbered(side[-2], 7, t0 + 970)
+    replays(side[0].block_hash)
+    assert chain_state.ingest_block(sibling).status == "orphan"
+    for b in side:
+        assert chain_state.ingest_block(b).status == "added"
+    assert {h for h, _ in db.get_candidate_heads()} >= {side[-1].block_hash}
+    assert side[-2].block_hash not in {h for h, _ in db.get_candidate_heads()}
+    assert chain_state.maybe_update_canonical_head() is True
+    assert _head() == side[-1].block_hash
+
+
+@pytest.mark.parametrize("seen", ["with_refused", "valid_only"])
+def test_a_prefix_tip_with_an_unreadable_row_does_not_stop_fork_choice(engine, replays, seen):
+    if engine == BOUNDED:
+        return
+    t0 = int(time.time()) - 1000
+    o1, side, (r1, r2), _ = _valid_side_then_refused("state_hash", t0, 2)
+    replays(r1.block_hash)
+    for b in side + ([r1, r2] if seen == "with_refused" else []):
+        assert chain_state.ingest_block(b).status == "added"
+    if seen == "with_refused":
+        chain_state._record_refused_block(r1.block_hash)
+    with db._db_lock:
+        db._db_conn.execute("UPDATE blocks SET block_data = ? WHERE block_hash = ?",
+                            ("{", side[-1].block_hash))
+        db._db_conn.commit()
+
+    # Each node ranks the prefix tip from the walk and tries the same reorg.
+    # The row is a local fault, so the prefix tip is not recorded as refused.
+    assert chain_state.maybe_update_canonical_head() is False
+    assert _head() == o1.block_hash
+    assert side[-1].block_hash not in chain_state._refused_blocks
 
 
 @pytest.mark.parametrize("fault", [
@@ -979,6 +1220,11 @@ def test_the_refused_blocks_stay_at_their_bound(monkeypatch):
     assert len(chain_state._refused_blocks) == bound
     assert chain_state._holds_refused_block([hashes[5]])
     assert not chain_state._holds_refused_block([hashes[6]])
+
+
+def test_the_candidate_query_reads_the_parent_hash_index(node_state):
+    plan = db._db_conn.execute("EXPLAIN QUERY PLAN " + db._CANDIDATE_HEADS_SQL).fetchall()
+    assert any("idx_blocks_prev_hash" in row[-1] for row in plan), plan
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32", "freebsd14"])

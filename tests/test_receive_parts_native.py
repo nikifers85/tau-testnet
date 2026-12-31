@@ -161,7 +161,7 @@ def set_part(name, part, text):
         sender_pubkey=PK[name], sequence_number=seq(name),
         expiration_time=int(time.time()) + 3600, expire_at_height=head() + 50,
         kind=1, rule_text=text, approvers={}, fee_limit="1000")
-    p["part"] = part        # main's CLI builder stops at 4; the node decides 5..8
+    p["part"] = part        # main's CLI builder stops at 4; the node decides
     return res_of(sendtx.queue_transaction(json.dumps(sign(name, p)), propagate=False))
 
 def pay(name, outputs, offset=0):
@@ -202,15 +202,15 @@ def parts(name):
 
 seal()
 if not ACTIVE:
-    out["inactive_set"] = set_part("r", 5, TEXTS["instant only"])
+    out["inactive_set"] = set_part("r", 129, TEXTS["instant only"])
     emit(out)
 
 # Receivers set their parts; no authority rule, so each lands in its block.
-out["set_r"] = set_part("r", 5, TEXTS["senders a"])
-out["set_s"] = set_part("s", 5, TEXTS["refuse all"])
-out["set_t"] = set_part("t", 5, TEXTS["held up to 10 minutes or 5 blocks"])
-out["set_x"] = set_part("x", 5, TEXTS["instant only"])
-out["set_bad"] = set_part("c", 6, TEXTS["reads i2"])
+out["set_r"] = set_part("r", 129, TEXTS["senders a"])
+out["set_s"] = set_part("s", 129, TEXTS["refuse all"])
+out["set_t"] = set_part("t", 129, TEXTS["held up to 10 minutes or 5 blocks"])
+out["set_x"] = set_part("x", 129, TEXTS["instant only"])
+out["set_bad"] = set_part("c", 130, TEXTS["reads i2"])
 out["set_a1"] = set_part("a", 1, TEXTS["outbound cap 100"])   # a send part beside
 seal()
 out["parts"] = {n: [p for p, _ in parts(n)] for n in ("r", "s", "t", "x", "c")}
@@ -313,7 +313,7 @@ def test_parts_are_set_through_rule_change_request_and_screened(chain):
     for key in ("set_r", "set_s", "set_t", "set_x", "set_a1"):
         assert chain[key]["ok"], (key, chain[key])
     assert chain["set_bad"]["ok"] is False and "found i2" in chain["set_bad"]["message"]
-    assert chain["parts"] == {"r": [5], "s": [5], "t": [5], "x": [5], "c": []}
+    assert chain["parts"] == {"r": [129], "s": [129], "t": [129], "x": [129], "c": []}
     assert chain["send_parts_a"] == [1]
 
 
@@ -322,7 +322,7 @@ def test_47_case_1_a_sender_list(chain):
     refused = chain["c_to_r"]
     assert refused["ok"] is False and refused["code"] == "RECIPIENT_POLICY_BLOCK"
     assert refused["details"]["recipient"] == chain["pk"]["r"]
-    assert refused["details"]["part"] == 5 and refused["details"]["transfer"] == 1
+    assert refused["details"]["part"] == 129 and refused["details"]["transfer"] == 1
     assert len(refused["details"]["part_sha256"]) == 64
 
 
@@ -369,10 +369,10 @@ def test_76_case_2_and_4_a_park_within_the_cap_parks(chain):
 def test_76_case_5_the_refusal_carries_the_cap(chain):
     secs = chain["t_park_3600s"]
     assert secs["ok"] is False and secs["code"] == "RECIPIENT_MAX_HOLD", secs
-    assert secs["details"]["max_hold_seconds"] == 600 and secs["details"]["part"] == 5
+    assert secs["details"]["max_hold_seconds"] == 600 and secs["details"]["part"] == 129
     blocks = chain["t_park_20_blocks"]
     assert blocks["ok"] is False and blocks["code"] == "RECIPIENT_MAX_HOLD", blocks
-    assert blocks["details"]["max_hold_blocks"] == 5 and blocks["details"]["part"] == 5
+    assert blocks["details"]["max_hold_blocks"] == 5 and blocks["details"]["part"] == 129
 
 
 def test_a_transfer_that_skips_admission_is_refused_in_the_block(chain):

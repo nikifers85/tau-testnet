@@ -43,7 +43,8 @@ def _shrink_width():
 _ACCEPTED = ("ACCEPTED_CHANGED", "ACCEPTED_NOOP")
 
 #: A replay entry this slow is logged: replay time is what a restart, a
-#: proposal and an admission context each pay, and it has no deadline.
+#: proposal and an admission context each pay, and only the worker request
+#: ceiling bounds it.
 SLOW_REPLAY_SECONDS = 10.0
 
 
@@ -247,7 +248,8 @@ class WorkerSession(EvaluatorSession):
     is_speculative = True
 
     #: Per-request deadline in seconds, set by the transaction branch that holds
-    #: this session. None is no deadline, which is how every replay runs.
+    #: this session. None is the worker request ceiling, which is how every
+    #: replay runs.
     request_budget = None
 
     def __init__(self, spec_session, log=None, normalize=None, journal=None,
@@ -639,6 +641,9 @@ def _replay(session, entries, *, respawn, expected, start_at_last_reset):
             if session is not None and session is not fresh:
                 session.dispose()
             session = fresh
+            # The fingerprint holds only the unit count, so this does not prove
+            # the unit outputs. A later STEP or REVISION entry compares outputs;
+            # a RESET with no later entry gets no output check.
             observed, outcome = None, f"RESET:{len(entry.units)}"
         elif entry.kind == tau_journal.REVISION:
             session.apply_rule(entry.rule_text, record=False,

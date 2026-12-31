@@ -39,6 +39,7 @@ FAKE = textwrap.dedent('''
     built = {}
     steps = 0
     rev = 0
+    healthy = True
     while True:
         req = read()
         if req is None:
@@ -56,6 +57,8 @@ FAKE = textwrap.dedent('''
                 time.sleep(30)
             if "SLOW" in text and "SLOW_ONCE" not in text:
                 time.sleep(30)
+            if "LAG_FRESH" in text and not built:
+                time.sleep(30)
             key = req["key"]
             hit = key in built
             failed = "FAIL_ALWAYS" in text or ("FAIL_WARM" in text and len(built) > 0)
@@ -63,6 +66,8 @@ FAKE = textwrap.dedent('''
                 "NOINPUT" in text and "NOINPUT_WARM" not in text
                 or ("NOINPUT_WARM" in text and len(built) > 0))
             if "PHASE_WORKER" in text:
+                # As tau_policy_worker: an exception marks the session broken.
+                healthy = False
                 out = {"ok": False, "phase": "worker", "error": "fake worker error",
                        "pid": os.getpid()}
             elif probe_failed:
@@ -72,6 +77,8 @@ FAKE = textwrap.dedent('''
             elif not hit and failed:
                 out = {"ok": False, "phase": "build", "error": "fake build failure",
                        "built": False, "pid": os.getpid()}
+                if "RETRY_" in text:
+                    out["retry"] = "RETRY_YES" in text
             else:
                 built[key] = True
                 out.update(phase="build", built=not hit, build_seconds=0.001,
@@ -87,23 +94,31 @@ FAKE = textwrap.dedent('''
                                      "0" if "BLOCK" in text else
                                      None if "ABSENT" in text else "1")
         elif op == "unsat_core":
+            if "SLOW" in text:
+                time.sleep(30)
             if "CORE_FAIL" in text:
+                # As tau_policy_worker: an exception marks the session broken.
+                healthy = False
                 out = {"ok": False, "phase": "worker", "error": "fake core failure"}
             elif "CORE_NONE" in text:
                 out.update(phase="unsat_core", core=None, warnings=[],
                            error="fake no verdict")
+                if "CORE_NONE_FIXED" in text:
+                    out["retry"] = False
             else:
                 out.update(phase="unsat_core",
                            core=["always a", "always b"] if "CORE_CLASH" in text else [],
                            warnings=["fake warning"] if "CORE_WARN" in text else [])
         elif op == "stats":
+            if os.environ.get("FAKE_SLOW_STATS"):
+                time.sleep(30)
             out.update(builds=len(built), steps=steps, rss_bytes=0)
         elif op == "close":
             write({"ok": True, "request_id": req["request_id"], "closing": True})
             break
         out["request_id"] = req["request_id"]
         out["state_revision"] = rev
-        out["session_healthy"] = True
+        out["session_healthy"] = healthy
         write(out)
 ''')
 
@@ -133,6 +148,40 @@ def make(fake_worker, tmp_path):
     yield factory
     for evaluator in made:
         evaluator.close()
+
+
+class _Clock:
+    """A clock for the budget of a call. It moves by the timeout of each
+    worker request that times out, and after each request by the next value
+    of `after`."""
+
+    def __init__(self):
+        self.now = 100.0
+        self.after = []
+        self.requests = []
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clk = _Clock()
+    real = tau_policy._Worker.call
+
+    def call(worker, payload, timeout):
+        clk.requests.append((payload["op"], timeout))
+        try:
+            return real(worker, payload, timeout)
+        except WorkerTimeout:
+            clk.now += timeout
+            raise
+        finally:
+            if clk.after:
+                clk.now += clk.after.pop(0)
+
+    monkeypatch.setattr(tau_policy._Worker, "call", call)
+    return clk
 
 
 # --- worker cache ---------------------------------------------------------------
@@ -206,6 +255,17 @@ def test_validate_reports_build_failure_without_raising(make):
     assert not bad.ok and "fake build failure" in bad.error
 
 
+def test_validate_maps_the_retry_flag_of_a_failed_build(make):
+    ev = make()
+    assert ev.validate("FAIL_ALWAYS RETRY_YES") == tau_policy.PolicyBuild(
+        ok=False, error="fake build failure", retry=True)
+    assert ev.validate("FAIL_ALWAYS RETRY_NO") == tau_policy.PolicyBuild(
+        ok=False, error="fake build failure")
+    # With no worker flag, a failed build can change.
+    assert ev.validate("FAIL_ALWAYS").retry is True
+    assert ev.validate("PASS").retry is False
+
+
 def test_verdict_raises_policy_build_error(make):
     ev = make()
     with pytest.raises(tau_policy.PolicyBuildError) as info:
@@ -220,8 +280,10 @@ def test_unsat_core_maps_the_worker_answer(make):
     assert ev.unsat_core("CORE_CLASH").core == ("always a", "always b")
     assert ev.unsat_core("CORE_CLASH CORE_WARN").warnings == ("fake warning",)
     assert ev.unsat_core("CORE_NONE") == tau_policy.PolicyCore(
+        core=None, error="fake no verdict", retry=True)
+    assert ev.unsat_core("CORE_NONE_FIXED") == tau_policy.PolicyCore(
         core=None, error="fake no verdict")
-    with pytest.raises(SpeculationError, match="fake core failure"):
+    with pytest.raises(WorkerLost, match="fake core failure"):
         ev.unsat_core("CORE_FAIL")
     assert ev.unsat_core("x").core == ()
 
@@ -230,6 +292,7 @@ def test_worker_unsat_core_reads_the_binding_result():
     class _Report:
         errors, warnings, codes = ["bad"], ["slow"], [15]
         has_error, awaiting_input = True, False
+        code_names = ["Solver error."]
 
         def __str__(self):
             return ""
@@ -253,9 +316,167 @@ def test_worker_unsat_core_reads_the_binding_result():
     out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).unsat_core("o5[t] = 0")
     assert tau.calls == [("always ( o5[t] = 0 ).", True)]
     assert out["core"] == ["always a"] and out["warnings"] == ["slow"]
-    assert "error" not in out
+    assert "error" not in out and "retry" not in out
     out = tau_policy_worker._PolicyWorker(_Tau(None), 4, 0.1).unsat_core("x")
     assert out["core"] is None and out["error"] == "bad"
+    assert out["retry"] is True
+
+
+@pytest.mark.parametrize("names,retry", [
+    (["Parse error."], False),
+    (["Type error.", "Parse error."], False),
+    (["Invalid argument."], False),
+    (["Missing type information."], False),
+    (["Solver error."], True),
+    (["Parse error.", "Solver error."], True),
+    (["Out of range."], True),
+    (["Time.", "Count."], True),
+    ([], True),
+    (None, True),
+    (["Invalid input stream."], False),
+    (["Invalid output stream."], False),
+    (["Unknown character class."], False),
+    (["Unsupported operation."], False),
+    (["Unsatisfiable."], False),
+    (["Invalid input stream.", "Parse error."], False),
+    (["Type error.", "Type error.", "Parse error.", "Time.", "Count."], False),
+    (["Parse error.", "Info.", "Memory.", "Scope."], False),
+    (["Info."], True),
+    (["Type error.", "A label that the engine adds later."], True),
+] + [(["Type error.", name], True) for name in (
+    "Unknown.", "Internal error.", "I/O error.", "Invalid state.", "Not found.",
+    "Invalid memory access.", "Out of range.", "Runtime error.", "No grammar.",
+    "Server path.", "Warning.")])
+def test_worker_unsat_core_with_no_verdict_names_a_retry(names, retry):
+    class _Report:
+        errors, warnings, codes = ["no verdict"], [], []
+        has_error, awaiting_input = True, False
+
+        def __str__(self):
+            return ""
+
+    report = _Report()
+    if names is not None:
+        report.code_names = names
+
+    class _Result:
+        value = None
+
+        def __init__(self):
+            self.report = report
+
+        def __bool__(self):
+            return False
+
+    class _Tau:
+        def unsat_core(self, spec, realizability):
+            return _Result()
+
+    out = tau_policy_worker._PolicyWorker(_Tau(), 4, 0.1).unsat_core("x")
+    assert out["core"] is None
+    assert out["retry"] is retry
+
+
+class _BuildReport:
+    def __init__(self, names, errors=("no build",)):
+        self.errors, self.warnings, self.codes = list(errors), [], []
+        self.has_error, self.awaiting_input = bool(errors), False
+        if names is not None:
+            self.code_names = list(names)
+
+    def __str__(self):
+        return ""
+
+
+class _BuildResult:
+    def __init__(self, value, report):
+        self.value, self.report = value, report
+
+    def __bool__(self):
+        return self.value is not None
+
+
+class _Slot:
+    def __init__(self, name):
+        self.name = name
+
+
+class _BuildTau:
+    """Fails at `stage` (build, prep or step) with the engine labels `names`."""
+
+    def __init__(self, names, stage="build", asked=("i1",)):
+        self.names, self.stage, self.asked = names, stage, asked
+
+    def _fail(self):
+        return _BuildResult(None, _BuildReport(self.names))
+
+    def get_interpreter(self, spec):
+        if self.stage == "build":
+            return self._fail()
+        return _BuildResult(object(), _BuildReport([], errors=()))
+
+    def get_inputs_for_step(self, itp):
+        if self.stage == "prep":
+            return self._fail()
+        return _BuildResult([_Slot(n) for n in self.asked], _BuildReport([], errors=()))
+
+    def step(self, itp, values):
+        if self.stage == "step":
+            return self._fail()
+        return _BuildResult({}, _BuildReport([], errors=()))
+
+
+_BUILD_LABELS = [
+    (["Runtime error."], True),
+    (["Solver error."], True),
+    (["Parse error."], False),
+    (["Type error.", "Type error.", "Parse error."], False),
+    (["Time.", "Info.", "Unsatisfiable.", "Unsatisfiable."], False),
+    (["Type error.", "Runtime error."], True),
+    (["Time.", "Info."], True),
+    ([], True),
+    (None, True),
+]
+
+
+@pytest.mark.parametrize("names,retry", _BUILD_LABELS)
+def test_worker_build_failure_names_a_retry(names, retry):
+    out = tau_policy_worker._PolicyWorker(_BuildTau(names), 4, 0.1).build("k", "x", True)
+    assert out["ok"] is False and out["built"] is False
+    assert out["retry"] is retry
+
+
+@pytest.mark.parametrize("names,retry", _BUILD_LABELS)
+def test_worker_probe_failure_names_a_retry(names, retry):
+    tau = _BuildTau(names, stage="step")
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    assert out["ok"] is False and out["built"] is True
+    assert out["error"] == "clause cannot be evaluated"
+    assert out["retry"] is retry
+
+
+def test_worker_probe_of_a_clause_with_no_input_stream_is_final():
+    # The labels of the real engine for `o5[t]:bv[8] = { 1 }:bv[8]`.
+    tau = _BuildTau(["Time.", "Invalid state."], stage="step", asked=())
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    assert out["error"] == "clause cannot be evaluated: it reads no input stream"
+    assert out["retry"] is False
+
+
+@pytest.mark.parametrize("names,retry", [(["Runtime error."], True), (["Parse error."], False)])
+def test_worker_probe_with_a_refused_input_list_names_a_retry(names, retry):
+    tau = _BuildTau(names, stage="prep")
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    # Admission and block apply show this text, so it stays.
+    assert out["error"] == "clause cannot be evaluated: it reads no input stream"
+    assert out["retry"] is retry
+
+
+def test_worker_build_that_succeeds_names_no_retry():
+    worker = tau_policy_worker._PolicyWorker(_BuildTau([], stage="none"), 4, 0.1)
+    out = worker.build("k", "x", True)
+    assert out["ok"] is True
+    assert "retry" not in out
 
 
 def test_o5_parsing():
@@ -313,21 +534,27 @@ def test_a_core_call_retires_its_worker(make, body):
     ev = make()
     ev.verdict("PASS", {})
     first = ev.worker_pid()
-    try:
+    if body == "CORE_FAIL":
+        with pytest.raises(WorkerLost, match="fake core failure"):
+            ev.unsat_core(body)
+    else:
         ev.unsat_core(body)
-    except SpeculationError:
-        assert body == "CORE_FAIL"
     assert ev.worker_pid() is None
     assert not ev.verdict("PASS", {}).blocked
     assert ev.worker_pid() not in (None, first)
     stats = ev.stats()
-    assert stats["recycles"] == 1 and stats["spawns"] == 2
+    if body == "CORE_FAIL":
+        # The broken worker is replaced once, and the fresh one fails too.
+        assert stats["retries"] == 1 and stats["recycles"] == 0
+        assert stats["spawns"] == 3
+    else:
+        assert stats["retries"] == 0 and stats["recycles"] == 1
+        assert stats["spawns"] == 2
 
 
-def test_retire_drops_the_worker_that_a_failed_build_kept(make):
+def test_retire_drops_the_worker_that_a_good_build_kept(make):
     ev = make()
-    with pytest.raises(SpeculationError, match="fake worker error"):
-        ev.validate("PHASE_WORKER")
+    assert ev.validate("PASS").ok
     first = ev.worker_pid()
     assert first is not None
     ev.retire()
@@ -337,6 +564,96 @@ def test_retire_drops_the_worker_that_a_failed_build_kept(make):
     assert ev.worker_pid() not in (None, first)
     stats = ev.stats()
     assert stats["recycles"] == 1 and stats["spawns"] == 2
+
+
+def _ask(ev, op, body):
+    if op == "validate":
+        return ev.validate(body).ok
+    return not ev.verdict(body, {}).blocked
+
+
+@pytest.mark.parametrize("op", ["validate", "verdict"])
+def test_a_worker_error_drops_the_worker(make, op):
+    ev = make()
+    assert _ask(ev, op, "PASS")
+    first = ev.worker_pid()
+    with pytest.raises(WorkerLost, match="fake worker error"):
+        _ask(ev, op, "PHASE_WORKER")
+    assert ev.worker_pid() is None
+    assert _ask(ev, op, "x")
+    assert ev.worker_pid() not in (None, first)
+    stats = ev.stats()
+    assert stats["retries"] == 1 and stats["spawns"] == 3
+
+
+STUB_ENGINE = textwrap.dedent('''
+    import sys, types
+    sys.path.insert(0, {repo!r})
+
+    class Result:
+        def __init__(self, value):
+            self.value = value
+            self.report = None
+
+    def get_interpreter(spec):
+        if "RAISE" in spec:
+            raise RuntimeError("stub engine fault")
+        return Result(object())
+
+    def unsat_core(spec, realizability):
+        if "RAISE" in spec:
+            raise RuntimeError("stub engine fault")
+        return Result([])
+
+    tau = types.SimpleNamespace(
+        get_interpreter=get_interpreter,
+        unsat_core=unsat_core,
+        get_inputs_for_step=lambda itp: Result([]),
+        step=lambda itp, values: Result({{}}),
+    )
+    sys.modules["tau_native"] = types.SimpleNamespace(load_tau_module=lambda: tau)
+    import tau_policy_worker
+    sys.exit(tau_policy_worker.main())
+''')
+
+
+@pytest.mark.parametrize("op", ["validate", "verdict"])
+def test_the_real_worker_loop_is_dropped_after_an_engine_exception(tmp_path, op):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / "stub_policy_worker.py"
+    stub.write_text(STUB_ENGINE.format(repo=repo))
+    ev = tau_policy.PolicyEvaluator(pool="admission", worker=str(stub), timeout=60)
+    try:
+        assert _ask(ev, op, "x")
+        first = ev.worker_pid()
+        with pytest.raises(WorkerLost, match="stub engine fault"):
+            _ask(ev, op, "RAISE")
+        assert ev.worker_pid() is None
+        assert _ask(ev, op, "y")
+        assert ev.worker_pid() not in (None, first)
+        stats = ev.stats()
+        assert stats["retries"] == 1 and stats["spawns"] == 3
+        assert stats["builds"] == 1 and stats["recycles"] == 0
+    finally:
+        ev.close()
+
+
+def test_the_real_worker_loop_reports_an_unsat_core_exception_as_lost(tmp_path):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / "stub_policy_worker.py"
+    stub.write_text(STUB_ENGINE.format(repo=repo))
+    ev = tau_policy.PolicyEvaluator(pool="admission", worker=str(stub), timeout=60)
+    try:
+        assert ev.unsat_core("x").core == ()
+        with pytest.raises(WorkerLost, match="stub engine fault"):
+            ev.unsat_core("RAISE")
+        assert ev.worker_pid() is None
+        assert ev.unsat_core("y").core == ()
+        stats = ev.stats()
+        assert stats["retries"] == 1 and stats["spawns"] == 4
+        assert stats["recycles"] == 2
+    finally:
+        ev.close()
 
 
 def test_a_core_call_counts_as_a_build():
@@ -387,17 +704,100 @@ def test_lost_twice_raises_worker_lost(make):
     assert ev.stats()["retries"] == 1
 
 
-def test_timeout_once_is_retried(make):
-    ev = make(timeout=1.0)
+def test_a_timeout_ends_the_call_and_drops_the_worker(make, clock):
+    ev = make(timeout=0.5, clock=clock)
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("SLOW_ONCE", {})
+    assert clock.requests == [("step", 0.5)]
+    assert clock.now - start <= 0.5
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
     assert not ev.verdict("SLOW_ONCE", {}).blocked
-    assert ev.stats()["retries"] == 1
+    stats = ev.stats()
+    assert stats["retries"] == 0 and stats["spawns"] == 2
 
 
-def test_timeout_twice_stays_a_timeout(make):
+def test_a_slow_worker_gives_one_timeout_with_the_full_limit(make):
     ev = make(timeout=0.5)
-    with pytest.raises(WorkerTimeout):
+    with pytest.raises(WorkerTimeout) as info:
         ev.verdict("SLOW", {})
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert "0.5s" in str(info.value)
+    assert ev.stats()["retries"] == 0
+
+
+def test_a_lost_worker_is_tried_again_with_the_rest_of_the_budget(make, clock):
+    ev = make(clock=clock)
+    clock.after = [2.0]
+    assert not ev.verdict("DIE_ONCE", {}, timeout=10).blocked
+    assert clock.requests == [("step", 10.0), ("step", pytest.approx(8.0))]
     assert ev.stats()["retries"] == 1
+
+
+def test_a_lost_worker_at_the_end_of_the_budget_is_not_tried_again(make, clock):
+    ev = make(clock=clock)
+    clock.after = [10.0]
+    with pytest.raises(WorkerLost) as info:
+        ev.verdict("DIE_ONCE", {}, timeout=10)
+    assert not isinstance(info.value, WorkerTimeout)
+    assert clock.requests == [("step", 10.0)]
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["retries"] == 0 and stats["spawns"] == 1
+
+
+def test_a_second_try_that_runs_out_of_time_names_the_full_limit(make, clock):
+    ev = make(clock=clock)
+    clock.after = [0.2]
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("DIE_ONCE SLOW", {}, timeout=0.5)
+    assert clock.requests == [("step", 0.5), ("step", pytest.approx(0.3))]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
+    assert ev.retries == 1
+
+
+def test_the_default_budget_is_the_worker_request_ceiling(make, clock, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "WORKER_REQUEST_CEILING", 0.5)
+    ev = make(timeout=None, clock=clock)
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("SLOW", {})
+    assert clock.requests == [("step", 0.5)]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5
+    assert info.value.setting == "TAU_WORKER_REQUEST_CEILING"
+    assert "TAU_WORKER_REQUEST_CEILING" in str(info.value)
+
+
+@pytest.mark.parametrize("own,given,part", [(0.3, 30, 0.3), (None, None, 0.2)])
+def test_a_slow_memory_read_uses_only_its_part_of_the_budget(
+        make, clock, monkeypatch, own, given, part):
+    import config
+    monkeypatch.setattr(config, "WORKER_REQUEST_CEILING", 2)
+    monkeypatch.setattr(tau_policy, "RSS_PROBE_EVERY", 1)
+    ev = make(timeout=own, clock=clock, env=dict(os.environ, FAKE_SLOW_STATS="1"))
+    kwargs = {} if given is None else {"timeout": given}
+    assert not ev.verdict("PASS", {}, **kwargs).blocked
+    first = ev.worker_pid()
+    clock.requests.clear()
+    assert not ev.verdict("PASS", {}, **kwargs).blocked
+    limit = 2 if given is None else given
+    assert clock.requests == [("stats", pytest.approx(part)),
+                              ("step", pytest.approx(limit - part))]
+    assert ev.worker_pid() not in (None, first)
+    assert ev.recycles == 1
+
+
+@pytest.mark.parametrize("op", ["validate", "unsat_core"])
+def test_a_slow_conflict_check_raises_worker_timeout(make, op):
+    ev = make(timeout=None)
+    with pytest.raises(WorkerTimeout):
+        getattr(ev, op)("SLOW", timeout=0.5)
 
 
 def test_per_call_timeout_overrides_default(make):
@@ -446,6 +846,50 @@ def test_warm_step_refusal_that_fails_fresh_is_the_answer(make):
     assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
 
 
+_WARM_FAILURES = [("verdict", "FAIL_WARM BLOCK"), ("verdict", "STEPFAIL_WARM BLOCK"),
+                  ("validate", "FAIL_WARM"), ("validate", "NOINPUT_WARM")]
+
+
+def _ask_within(ev, op, body, timeout):
+    if op == "validate":
+        return ev.validate(body, timeout=timeout)
+    return ev.verdict(body, {}, timeout=timeout)
+
+
+@pytest.mark.parametrize("op,body", _WARM_FAILURES)
+def test_a_warm_failure_with_no_time_left_gives_no_answer(make, clock, op, body):
+    ev = make(clock=clock)
+    ev.verdict("PASS", {})
+    clock.requests.clear()
+    clock.after = [10.0]
+    with pytest.raises(WorkerTimeout) as info:
+        _ask_within(ev, op, body, 10)
+    assert info.value.limit == 10 and info.value.setting is None
+    assert [request for request, _ in clock.requests] == [
+        "build" if op == "validate" else "step"]
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 0 and stats["spawns"] == 1
+
+
+@pytest.mark.parametrize("op,body", _WARM_FAILURES)
+def test_a_fresh_fallback_gets_only_the_rest_of_the_budget(make, clock, op, body):
+    ev = make(clock=clock)
+    ev.verdict("PASS", {})
+    clock.requests.clear()
+    clock.after = [0.2]
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        _ask_within(ev, op, body + " LAG_FRESH", 0.5)
+    assert [timeout for _, timeout in clock.requests] == [
+        0.5, pytest.approx(0.3)]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
+
+
 def test_refused_step_in_a_fresh_worker_is_not_retried(make):
     ev = make()
     with pytest.raises(tau_policy.PolicyStepError):
@@ -487,6 +931,58 @@ def test_build_failure_in_a_fresh_worker_is_final(make):
     assert not bad.ok
     stats = ev.stats()
     assert stats["fresh_fallbacks"] == 0 and stats["spawns"] == 1
+
+
+def test_a_failed_build_drops_its_worker(make):
+    ev = make()
+    assert not ev.validate("FAIL_ALWAYS").ok
+    assert ev.worker_pid() is None
+    assert ev.validate("PASS").ok
+    stats = ev.stats()
+    assert stats["spawns"] == 2 and stats["recycles"] == 1
+    assert stats["fresh_fallbacks"] == 0
+
+
+def test_a_failed_verdict_build_drops_its_worker(make):
+    ev = make()
+    with pytest.raises(tau_policy.PolicyBuildError):
+        ev.verdict("FAIL_ALWAYS", {})
+    assert ev.worker_pid() is None
+    assert not ev.verdict("PASS", {}).blocked
+    assert ev.stats()["spawns"] == 2
+
+
+def test_a_build_that_fails_also_fresh_drops_the_fresh_worker(make):
+    ev = make()
+    ev.verdict("PASS", {})
+    assert not ev.validate("FAIL_ALWAYS").ok
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
+    assert stats["recycles"] == 1
+
+
+def test_a_build_that_succeeds_fresh_keeps_the_fresh_worker(make):
+    ev = make()
+    ev.verdict("PASS", {})
+    assert ev.validate("FAIL_WARM").ok
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
+
+
+def test_a_clause_that_builds_but_cannot_be_stepped_keeps_its_worker(make):
+    ev = make()
+    assert not ev.validate("NOINPUT").ok
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
+
+
+def test_a_refused_step_keeps_its_worker(make):
+    ev = make()
+    with pytest.raises(tau_policy.PolicyStepError):
+        ev.verdict("STEPFAIL", {})
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
 
 
 # --- pools ----------------------------------------------------------------------
@@ -531,7 +1027,10 @@ def test_mock_behaviour():
     assert mock.validate("x").ok
     assert not mock.validate("").ok
     mock.fail_build("bad", "nope")
-    assert mock.validate("bad").error == "nope"
+    assert mock.validate("bad") == tau_policy.PolicyBuild(ok=False, error="nope")
+    mock.fail_build("limit", "Runtime error", retry=True)
+    assert mock.validate("limit") == tau_policy.PolicyBuild(
+        ok=False, error="Runtime error", retry=True)
     with pytest.raises(tau_policy.PolicyBuildError):
         mock.verdict("bad", {})
     assert not mock.verdict("x", {"i1": "1"}).blocked
@@ -553,7 +1052,7 @@ def test_mock_behaviour():
     mock.set_core("y", ["always a"], ["w"])
     assert mock.unsat_core("y") == tau_policy.PolicyCore(core=("always a",), warnings=("w",))
     mock.set_core("y", None)
-    assert mock.unsat_core("y").core is None
+    assert mock.unsat_core("y") == tau_policy.PolicyCore(core=None, retry=True)
     mock.set_core("bad", ["always c"])
     assert mock.unsat_core("bad").core == ("always c",)
     assert mock.core_calls == ["x", "bad", "x", "y", "y", "bad"]

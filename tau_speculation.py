@@ -25,11 +25,26 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+
+import tau_native
 
 _HDR = struct.Struct("!I")
 
-# A per-call `timeout=None` means no deadline, so "unset" needs its own marker.
+# A per-call `timeout` left unset, or None, takes the deadline of the session.
 _SESSION_DEFAULT = object()
+
+CEILING_SETTING = "TAU_WORKER_REQUEST_CEILING"
+
+
+def _session_limit(timeout):
+    """The limit of a session and the setting that gave it: `timeout` with no
+    setting, or for None the worker request ceiling of the node config, so that
+    no request to a worker waits without a limit."""
+    if timeout is not None:
+        return timeout, None
+    import config
+    return config.WORKER_REQUEST_CEILING, CEILING_SETTING
 
 ACCEPTED_CHANGED = "ACCEPTED_CHANGED"
 ACCEPTED_NOOP = "ACCEPTED_NOOP"
@@ -52,7 +67,48 @@ class WorkerLost(BaseException):
 
 class WorkerTimeout(WorkerLost):
     """A request outlived its deadline and the worker was killed. The answer is
-    unknown, so it is as operational as any other lost worker."""
+    unknown, so it is as operational as any other lost worker.
+
+    `limit` is the deadline in seconds. `setting` names the node setting that
+    gave it, or is None for a limit of the caller.
+    """
+
+    def __init__(self, *args, limit=None, setting=None):
+        super().__init__(*args)
+        self.limit = limit
+        self.setting = setting
+
+
+class _Deadline:
+    """The end of one request, or of one call that makes several requests:
+    they share it."""
+
+    def __init__(self, limit, setting=None, clock=None):
+        self.limit = limit
+        self.setting = setting
+        self._clock = time.monotonic if clock is None else clock
+        self._end = self._clock() + max(limit, 0.0)
+
+    def left(self) -> float:
+        return max(self._end - self._clock(), 0.0)
+
+    def timeout(self, what: str) -> WorkerTimeout:
+        """The timeout of `what`. It names the full limit and its setting."""
+        named = f" ({self.setting})" if self.setting else ""
+        return WorkerTimeout(f"{what} within {self.limit:g}s{named}",
+                             limit=self.limit, setting=self.setting)
+
+    def wait(self, fd: int, event: int, what: str) -> None:
+        """Block until `fd` is ready for `event`. WorkerTimeout at the deadline.
+        poll, not select, which rejects fd numbers past FD_SETSIZE."""
+        try:
+            poller = select.poll()
+            poller.register(fd, event)
+            ready = poller.poll(self.left() * 1000)
+        except (OSError, ValueError) as exc:
+            raise WorkerLost(f"worker channel unusable: {exc}") from exc
+        if not ready:
+            raise self.timeout(f"worker {what}")
 
 
 def _why_unusable(resp: dict) -> str:
@@ -80,15 +136,18 @@ class RevisionReceipt(dict):
 class SpeculationSession:
     """A persistent worker owning exactly one native execution history."""
 
+    # True from the first byte of a request to the last byte of its answer.
+    _unanswered = False
+
     def __init__(self, *, python=None, cwd=None, env=None, timeout=None,
                  stderr=None, worker=None):
-        self._timeout = timeout
+        self._timeout, self._timeout_setting = _session_limit(timeout)
         self._next_id = 0
         self._last_state_revision = -1
         self._closed = False
         self._lock = threading.Lock()
         read_fd, write_fd = os.pipe()
-        child_env = dict(env or os.environ)
+        child_env = tau_native.worker_environment(env or os.environ)
         # `pass_fds` does NOT renumber: the child sees the fd at its original
         # number, so tell it which one rather than assuming 3.
         child_env["TAU_WORKER_RESULT_FD"] = str(write_fd)
@@ -105,45 +164,66 @@ class SpeculationSession:
             env=child_env,
         )
         os.close(write_fd)
-        self._result = os.fdopen(read_fd, "rb")
+        # Non-blocking: the write waits in poll, so the deadline holds for it.
+        os.set_blocking(self._proc.stdin.fileno(), False)
+        # Unbuffered: a buffer could hold bytes that poll does not see.
+        self._result = os.fdopen(read_fd, "rb", buffering=0)
 
     # --- framing --------------------------------------------------------------
 
-    def _send(self, payload: dict) -> None:
+    @staticmethod
+    def _frame(payload: dict) -> bytes:
         blob = json.dumps(payload).encode("utf-8")
-        assert self._proc.stdin is not None
+        return _HDR.pack(len(blob)) + blob
+
+    def _write_frame(self, fd, write, frame: bytes, deadline: _Deadline) -> None:
+        """Write one frame in the parts that the channel takes. A worker that
+        does not read times out at the deadline."""
+        self._unanswered = True
+        data = memoryview(frame)
+        while data:
+            try:
+                data = data[write(data):]
+            except BlockingIOError:
+                deadline.wait(fd, select.POLLOUT, "did not take the request")
+
+    def _send(self, payload: dict, deadline: _Deadline) -> None:
+        # Outside the try: a payload that JSON refuses is no lost worker.
+        frame = self._frame(payload)
         try:
-            self._proc.stdin.write(_HDR.pack(len(blob)) + blob)
-            self._proc.stdin.flush()
+            fd = self._proc.stdin.fileno()
+            self._write_frame(fd, lambda data: os.write(fd, data), frame, deadline)
         except (OSError, ValueError) as exc:
             raise WorkerLost(f"worker closed its request channel: {exc}") from exc
 
-    def _await_frame(self, limit) -> None:
-        """Block until a response starts or the deadline passes. Only before the
-        header: past it the buffered reader may hold bytes poll cannot see. poll,
-        not select, which rejects fd numbers past FD_SETSIZE."""
-        if limit is None:
-            return
+    def _read(self, size, deadline) -> bytes:
+        """Up to `size` bytes, fewer only at the end of the channel. The deadline
+        holds for each part, so a worker that stops inside a frame times out.
+        With a limit of 0 only bytes already in the channel count, so the whole
+        frame must be there. With no deadline the read does not wait in poll."""
+        parts, got = [], 0
         try:
-            poller = select.poll()
-            poller.register(self._result.fileno(), select.POLLIN)
-            ready = poller.poll(max(limit, 0.0) * 1000)
+            while got < size:
+                if deadline is not None:
+                    deadline.wait(self._result.fileno(), select.POLLIN, "gave no answer")
+                part = self._result.read(size - got)
+                if not part:
+                    break
+                parts.append(part)
+                got += len(part)
         except (OSError, ValueError) as exc:
             raise WorkerLost(f"result channel unreadable: {exc}") from exc
-        if not ready:
-            raise WorkerTimeout(f"worker gave no answer within {limit:g}s")
+        return b"".join(parts)
 
-    def _recv(self) -> dict:
-        try:
-            head = self._result.read(_HDR.size)
-            if not head or len(head) < _HDR.size:
-                raise WorkerLost("worker closed the result channel")
-            (size,) = _HDR.unpack(head)
-            body = self._result.read(size)
-        except (OSError, ValueError) as exc:
-            raise WorkerLost(f"result channel unreadable: {exc}") from exc
-        if body is None or len(body) < size:
+    def _recv(self, deadline=None) -> dict:
+        head = self._read(_HDR.size, deadline)
+        if len(head) < _HDR.size:
+            raise WorkerLost("worker closed the result channel")
+        (size,) = _HDR.unpack(head)
+        body = self._read(size, deadline)
+        if len(body) < size:
             raise WorkerLost("truncated result frame")
+        self._unanswered = False
         try:
             return json.loads(body.decode("utf-8"))
         except ValueError as exc:
@@ -151,7 +231,6 @@ class SpeculationSession:
             raise SpeculationProtocolError(f"undecodable result frame: {exc}") from exc
 
     def _request(self, payload: dict, *, timeout=_SESSION_DEFAULT) -> dict:
-        limit = self._timeout if timeout is _SESSION_DEFAULT else timeout
         try:
             with self._lock:
                 if self._closed:
@@ -160,20 +239,26 @@ class SpeculationSession:
                 rid = self._next_id
                 payload["request_id"] = rid
                 try:
-                    self._send(payload)
-                    self._await_frame(limit)
-                    resp = self._recv()
+                    if timeout is _SESSION_DEFAULT or timeout is None:
+                        deadline = _Deadline(self._timeout, self._timeout_setting)
+                    else:
+                        deadline = _Deadline(timeout)
+                    self._send(payload, deadline)
+                    resp = self._recv(deadline)
                     # Before the identity checks: a worker that cannot serve may
                     # not even echo the request id (the startup refusal does not).
                     if resp.get("unavailable") or not resp.get("session_healthy", True):
                         raise WorkerLost(f"worker cannot serve: {_why_unusable(resp)}")
-                except WorkerLost:
+                except BaseException as exc:
                     # Closes the session too, so a later request fails at once
-                    # instead of waiting on a channel nobody will write to.
-                    self.kill()
+                    # instead of waiting on a channel nobody will write to, or
+                    # that an interrupt left inside a frame.
+                    if self._unanswered or isinstance(exc, WorkerLost):
+                        self.kill()
                     raise
         finally:
             if self._closed:
+                self._close_request()
                 self._release_result()
         if resp.get("request_id") != rid:
             raise SpeculationProtocolError(
@@ -221,25 +306,39 @@ class SpeculationSession:
         resp = self._request({"op": "fork"}, timeout=timeout)
         if not resp.get("ok"):
             raise SpeculationError(f"the worker did not fork: {_why_unusable(resp)}")
+        # A session on the ceiling forks a session on the ceiling.
         return ForkedSpeculationSession(
-            pid=int(resp["pid"]), address=str(resp["address"]), timeout=self._timeout,
+            pid=int(resp["pid"]), address=str(resp["address"]),
+            timeout=None if self._timeout_setting else self._timeout,
             state_revision=resp["state_revision"],
         )
 
     # --- disposal -------------------------------------------------------------
 
+    def _send_close(self, deadline: _Deadline) -> None:
+        """The close frame, unless a request is in flight: its frame may be
+        written only in part."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._send({"op": "close", "request_id": -1}, deadline)
+        except (Exception, WorkerLost):
+            pass
+        finally:
+            self._lock.release()
+
     def close(self, *, timeout: float = 5.0) -> int | None:
-        """Close cleanly. A persistent session exits only here."""
+        """Close cleanly. A persistent session exits only here. A worker that
+        is not gone after `timeout` seconds, also one that reads nothing, is
+        killed."""
         if self._closed:
             return self._proc.returncode
         self._closed = True
+        deadline = _Deadline(timeout)
+        self._send_close(deadline)
+        self._close_request()
         try:
-            self._send({"op": "close", "request_id": -1})
-            self._proc.stdin.close()
-        except (Exception, WorkerLost):
-            pass
-        try:
-            return self._proc.wait(timeout=timeout)
+            return self._proc.wait(timeout=deadline.left())
         except subprocess.TimeoutExpired:
             return self.kill()
         finally:
@@ -263,11 +362,17 @@ class SpeculationSession:
             self._release_result()
 
     def _close_request(self) -> None:
-        # A dead worker or a parallel close (ValueError) fails the flush.
+        """Close the request channel unless a request is in flight, for the
+        reason that `_release_result` gives."""
+        if not self._lock.acquire(blocking=False):
+            return
         try:
             self._proc.stdin.close()
         except (OSError, ValueError):
+            # A dead worker or a parallel close (ValueError) fails the flush.
             pass
+        finally:
+            self._lock.release()
 
     def _release_result(self) -> None:
         """Close the result channel unless a request is in flight. Its reader may
@@ -296,7 +401,7 @@ class ForkedSpeculationSession(SpeculationSession):
     kills only the child, and its loss does not touch the parent."""
 
     def __init__(self, *, pid: int, address: str, timeout=None, state_revision=-1):
-        self._timeout = timeout
+        self._timeout, self._timeout_setting = _session_limit(timeout)
         self._next_id = 0
         self._last_state_revision = state_revision
         self._closed = False
@@ -321,14 +426,29 @@ class ForkedSpeculationSession(SpeculationSession):
         finally:
             # A child killed before its accept leaves the folder behind.
             shutil.rmtree(os.path.dirname(address), ignore_errors=True)
-        self._result = self._sock.makefile("rb")
+        self._result = self._sock.makefile("rb", buffering=0)
 
-    def _send(self, payload: dict) -> None:
-        blob = json.dumps(payload).encode("utf-8")
+    def _send(self, payload: dict, deadline: _Deadline) -> None:
+        # MSG_NOSIGNAL: a child that is gone gives EPIPE, never SIGPIPE.
+        flags = socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+        frame = self._frame(payload)
         try:
-            self._sock.sendall(_HDR.pack(len(blob)) + blob)
+            fd = self._sock.fileno()
+            if fd < 0:
+                raise WorkerLost("the channel to the fork child is closed")
+            self._write_frame(fd, lambda data: self._sock.send(data, flags),
+                              frame, deadline)
         except OSError as exc:
             raise WorkerLost(f"the fork child closed its channel: {exc}") from exc
+
+    def _close_request(self) -> None:
+        # A shutdown frees no fd number, so it needs no lock.
+        if self._sock is None:
+            return
+        try:
+            self._sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
     def _wait(self, timeout: float) -> bool:
         """True when the child is gone within `timeout` seconds."""
@@ -341,12 +461,10 @@ class ForkedSpeculationSession(SpeculationSession):
 
     def close(self, *, timeout: float = 5.0) -> None:
         self._closed = True
-        try:
-            self._send({"op": "close", "request_id": -1})
-            self._sock.shutdown(socket.SHUT_WR)
-        except (Exception, WorkerLost):
-            pass
-        if not self._wait(timeout):
+        deadline = _Deadline(timeout)
+        self._send_close(deadline)
+        self._close_request()
+        if not self._wait(deadline.left()):
             return self.kill()
         self._release_result()
         return None

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import time
 import pytest
@@ -20,13 +21,13 @@ from commands import sendtx
 import chain_state, db
 
 _tmpdir = None
+_prev_db_conn = None
 
 def setup_module(module):
-    global _tmpdir
+    global _tmpdir, _prev_db_conn
     _tmpdir = tempfile.mkdtemp()
     config.set_database_path(os.path.join(_tmpdir, "test_gov_db.sqlite"))
-    if db._db_conn:
-        db._db_conn.close(); db._db_conn = None
+    _prev_db_conn, db._db_conn = db._db_conn, None
 
     chain_state._balances.clear(); chain_state._sequence_numbers.clear()
     db.init_db()
@@ -43,7 +44,8 @@ def setup_module(module):
 
 def teardown_module(module):
     if db._db_conn:
-        db._db_conn.close(); db._db_conn = None
+        db._db_conn.close()
+    db._db_conn = _prev_db_conn
     shutil.rmtree(_tmpdir, ignore_errors=True)
 
 def _require_miner_privkey():
@@ -90,9 +92,15 @@ def test_gov_update_acceptance():
     
     payload["signature"] = sig.hex()
     
+    # Without the test switch the revision needs a compile, so Tau is ready.
+    import tau_manager
+    ready = (contextlib.nullcontext() if tau_manager.is_force_test_enabled()
+             else patch.object(tau_manager.tau_ready, "is_set", return_value=True))
+
     # Submit via sendtx handler
     cmd = f"sendtx {json.dumps(payload)}"
-    response = sendtx.execute(cmd, None)
+    with ready:
+        response = sendtx.execute(cmd, None)
     parsed = json.loads(response)
     assert parsed["status"] == "ok", f"sendtx failed: {response}"
     assert parsed["command"] == "sendtx"

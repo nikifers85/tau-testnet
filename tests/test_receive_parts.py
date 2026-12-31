@@ -1,4 +1,4 @@
-"""Receive parts (bounty 03, #47 and #76): an account's parts 5..8 are asked
+"""Receive parts (bounty 03, #47 and #76): an account's parts 129..132 are asked
 when money lands on it -- ordinary transfers, retractable parks and approval
 requests -- at admission and in the block, on the receive record only.
 
@@ -25,7 +25,7 @@ from test_sender_policy import admission  # noqa: F401  (fixture)
 from test_retractable_admission import node  # noqa: F401  (fixture)
 from test_rule_change_requests import _admit, _apply, _logs, _lm, _request, _tx
 
-RECV = {p: tau_defs.receive_part_index(p) for p in (5, 6, 7, 8)}
+RECV = {p: tau_defs.receive_part_index(p) for p in (129, 130, 131, 132)}
 _ALLOW = "(o5[t]:bv[24] = { #x000001 }:bv[24])"
 _BLOCK = "(o5[t]:bv[24] = { #x000000 }:bv[24])"
 
@@ -82,16 +82,16 @@ def _calls(ev, body):
 # --- indices, parsing, activation --------------------------------------------
 
 def test_receive_indices_sit_beside_the_send_parts():
-    assert [tau_defs.receive_part_index(p) for p in (5, 6, 7, 8)] == [
-        0xFFFF0005, 0xFFFF0006, 0xFFFF0007, 0xFFFF0008]
-    assert [tau_defs.any_part(0xFFFF0000 + p) for p in (2, 5, 8)] == [2, 5, 8]
-    assert tau_defs.any_part(0xFFFF0009) is None
-    assert tau_defs.max_part() == 8
+    assert [tau_defs.receive_part_index(p) for p in (129, 130, 131, 132)] == [
+        0xFFFF0081, 0xFFFF0082, 0xFFFF0083, 0xFFFF0084]
+    assert [tau_defs.any_part(0xFFFF0000 + p) for p in (2, 8, 129, 132)] == [2, 8, 129, 132]
+    assert tau_defs.any_part(0xFFFF0009) is None and tau_defs.any_part(0xFFFF0085) is None
+    assert tau_defs.rule_parts() == (1, 2, 3, 4, 5, 6, 7, 8, 129, 130, 131, 132)
     assert set(tau_defs.receive_record_indices()).isdisjoint(
         set(tau_defs.approval_slot_indices()) | {1, 2, 3, 4, 5, 12, 16})
 
 
-@pytest.mark.parametrize("part", [5, 6, 7, 8])
+@pytest.mark.parametrize("part", [129, 130, 131, 132])
 def test_a_request_may_name_a_receive_part_once_active(part):
     req, why = parse_rule_change_request_checked(_tx(_request(part=part)))
     assert req is not None and req.part == part, why
@@ -99,12 +99,12 @@ def test_a_request_may_name_a_receive_part_once_active(part):
 
 def test_part_nine_stays_out_of_range():
     req, why = parse_rule_change_request_checked(_tx(_request(part=9)))
-    assert req is None and why == "part must be an integer 1..8"
+    assert req is None and why == "part must be an integer 1..8 or 129..132"
 
 
-def test_before_activation_parts_five_to_eight_carry_the_reason(monkeypatch):
+def test_before_activation_a_receive_part_carries_the_reason(monkeypatch):
     monkeypatch.setattr(tau_defs, "RECEIVE_PARTS_ACTIVE", False)
-    req, why = parse_rule_change_request_checked(_tx(_request(part=5)))
+    req, why = parse_rule_change_request_checked(_tx(_request(part=129)))
     assert req is None and why == "receive parts are not active on this network"
     assert sender_policy.receive_parts(lambda *a: "x", ap.BOB) == []
 
@@ -157,20 +157,20 @@ def _set_text(body):
     return "always (" + body + ")."
 
 
-def test_setting_part_five_writes_the_receive_index():
-    tx = _tx(_request(part=5, text=_set_text(EVERYONE), approvers={}))
+def test_setting_a_receive_part_writes_the_receive_index():
+    tx = _tx(_request(part=129, text=_set_text(EVERYONE), approvers={}))
     assert _admit(tx, _lm()).is_valid
     result, post, _ = _apply(tx)
     assert tx["tx_id"] in result.accepted_tx_ids
     from test_rule_change_requests import ALICE
-    assert post.rule_offers.clause_for(ALICE, 0xFFFF0005) == EVERYONE
-    assert sender_policy.receive_parts(post.rule_offers.clause_for, ALICE) == [(5, EVERYONE)]
+    assert post.rule_offers.clause_for(ALICE, 0xFFFF0081) == EVERYONE
+    assert sender_policy.receive_parts(post.rule_offers.clause_for, ALICE) == [(129, EVERYONE)]
     assert sender_policy.policy_parts(post.rule_offers.clause_for, ALICE) == []
 
 
 def test_a_receive_part_reading_i2_is_refused_with_the_same_text():
     body = "(i2[t]:bv[24] > { 1 }:bv[24]) ? " + _ALLOW + " : " + _BLOCK
-    tx = _tx(_request(part=5, text=_set_text(body), approvers={}))
+    tx = _tx(_request(part=129, text=_set_text(body), approvers={}))
     admitted = _admit(tx, _lm())
     result, post, _ = _apply(tx)
     assert not admitted.is_valid and "found i2" in admitted.error
@@ -198,22 +198,22 @@ def _recv_lm(parts_by_account, lm=None):
 def test_a_receive_part_refuses_a_transfer_in_the_block(on):
     _script(on, ap.ALICE)
     tx = sp._transfer_tx(500)
-    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {5: NOBODY}}))
+    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {129: NOBODY}}))
     assert tx["tx_id"] in result.invalid_tx_ids
     assert sp._reason(result, tx) == "recipient_policy_block"
     assert ap._balances(result)[ap.ALICE] == 100000
     assert ap._balances(result).get(ap.BOB, 0) == 0
-    assert "receive part 5" in ap._logs(result)
+    assert "receive part 129" in ap._logs(result)
 
 
 def test_the_receipt_names_recipient_part_hash_and_output(on):
     import hashlib
     _script(on, ap.ALICE)
     tx = sp._transfer_tx(500)
-    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {6: NOBODY}}))
+    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {130: NOBODY}}))
     (outcome,) = [o for o in result.outcomes if o.tx_id == tx["tx_id"]]
     digest = hashlib.sha256(NOBODY.encode()).hexdigest()
-    assert outcome.details == {"recipient": ap.BOB, "part": 6,
+    assert outcome.details == {"recipient": ap.BOB, "part": 130,
                                "part_sha256": digest, "transfer": 1}
     assert f"part_sha256={digest}" in ap._logs(result)
 
@@ -221,7 +221,7 @@ def test_the_receipt_names_recipient_part_hash_and_output(on):
 def test_a_receive_part_that_allows_lets_the_transfer_land(on):
     _script(on, ap.ALICE)
     tx = sp._transfer_tx(500)
-    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {5: FROM_ALICE}}))
+    result, _post, _ = ap._apply([tx], lm=_recv_lm({ap.BOB: {129: FROM_ALICE}}))
     assert tx["tx_id"] in result.accepted_tx_ids
     assert ap._balances(result)[ap.BOB] == 500
 
@@ -229,7 +229,7 @@ def test_a_receive_part_that_allows_lets_the_transfer_land(on):
 def test_a_receive_part_is_fed_the_record_and_nothing_the_sender_chooses(on):
     _script(on, ap.ALICE)
     tx = sp._transfer_tx(500)
-    ap._apply([tx], lm=_recv_lm({ap.BOB: {5: EVERYONE}}))
+    ap._apply([tx], lm=_recv_lm({ap.BOB: {129: EVERYONE}}))
     (inputs,) = _calls(on["apply"], EVERYONE)
     assert set(inputs) == {"i1", "i3", "i4", *(f"i{i}" for i in range(460, 480))}
     assert inputs["i1"] == "500"
@@ -241,7 +241,7 @@ def test_a_receive_part_is_fed_the_record_and_nothing_the_sender_chooses(on):
 def test_parts_are_asked_ascending_and_stop_at_the_first_block(on):
     _script(on, ap.ALICE)
     tx = sp._transfer_tx(500)
-    lm = _recv_lm({ap.BOB: {5: EVERYONE, 6: NOBODY, 7: FROM_ALICE}})
+    lm = _recv_lm({ap.BOB: {129: EVERYONE, 130: NOBODY, 131: FROM_ALICE}})
     result, _post, _ = ap._apply([tx], lm=lm)
     assert tx["tx_id"] in result.invalid_tx_ids
     assert [b for b, _ in on["apply"].verdict_calls] == [EVERYONE, NOBODY]
@@ -270,7 +270,7 @@ def _batch_tx(outputs, seq=0):
 def test_a_batch_where_one_receiver_refuses_fails_whole(on):
     _script(on, ap.ALICE)
     tx = _batch_tx([(ap.BOB, 300), (ap.STRANGER, 200)])
-    lm = _recv_lm({ap.BOB: {5: EVERYONE}, ap.STRANGER: {5: NOBODY}})
+    lm = _recv_lm({ap.BOB: {129: EVERYONE}, ap.STRANGER: {129: NOBODY}})
     result, _post, _ = ap._apply([tx], lm=lm)
     assert tx["tx_id"] in result.invalid_tx_ids
     assert sp._reason(result, tx) == "recipient_policy_block"
@@ -282,7 +282,7 @@ def test_a_batch_where_one_receiver_refuses_fails_whole(on):
 def test_a_transaction_needing_more_than_32_checks_is_refused_before_any_runs(on):
     _script(on, ap.ALICE)
     outputs = [(ap.BOB, 1)] * 9            # 9 outputs x 4 parts = 36
-    lm = _recv_lm({ap.BOB: {5: EVERYONE, 6: EVERYONE, 7: EVERYONE, 8: EVERYONE}})
+    lm = _recv_lm({ap.BOB: {129: EVERYONE, 130: EVERYONE, 131: EVERYONE, 132: EVERYONE}})
     tx = _batch_tx(outputs)
     result, _post, _ = ap._apply([tx], lm=lm)
     assert tx["tx_id"] in result.invalid_tx_ids
@@ -304,7 +304,7 @@ def _chain_with(parts_by_account):
 
 def test_a_park_by_height_is_judged_with_its_hold_and_recall(on):
     _script(on, ra.ALICE)
-    ch = _chain_with({ra.BOB: {5: INSTANT}})
+    ch = _chain_with({ra.BOB: {129: INSTANT}})
     tx = ra.park_tx(at_height=ra.HEIGHT + 10)
     result = ch.block([tx])
     assert tx["tx_id"] in result.invalid_tx_ids
@@ -316,7 +316,7 @@ def test_a_park_by_height_is_judged_with_its_hold_and_recall(on):
 
 def test_a_park_by_time_under_the_cap_parks_and_over_it_is_refused(on):
     _script(on, ra.ALICE)
-    ch = _chain_with({ra.BOB: {5: CAP600}})
+    ch = _chain_with({ra.BOB: {129: CAP600}})
     ok = ra.park_tx(at_time=ra.TS + 600)
     result = ch.block([ok])
     assert ok["tx_id"] in result.accepted_tx_ids and len(ch.book.open) == 1
@@ -328,7 +328,7 @@ def test_a_park_by_time_under_the_cap_parks_and_over_it_is_refused(on):
 
 def test_a_release_and_a_retract_are_not_asked_again(on):
     _script(on, ra.ALICE)
-    ch = _chain_with({ra.BOB: {5: CAP600}})
+    ch = _chain_with({ra.BOB: {129: CAP600}})
     first = ra.park_tx(at_height=None, at_time=ra.TS + 300)
     second = ra.park_tx(at_height=None, at_time=ra.TS + 300, seq=1, amount=50)
     ch.block([first, second])
@@ -342,9 +342,9 @@ def test_a_release_and_a_retract_are_not_asked_again(on):
 def test_an_approval_request_is_judged_with_the_blocks_to_its_expiry(on):
     _script(on, ap.ALICE)
     req = ap._request(amount=5000)
-    result, lm, _ = ap._apply([ap.request_tx(req)], lm=_recv_lm({ap.BOB: {5: INSTANT}}))
+    result, lm, _ = ap._apply([ap.request_tx(req)], lm=_recv_lm({ap.BOB: {129: INSTANT}}))
     assert lm.approval_requests.get_request(req.request_id) is None
-    assert "receive part 5" in ap._logs(result)
+    assert "receive part 129" in ap._logs(result)
     (inputs,) = _calls(on["apply"], INSTANT)
     assert (inputs["i460"], inputs["i463"], inputs["i464"]) == (
         "3", str(ap.EXPIRE - ap.HEIGHT), "0")
@@ -353,7 +353,7 @@ def test_an_approval_request_is_judged_with_the_blocks_to_its_expiry(on):
 def test_an_approval_request_a_receiver_allows_is_parked(on):
     _script(on, ap.ALICE)
     req = ap._request(amount=5000)
-    result, lm, _ = ap._apply([ap.request_tx(req)], lm=_recv_lm({ap.BOB: {5: EVERYONE}}))
+    result, lm, _ = ap._apply([ap.request_tx(req)], lm=_recv_lm({ap.BOB: {129: EVERYONE}}))
     assert lm.approval_requests.get_request(req.request_id) is not None
 
 
@@ -389,18 +389,18 @@ def _view(bodies_by_account):
 def test_admission_refuses_with_the_recipient_the_part_and_its_hash(on, admission):
     import hashlib
     _script(on, sp.SENDER)
-    view = _view({(sp.RECIPIENT, RECV[5]): NOBODY})
+    view = _view({(sp.RECIPIENT, RECV[129]): NOBODY})
     with patch(sp.ADMISSION_CLAUSE_VIEW, side_effect=view):
         res = sp._queue()
     assert res["ok"] is False and res["code"] == "RECIPIENT_POLICY_BLOCK"
     assert res["details"] == {
-        "recipient": sp.RECIPIENT, "part": 5, "transfer": 1,
+        "recipient": sp.RECIPIENT, "part": 129, "transfer": 1,
         "part_sha256": hashlib.sha256(NOBODY.encode()).hexdigest()}
 
 
 def test_admission_admits_what_the_receiver_allows(on, admission):
     _script(on, sp.SENDER)
-    view = _view({(sp.RECIPIENT, RECV[5]): FROM_ALICE})
+    view = _view({(sp.RECIPIENT, RECV[129]): FROM_ALICE})
     with patch(sp.ADMISSION_CLAUSE_VIEW, side_effect=view):
         assert sp._queue()["ok"] is True
 
@@ -411,7 +411,7 @@ def test_admission_counts_every_check_before_running_one(on, admission):
     from bls_keys import SK_ALICE, sign_payload
     from commands import sendtx
     _script(on, sp.SENDER)
-    view = _view({(sp.RECIPIENT, RECV[p]): EVERYONE for p in (5, 6, 7, 8)})
+    view = _view({(sp.RECIPIENT, RECV[p]): EVERYONE for p in (129, 130, 131, 132)})
     tx = {
         "sender_pubkey": sp.SENDER,
         "sequence_number": chain_state.get_sequence_number(sp.SENDER),
@@ -430,7 +430,7 @@ def test_admission_counts_every_check_before_running_one(on, admission):
 def test_admission_names_the_cap_for_a_park_over_it(on, node):  # noqa: F811
     sendtx, _script_tau = node
     _script(on, radm.SENDER)
-    view = _view({(radm.RECIPIENT, RECV[5]): CAP600})
+    view = _view({(radm.RECIPIENT, RECV[129]): CAP600})
     payload = radm._park_payload(release_at_height=None,
                                  release_at_time=radm.TIP_TS + 3600,
                                  expiration_time=radm.TIP_TS + 100)
@@ -439,13 +439,13 @@ def test_admission_names_the_cap_for_a_park_over_it(on, node):  # noqa: F811
         res = radm._queue(sendtx, payload)
     assert res["ok"] is False and res["code"] == "RECIPIENT_MAX_HOLD", res
     assert res["details"]["max_hold_seconds"] == 600
-    assert res["details"]["part"] == 5 and res["details"]["recipient"] == radm.RECIPIENT
+    assert res["details"]["part"] == 129 and res["details"]["recipient"] == radm.RECIPIENT
 
 
 def test_admission_refuses_a_park_under_instant_only_without_a_cap(on, node):  # noqa: F811
     sendtx, _script_tau = node
     _script(on, radm.SENDER)
-    view = _view({(radm.RECIPIENT, RECV[5]): INSTANT})
+    view = _view({(radm.RECIPIENT, RECV[129]): INSTANT})
     with patch(sp.ADMISSION_CLAUSE_VIEW, side_effect=view):
         res = radm._queue(sendtx, radm._park_payload())
     # A hold of 0 is a transfer-shaped park still of kind 2: refused at every hold.
@@ -455,7 +455,7 @@ def test_admission_refuses_a_park_under_instant_only_without_a_cap(on, node):  #
 def test_admission_admits_a_park_within_the_cap(on, node):  # noqa: F811
     sendtx, _script_tau = node
     _script(on, radm.SENDER)
-    view = _view({(radm.RECIPIENT, RECV[5]): CAP600})
+    view = _view({(radm.RECIPIENT, RECV[129]): CAP600})
     payload = radm._park_payload(release_at_height=None,
                                  release_at_time=radm.TIP_TS + 600,
                                  expiration_time=radm.TIP_TS + 100)
