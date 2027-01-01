@@ -16,7 +16,7 @@ Evidence for the revised design above (edited 31 Dec). Updated 31 Dec: the proto
 
 **What changed for #334.** Main's send parts now take the numbers 5 to 8, which the prototype used, so receive parts moved to 129 to 132. Main's chain and delay of a part then apply to them through main's own functions, and the limit of 128 comparisons is counted for each direction. The earlier runs, with the old numbers, were 50890525835 on main `1c552fa` and 50779642077 on `e01457b`.
 
-**On my own machine** (22 Dec; Windows with Docker, the engine compiled there from the same Dockerfile): I ran every step of both jobs on the tree of that day, main `1c552fa`, with no failure and the same counts as its CI run. The tree of 31 Dec has not been run there yet.
+**On my own machine** (1 Jan; Windows with Docker, the engine wheel the repository pins): I ran every step of both jobs of that workflow on this same tree. No failure, and the same counts as in the CI run: 8,804 / 69 / 35 / 88 checks / 689.
 
 **On two nodes** (`scripts/e2e_receive_parts.py`):
 
