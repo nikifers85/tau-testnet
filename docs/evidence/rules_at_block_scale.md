@@ -1,15 +1,15 @@
-# getrules cost as the journal grows (tau-lang v0.8.6, main e01457b)
+# getrules cost as the journal grows (tau-lang v0.8.6, main f629ec2)
 
 One node, 9 user rules (main's shared rule budget admits 10), then ordinary transfers, 3 per block. Empty blocks add no journal entry; each transaction adds one STEP. The spec has 14 units. `scripts/scale_rules_at_block.py`; the run's figures are in `scale.json`.
 
 | Transfers | Journal entries | First answer at the tip | of it: link check | replay of the rule entries | the engine's verdicts | The same answer again | Every entry (`full`) |
 |---|---|---|---|---|---|---|---|
-| 60 | 93 | 1.69 s | 93 entries, 2.0 ms | 15 entries, 0.43 s | 15 questions, 1.25 s | 1 ms | 93 entries, 1.30 s |
-| 180 | 213 | 4 ms | 120 entries, 2.4 ms | none: already made | none: kept | 1 ms | 213 entries, 2.69 s |
-| 360 | 393 | 10 ms | 180 entries, 4.2 ms | none: already made | none: kept | 1 ms | 393 entries, 4.68 s |
-| 360, after a restart | 393 | 1.74 s | 393 entries, 8.9 ms | 15 entries, 0.44 s | 15 questions, 1.29 s | 1 ms | |
+| 60 | 93 | 1.38 s | 93 entries, 1.8 ms | 15 rule entries, 0.34 s | 15 questions, 1.03 s | 1 ms | 93 entries, 0.94 s |
+| 180 | 213 | 4 ms | 120 entries, 2.5 ms | none: already made | none: kept | 1 ms | 213 entries, 1.95 s |
+| 360 | 393 | 6 ms | 180 entries, 3.7 ms | none: already made | none: kept | 1 ms | 393 entries, 3.41 s |
+| 360, after a restart | 393 | 1.41 s | 393 entries, 10 ms | 15 rule entries, 0.36 s | 15 questions, 1.04 s | 1 ms | |
 
-- The first answer after the rules were sent pays for a replay of the 15 rule entries (6 of genesis, 9 of users) and for the engine's verdict on each: 0.084 s a question at 14 units.
+- The first answer after the rules were sent pays for a replay of the 15 rule entries (6 of genesis, 9 of users) and for the engine's verdict on each: 0.07 s a question at 14 units.
 - Later blocks added transfers and no rule: the answer is the link check of the entries added since (about 20 µs each) and the replay already made. The replay of every entry gives the same text at each checkpoint.
 - An answer at a block halfway down the chain takes 1 ms: it lies inside the run already link-checked and its rule entries are the same.
 - After a restart the node remembers nothing: it link-checks the 393 entries, replays and asks again, and gives the same block, text sha256 and `spec_revision`.
