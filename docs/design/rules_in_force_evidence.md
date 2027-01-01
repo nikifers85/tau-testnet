@@ -13,6 +13,8 @@ This comment holds the test results the design (my comment above, revised 31 Dec
 | Main's real-Tau list of `f629ec2` (46 files), on the same tree | 689 passed, 17 skipped |
 | Main's unit job, on the same tree | 8,827 passed, 628 skipped |
 
+**On my own machine** (1 Jan; Windows with Docker, the engine wheel the repository pins): I ran every step of both jobs of that workflow on this same tree, with the same counts as in the table. The cost run and the unit job were cut off once by lack of memory on that machine; run again one at a time, both passed.
+
 ### Who must approve a change, per policy part (#334)
 
 From the two-node run. An account with two policy parts sets an account-wide R1, then an R1 of its own on part 2 with delay `never`, which waits for the account-wide approver's vote:
